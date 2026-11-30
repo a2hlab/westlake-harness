@@ -60,6 +60,12 @@ and a Store the boot script restarted in between ignored the app link and showed
 Install search tapped into another app's page (nothing was installed); the round now taps nothing until the Store's
 log shows it took the app's own link.
 
+After the N30 got Westlake's boot service and bundle manager extension in its images (westlake-oneplus #10),
+`reboot_check.py` found the boot service had started the router, the installer helper and both Play hosts by
+itself; 7 of the 8 apps opened from their icons. Goodreads crashed on every start since that reboot, in its Bugsnag
+NDK library (the round kept the crash reports and stderr; it opens on a OnePlus 6). Google Keep then installed
+from the Store unsigned and opened.
+
 ## Lessons kept in the tools
 
 - Nothing comes to the front while the phone is locked: every step wakes and unlocks first, and the run keeps
