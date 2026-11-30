@@ -1,0 +1,49 @@
+# device/phone — apps the way a phone user meets them
+
+On a phone set up with Westlake's on-device installer (westlake #194; westlake-oneplus `westlake/08-installer.sh`),
+an app installed from the Play Store becomes an OH app: its own bundle, uid and home-screen icon, started by
+OH when the icon is tapped. These tools test that path end to end, from outside the apps, with OH's own input:
+taps and swipes (`uinput`), OH's on-screen keyboard for text, OH's layout dump to find an icon by its label,
+screenshots. Nothing is staged by the PC and nothing reaches into an app's process.
+
+| Tool | Does |
+|---|---|
+| `user_round.py <tag> "<name>\|<package>"...` | per app: open its Play Store page (its Play link, as a tap on such a link opens it; `--search` types its name on OH's keyboard instead), tap Install, accept Westlake's install confirmation, wait for the installer to make it an OH app, find its icon on the home pages by its label, tap it, judge the launch |
+| `reboot_check.py <tag> ["<label>\|<package>"...]` | reboot, then: did the boot service bring up the spawn router, the installer helper, Play services and the Play Store; and does each named app open from its icon (`--no-reboot` reads the running board) |
+| `phone.py` | what both share: hdc, wake/unlock, taps, the keyboard, screenshots, the icon finder, the launch judgement |
+| `profiles/<board>.json` | positions that depend on the board: OH's keyboard keys, the Store's controls (`oneplus6-oh70`: OnePlus 6, 1080x2280, OH 7.0 + SceneBoard) |
+
+Settings as `device/config.sh` names them: `WL_SC` (evidence goes to `$WL_SC/inputs/logs/<tag>/`), `HDC`,
+`HDC_TARGET`. A Windows `hdc.exe` under WSL goes through `device/hdc_wsl.sh`.
+
+## A launch's judgement
+
+Read from outside the app, ~20–60 s after the tap (`--wait`):
+
+- `foreground`: OH has the bundle's ability in front (`aa dump -a`);
+- `process`: a process of the bundle runs;
+- `blank`: the screenshot below the status bar is one flat colour (a window that draws nothing);
+- `crash_dumps`: OH crash reports for the bundle written since the tap.
+
+`on_screen` when it is in front, running, not blank and not crashed. The D600 rounds' host-screen check
+(`lifecycle.screen_state`) compares with the window host's own page; a managed app has no host page, so it does
+not apply here.
+
+## What the tools found on their first runs (2026-11-30, OnePlus 6, OH 7.0)
+
+- An app whose launcher entry is an activity-alias was installed and got its icon, but its process exited on the
+  tap (Pocket Casts: the installer named the alias, not its target class). Fixed in westlake
+  `installer/launcher-alias`; the round then opened it.
+- The Store's search can list a sponsored app first, with its own Install button: the Play link (the default)
+  opens the wanted app's own page.
+- An hdc failure line ("connect failed") can arrive as a command's output; `phone.sh` repeats such calls.
+- After a reboot: router, helper and both Play hosts up within ~2 min of boot; Speedtest and Feedly open from
+  their icons in 23 s.
+- Open: a Store uninstall removes Westlake's package but leaves the OH bundle and its icon.
+
+## Lessons kept in the tools
+
+- Nothing comes to the front while the phone is locked: every step wakes and unlocks first, and the run keeps
+  the screen on.
+- The Store keeps its page when it is running: the link is given to a fresh start.
+- Text typed through OH's `uitest` or key events never reaches a Westlake view; taps on OH's keyboard do.

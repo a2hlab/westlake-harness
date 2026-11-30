@@ -33,6 +33,7 @@ apps, and Google's Play services for `play/`, come from your own corpus director
 | `play/run_all.sh <tag>` | `shared_round.sh` with resume, for day-long runs; probes the board's network at the start and end (`NETPROBE=0` skips) |
 | `netprobe.sh <out.json>` | the board's network for the names in `netprobe/names.txt`, through the resolver apps use: lookup, TCP connect to 443, TLS hello with SNI, beside Google's DNS-over-HTTPS answers on the host |
 | `play/score_play.py <tag> [<microG tag>]` | rungs, connection status, error replies, missing services, token counts |
+| `phone/` | phones with Westlake's on-device installer: install from the Play Store, open from the home-screen icon, and a reboot check, all through OH's own input (`phone/README.md`) |
 
 ## Level 2
 
