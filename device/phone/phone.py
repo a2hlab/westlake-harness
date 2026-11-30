@@ -124,9 +124,19 @@ def layout_texts() -> list[tuple[str, tuple[int, int, int, int]]]:
     return found
 
 
-def find_icon(label: str, pages: int = 8) -> tuple[int, int, int] | None:
+def find_icon(label: str, pages: int = 8, tries: int = 3) -> tuple[int, int, int] | None:
     """The home-screen icon labelled label: (page, x, y) of the icon above its label, or None. From the first
-    page on, one page to the left at a time."""
+    page on, one page to the left at a time; again after 10 s while not found (OH's launcher adds a new bundle's
+    icon some seconds after the install)."""
+    for attempt in range(tries):
+        found = _find_icon_once(label, pages)
+        if found or attempt == tries - 1:
+            return found
+        time.sleep(10)
+    return None
+
+
+def _find_icon_once(label: str, pages: int) -> tuple[int, int, int] | None:
     home()
     for _ in range(pages):   # back to the first page
         sh('uitest uiInput swipe 150 1100 950 1100 2000 >/dev/null; sleep 1')
