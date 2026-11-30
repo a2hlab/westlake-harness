@@ -25,16 +25,16 @@ Read from outside the app, ~20–60 s after the tap (`--wait`):
 - `blank`: the screenshot below the status bar is one flat colour (a window that draws nothing);
 - `crash_dumps`: OH crash reports for the bundle written since the tap.
 
-`on_screen` when it is in front, running, not blank and not crashed.
+`on_screen` when it is in front, running, not blank and not crashed. The D600 rounds' host-screen check
+(`lifecycle.screen_state`) compares with the window host's own page; a managed app has no host page, so it does
+not apply here.
 
 Each launch also keeps what an attribution step reads (in `user-path.json` / `reboot-check.json` under
 `launch`): `identity` (model, OS, the app's runtime and the md5 of its Westlake framework jar, and whether that is
 the framework the Play Store host runs; `WL_FRAMEWORK_ID` names the build), `tap_ms` (epoch ms, for cutting
 log windows), `pids` (every process of the bundle seen while waiting), and `evidence`: each pid's Westlake stderr
 copied into the evidence directory (pids repeat; a later launch or cleanup deletes the board's copy), the crash
-reports copied by name, and `hilog.txt`, the hilog lines of those pids from 5 s before the tap on. The D600 rounds' host-screen check
-(`lifecycle.screen_state`) compares with the window host's own page; a managed app has no host page, so it does
-not apply here.
+reports copied by name, and `hilog.txt`, the hilog lines of those pids from 5 s before the tap on.
 
 ## What the tools found on their first runs (2026-11-30, OnePlus 6, OH 7.0)
 
