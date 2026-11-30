@@ -25,7 +25,14 @@ Read from outside the app, ~20–60 s after the tap (`--wait`):
 - `blank`: the screenshot below the status bar is one flat colour (a window that draws nothing);
 - `crash_dumps`: OH crash reports for the bundle written since the tap.
 
-`on_screen` when it is in front, running, not blank and not crashed. The D600 rounds' host-screen check
+`on_screen` when it is in front, running, not blank and not crashed.
+
+Each launch also keeps what an attribution step reads (in `user-path.json` / `reboot-check.json` under
+`launch`): `identity` (model, OS, the app's runtime and the md5 of its Westlake framework jar, and whether that is
+the framework the Play Store host runs; `WL_FRAMEWORK_ID` names the build), `tap_ms` (epoch ms, for cutting
+log windows), `pids` (every process of the bundle seen while waiting), and `evidence`: each pid's Westlake stderr
+copied into the evidence directory (pids repeat; a later launch or cleanup deletes the board's copy), the crash
+reports copied by name, and `hilog.txt`, the hilog lines of those pids from 5 s before the tap on. The D600 rounds' host-screen check
 (`lifecycle.screen_state`) compares with the window host's own page; a managed app has no host page, so it does
 not apply here.
 
@@ -40,6 +47,8 @@ not apply here.
 - After a reboot: router, helper and both Play hosts up within ~2 min of boot; Speedtest and Feedly open from
   their icons in 23 s.
 - Open: a Store uninstall removes Westlake's package but leaves the OH bundle and its icon.
+- Apps the on-device installer set up ran an older Westlake framework than the Play hosts: their runtimes are
+  cloned from an installed app's, and a restage renews only the hosts' (`identity.framework_current` false).
 
 ## Lessons kept in the tools
 

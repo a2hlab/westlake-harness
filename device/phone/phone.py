@@ -185,15 +185,90 @@ def blank(image: Path) -> bool | None:
     return ImageStat.Stat(body).stddev[0] < 3
 
 
-def judge_launch(bundle: str, shot: Path, mark: float) -> dict:
-    """How a launch ended, read from outside the app: its ability in front, its process, the screen, crashes."""
+def bundle_pids(bundle: str) -> list[int]:
+    """Every process of the bundle: its main process and any named <bundle>:<name>."""
+    found = []
+    for line in sh('ps -eo pid,args').splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and (parts[1] == bundle or parts[1].startswith(bundle + ':')):
+            found.append(int(parts[0]))
+    return found
+
+
+def runtime_of(bundle: str) -> str | None:
+    """The bundle's own runtime directory, from the start script the spawn router runs."""
+    return sh(f"sed -n 's/.*source_app_namespace \\([^ ]*\\) .*/\\1/p' {REGISTRY}/{bundle}.start").strip() or None
+
+
+def jar_md5(runtime: str | None, jar: str = 'adapter-runtime-bcp.jar') -> str | None:
+    out = sh(f'md5sum {runtime}/fw/{jar} 2>/dev/null').split() if runtime else []
+    return out[0] if out else None
+
+
+def identity(bundle: str) -> dict:
+    """The device, and the Westlake framework the app's own runtime has: each managed app runs from a runtime
+    of its own. adapter-runtime-bcp.jar is Westlake's part of the framework (framework.jar, Android's, is the
+    same in every build). framework_current: the same jar as the Play Store host's runtime, which a restage
+    of the phone's framework always renews."""
+    runtime = runtime_of(bundle)
+    mine, store = jar_md5(runtime), jar_md5(runtime_of('com.android.vending'))
+    return {'model': sh('param get const.product.model').strip(),
+            'os': sh('param get const.ohos.fullname').strip(),
+            'runtime': runtime,
+            'westlake_jar_md5': mine,
+            'framework_current': (mine == store) if mine and store else None,
+            'framework_id': os.environ.get('WL_FRAMEWORK_ID')}
+
+
+def keep_evidence(bundle: str, seen: set[int], dumps: list[str], tap_ms: int, out: Path) -> dict:
+    """Copies, before anything deletes them: each launched process's Westlake stderr (pids repeat), the crash
+    reports, and hilog lines of those pids from 5 s before the tap on (a filtered slice, as a round's log is)."""
+    kept = {'stderr': {}, 'crash_dumps': [], 'hilog': None}
+    for pid in sorted(seen):
+        remote = f'/data/service/el1/public/appspawnx/adapter_child_{pid}.stderr'
+        local = out / f'stderr-{pid}.txt'
+        if recv(remote, local, timeout=120):
+            kept['stderr'][str(pid)] = {'board': remote, 'copy': str(local)}
+    for name in dumps:
+        local = out / name
+        if recv(f'/data/log/faultlog/faultlogger/{name}', local, timeout=120):
+            kept['crash_dumps'].append(str(local))
+    if seen:
+        start = time.strftime('%m-%d %H:%M:%S', time.localtime(tap_ms / 1000 - 5 + board_offset()))
+        pattern = '|'.join(f' {p} ' for p in sorted(seen))
+        remote = '/data/local/tmp/wl-phone-hilog.txt'
+        sh(f"hilog -x 2>/dev/null | grep -E '{pattern}' > {remote}", timeout=180)
+        local = out / 'hilog.txt'
+        if recv(remote, local, timeout=120):
+            # From 5 s before the tap on (hilog's lines start with the board's "MM-DD HH:MM:SS").
+            lines = local.read_text(errors='replace').splitlines(keepends=True)
+            local.write_text(''.join(line for line in lines if line[:14] >= start))
+            kept['hilog'] = str(local)
+    return kept
+
+
+def board_offset() -> float:
+    """The board's clock minus the host's, in seconds."""
+    board_now = sh('date +%s').strip()
+    return float(board_now) - time.time() if board_now.isdigit() else 0.0
+
+
+def judge_launch(bundle: str, shot: Path, mark: float, seen: set[int] | None = None) -> dict:
+    """How a launch ended, read from outside the app: its ability in front, its process, the screen, crashes;
+    with the evidence the attribution step reads (identity, tap time, pids and their stderr, crash reports,
+    hilog). seen: the bundle's pids observed while waiting (a process that died is no longer listed)."""
+    seen = set(seen or ()) | set(bundle_pids(bundle))
     result = {
         'foreground': foreground(bundle),
         'process': bool(pids(bundle)),
-        'screenshot': shot.name if screenshot(shot) else None,
+        'screenshot': str(shot) if screenshot(shot) else None,
         'crash_dumps': crash_dumps_since(mark, bundle),
+        'tap_ms': int(mark * 1000),
+        'pids': sorted(seen),
+        'identity': identity(bundle),
     }
     result['blank'] = blank(shot) if result['screenshot'] else None
     result['on_screen'] = bool(result['foreground'] and result['process'] and result['blank'] is False
                                and not result['crash_dumps'])
+    result['evidence'] = keep_evidence(bundle, seen, result['crash_dumps'], result['tap_ms'], shot.parent)
     return result

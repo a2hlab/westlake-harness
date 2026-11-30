@@ -166,11 +166,13 @@ def launch(pkg: str, label: str, wait: int, out: Path) -> dict:
     step['icon'] = {'page': page, 'x': x, 'y': y}
     mark = time.time()
     phone.tap(x, y)
+    seen = set()
     for _ in range(max(1, wait // 5)):
         time.sleep(5)
+        seen |= set(phone.bundle_pids(pkg))
         if phone.foreground(pkg) and time.time() - mark >= 20:
             break
-    step.update(phone.judge_launch(pkg, out / 'launch.jpeg', mark))
+    step.update(phone.judge_launch(pkg, out / 'launch.jpeg', mark, seen))
     step['seconds'] = round(time.time() - mark)
     phone.home()
     return step
