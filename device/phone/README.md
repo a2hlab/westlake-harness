@@ -11,7 +11,7 @@ screenshots. Nothing is staged by the PC and nothing reaches into an app's proce
 | `user_round.py <tag> "<name>\|<package>"...` | per app: open its Play Store page (its Play link, as a tap on such a link opens it; `--search` types its name on OH's keyboard instead), tap Install, accept Westlake's install confirmation, wait for the installer to make it an OH app, find its icon on the home pages by its label, tap it, judge the launch |
 | `reboot_check.py <tag> ["<label>\|<package>"...]` | reboot, then: did the boot service bring up the spawn router, the installer helper, Play services and the Play Store; and does each named app open from its icon (`--no-reboot` reads the running board) |
 | `phone.py` | what both share: hdc, wake/unlock, taps, the keyboard, screenshots, the icon finder, the launch judgement |
-| `profiles/<board>.json` | positions that depend on the board: OH's keyboard keys, the Store's controls (`oneplus6-oh70`: OnePlus 6, 1080x2280, OH 7.0 + SceneBoard) |
+| `profiles/<board>.json` | positions that depend on the board: OH's keyboard keys, the Store's controls (`oneplus6-oh70`: OnePlus 6, 1080x2280, OH 7.0 + SceneBoard; `oneplus-nord-n30`: Nord N30 5G, 1080x2400, OH 7.0, westlake-oneplus ports/larry) |
 
 Settings as `device/config.sh` names them: `WL_SC` (evidence goes to `$WL_SC/inputs/logs/<tag>/`), `HDC`,
 `HDC_TARGET`. A Windows `hdc.exe` under WSL goes through `device/hdc_wsl.sh`.
@@ -50,9 +50,29 @@ reports copied by name, and `hilog.txt`, the hilog lines of those pids from 5 s 
 - Apps the on-device installer set up ran an older Westlake framework than the Play hosts: their runtimes are
   cloned from an installed app's, and a restage renews only the hosts' (`identity.framework_current` false).
 
+## OnePlus Nord N30 (2026-11-30)
+
+Set up like the OnePlus 6 on its OH 7.0 port (Wi-Fi, framework, Play hosts signed in, installer), then
+`user_round.py --profile oneplus-nord-n30`: 8 of 8 apps installed from the Play Store (or already installed) open
+from their icons (Speedtest, Goodreads, Pocket Casts, Simplenote, Files by Google, Microsoft To Do, Wikipedia,
+Feedly). On the way the round found: a fresh phone's first Store install had no runtime to clone (westlake #197),
+and a Store the boot script restarted in between ignored the app link and showed its home page, where the round's
+Install search tapped into another app's page (nothing was installed); the round now taps nothing until the Store's
+log shows it took the app's own link.
+
+After the N30 got Westlake's boot service and bundle manager extension in its images (westlake-oneplus #10),
+`reboot_check.py` found the boot service had started the router, the installer helper and both Play hosts by
+itself; 7 of the 8 apps opened from their icons. Goodreads crashed on every start since that reboot, in its Bugsnag
+NDK library (the round kept the crash reports and stderr; it opens on a OnePlus 6). Google Keep then installed
+from the Store unsigned and opened.
+
 ## Lessons kept in the tools
 
 - Nothing comes to the front while the phone is locked: every step wakes and unlocks first, and the run keeps
   the screen on.
-- The Store keeps its page when it is running: the link is given to a fresh start.
+- The Store keeps its page when it is running: the link is given to a fresh start, and nothing is tapped until
+  the Store's log shows it received that link (`open_details`).
+- OH's launcher adds a new bundle's icon some seconds after the install: the icon finder looks again.
+- An app is an OH app when it is registered for the spawn router (its `.start`), whatever its installer
+  request's RESULT says (an app the PC set up after a failed request keeps the old RESULT).
 - Text typed through OH's `uitest` or key events never reaches a Westlake view; taps on OH's keyboard do.

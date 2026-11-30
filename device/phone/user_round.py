@@ -78,6 +78,23 @@ def blue_button(shot: Path, prof: dict, x: int) -> int | None:
     return None
 
 
+def open_details(store: dict, pkg: str, link: str, tries: int = 3) -> bool:
+    """A fresh Store given the app's link; True once the Store's log shows it received that link."""
+    for _ in range(tries):
+        for pid in phone.pids(store['bundle']) + phone.pids(store['bundle'] + ':background'):
+            phone.sh(f'kill -9 {pid}')
+        time.sleep(2)
+        phone.sh(f"aa start -b {store['bundle']} -a {store['ability']} -U '{link}' -A android.intent.action.VIEW"
+                 f" >/dev/null")
+        for _ in range(6):
+            time.sleep(5)
+            for pid in phone.pids(store['bundle']):
+                log = f'/data/service/el1/public/appspawnx/adapter_child_{pid}.stderr'
+                if phone.sh(f"grep -c 'details?id={pkg}' {log} 2>/dev/null").strip() not in ('', '0'):
+                    return True
+    return False
+
+
 def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> dict:
     """Installs pkg from the Play Store as a user does: its details page, opened by the app's Play link (as a tap
     on such a link in a browser or message opens it), or with search, its name typed on OH's keyboard and the
@@ -106,10 +123,13 @@ def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> d
             return step
         x = store['install_tap_x']
     else:
-        # The Store started on the app's details page (a cold start: a running Store keeps its page).
+        # The Store started on the app's details page (a cold start: a running Store keeps its page). Nothing is
+        # tapped until the Store's own log shows it took this link: a Store something else restarted in between
+        # (the boot script keeps it running) shows its home page, where a tap could open another app's page.
         link = f'https://play.google.com/store/apps/details?id={pkg}'
-        phone.sh(f"aa start -b {store['bundle']} -a {store['ability']} -U '{link}' -A android.intent.action.VIEW"
-                 f" >/dev/null")
+        if not open_details(store, pkg, link):
+            step['result'] = 'the Store did not take the app link'
+            return step
         shot = out / 'details.jpeg'
         # The page or its sheet form (the Store shows either): its full-width button is the first tall run of
         # the Store's blue down a column left of its label (details_install[0]).
@@ -151,8 +171,12 @@ def oh_app(pkg: str) -> dict:
         time.sleep(10)
     props = phone.sh(f'cat {phone.REQUESTS}/{pkg}/{PREPARED} 2>/dev/null')
     fields = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
+    # Registered for the spawn router: an OH app however it was set up (an app the PC set up after a failed
+    # on-device request keeps that request's old RESULT).
+    registered = phone.sh(f'[ -f {phone.REGISTRY}/{pkg}.start ] && echo yes').strip() == 'yes'
     return {'result': result or 'no result within 5 min', 'label': fields.get('label'),
-            'activity': fields.get('activity'), 'installed': result.startswith('installed')}
+            'activity': fields.get('activity'), 'registered': registered,
+            'installed': result.startswith('installed') or registered}
 
 
 def launch(pkg: str, label: str, wait: int, out: Path) -> dict:
