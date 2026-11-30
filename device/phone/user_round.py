@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""user_round.py [--profile P] [--wait S] <tag> "<Store name>|<package>"...
+
+A round the way a user meets each app on a phone with Westlake's on-device installer (westlake #194): open its
+Play Store page (its Play link; --search: type its name on OH's keyboard), install it, accept Westlake's
+install confirmation; then wait for
+the installer to make it an OH app, find its icon on the home screen by its label, tap it, and judge what
+is on screen. Every step is OH input on the screen; nothing reaches into an app.
+
+Per app, $WL_SC/inputs/logs/<tag>/<package>/user-path.json and its screenshots (search, launch); the round's
+summary in $WL_SC/inputs/logs/<tag>/user-path.json. An app the Store shows as installed already is not
+installed again; the rest of its steps run.
+
+Steps and what each records:
+  store    the app's Store page (details.jpeg, or search.jpeg) and the Install tap (stops if no Install button)
+  publish  Westlake's installer published the package (installed/<package>), within 3 min
+  oh_app   westlake_installd's RESULT for it (installed uid=..., or failed: <why>), within 5 min
+  icon     its label (the installer's request) found on a home page: page and position
+  launch   after the tap: OH has its ability in front, its process runs, the screen is not one flat colour,
+           no crash report since the tap (phone.judge_launch); on_screen when all four hold
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import phone  # noqa: E402
+
+PREPARED = 'request.properties'
+
+
+def install_y(shot: Path, prof: dict) -> int | None:
+    """The Install button of the first result, found as runs of the Store's blue in the button column (a
+    button reads as two runs, split by its white label). A button starting above y=400 on a 2280-high screen
+    belongs to a sponsored first card, so the next one is the app's. None when there is no blue button."""
+    from PIL import Image
+    store = prof['store']
+    im = Image.open(shot).convert('RGB')
+    sx, sy = im.width / prof['screen'][0], im.height / prof['screen'][1]
+    runs, cur = [], []
+    for y in range(150, 1400):
+        r, g, b = im.getpixel((int(store['install_column_x'] * sx), int(y * sy)))
+        if b > 180 and r < 60 and 60 < g < 120:
+            cur.append(y)
+        elif cur:
+            if len(cur) > 20:
+                runs.append([cur[0], cur[-1]])
+            cur = []
+    buttons = []
+    for r in runs:
+        if buttons and r[0] - buttons[-1][1] < 20:
+            buttons[-1][1] = r[1]
+        else:
+            buttons.append(r)
+    if not buttons:
+        return None
+    first = buttons[1] if buttons[0][0] > 400 and len(buttons) > 1 else buttons[0]
+    return sum(first) // 2
+
+
+def blue_button(shot: Path, prof: dict, x: int) -> int | None:
+    """The middle of the first button of the Store's blue (a run of 60+ rows) down column x, or None."""
+    from PIL import Image
+    im = Image.open(shot).convert('RGB')
+    sx, sy = im.width / prof['screen'][0], im.height / prof['screen'][1]
+    run = []
+    for y in range(300, prof['screen'][1] - 200):
+        r, g, b = im.getpixel((int(x * sx), int(y * sy)))
+        if b > 180 and r < 60 and 60 < g < 120:
+            run.append(y)
+        elif run:
+            if len(run) >= 60:
+                return (run[0] + run[-1]) // 2
+            run = []
+    return None
+
+
+def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> dict:
+    """Installs pkg from the Play Store as a user does: its details page, opened by the app's Play link (as a tap
+    on such a link in a browser or message opens it), or with search, its name typed on OH's keyboard and the
+    first result's Install (a sponsored result can come first: the link is the default for that reason)."""
+    store = prof['store']
+    step = {'already_published': phone.sh(f'[ -d {phone.INSTALLED}/{pkg} ] && echo yes').strip() == 'yes',
+            'via': 'search' if search else 'link'}
+    if step['already_published']:
+        return step
+    for pid in phone.pids(store['bundle']) + phone.pids(store['bundle'] + ':background'):
+        phone.sh(f'kill -9 {pid}')
+    phone.wake()
+    if search:
+        # A fresh Store, its search tab, the field (OH's keyboard opens), the name typed and searched.
+        phone.sh(f"aa start -b {store['bundle']} -a {store['ability']} >/dev/null; sleep {store['start_wait']}")
+        phone.tap(*store['search_tab'], wait=6)
+        phone.tap(*store['search_field'], wait=4)
+        phone.type_text(prof, name)
+        time.sleep(10)
+        shot = out / 'search.jpeg'
+        phone.screenshot(shot)
+        y = install_y(shot, prof) if shot.exists() else None
+        step['install_y'] = y
+        if y is None:
+            step['result'] = 'no Install button on the search page'
+            return step
+        x = store['install_tap_x']
+    else:
+        # The Store started on the app's details page (a cold start: a running Store keeps its page).
+        link = f'https://play.google.com/store/apps/details?id={pkg}'
+        phone.sh(f"aa start -b {store['bundle']} -a {store['ability']} -U '{link}' -A android.intent.action.VIEW"
+                 f" >/dev/null")
+        shot = out / 'details.jpeg'
+        # The page or its sheet form (the Store shows either): its full-width button is the first tall run of
+        # the Store's blue down a column left of its label (details_install[0]).
+        x, y = store['details_install'][0], None
+        for _ in range(store['details_wait'] // 10):
+            time.sleep(10)
+            if phone.screenshot(shot):
+                y = blue_button(shot, prof, x)
+                if y:
+                    break
+        step['install_y'] = y
+        if not y:
+            step['result'] = 'no Install button on the details page'
+            return step
+    # Install; Westlake's confirmation (a sub-window of type 1001 of the Store) comes once the download is
+    # done: wait for it (the search path closes OH's keyboard first), confirm. Then the published package.
+    phone.sh(f"uinput -T -c {x} {y} >/dev/null 2>&1;"
+             f" for i in $(seq 1 36); do sleep 5; hidumper -s WindowManagerService -a '-a' 2>/dev/null"
+             f" | grep '{store['bundle']}' | grep -q ' 1001 ' && break; done", timeout=240)
+    if search:
+        phone.tap(*store['close_keyboard'])
+    time.sleep(8)
+    phone.screenshot(out / 'confirm.jpeg')
+    phone.tap(*store['confirm'])
+    for _ in range(18):
+        if phone.sh(f'[ -d {phone.INSTALLED}/{pkg} ] && echo yes').strip() == 'yes':
+            step['result'] = 'published'
+            return step
+        time.sleep(10)
+    step['result'] = 'not published within 3 min'
+    return step
+
+
+def oh_app(pkg: str) -> dict:
+    for _ in range(30):
+        result = phone.sh(f'cat {phone.REQUESTS}/{pkg}/RESULT 2>/dev/null').strip()
+        if result:
+            break
+        time.sleep(10)
+    props = phone.sh(f'cat {phone.REQUESTS}/{pkg}/{PREPARED} 2>/dev/null')
+    fields = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
+    return {'result': result or 'no result within 5 min', 'label': fields.get('label'),
+            'activity': fields.get('activity'), 'installed': result.startswith('installed')}
+
+
+def launch(pkg: str, label: str, wait: int, out: Path) -> dict:
+    step = {'label': label}
+    phone.wake()
+    found = phone.find_icon(label)
+    if not found:
+        step['icon'] = None
+        return step
+    page, x, y = found
+    step['icon'] = {'page': page, 'x': x, 'y': y}
+    mark = time.time()
+    phone.tap(x, y)
+    seen = set()
+    for _ in range(max(1, wait // 5)):
+        time.sleep(5)
+        seen |= set(phone.bundle_pids(pkg))
+        if phone.foreground(pkg) and time.time() - mark >= 20:
+            break
+    step.update(phone.judge_launch(pkg, out / 'launch.jpeg', mark, seen))
+    step['seconds'] = round(time.time() - mark)
+    phone.home()
+    return step
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--profile', default='oneplus6-oh70')
+    ap.add_argument('--wait', type=int, default=60, help='seconds to wait for the app after the tap')
+    ap.add_argument('--search', action='store_true', help="find the app by typing its name, not by its Play link")
+    ap.add_argument('tag')
+    ap.add_argument('apps', nargs='+', help='"<Store name>|<package>"')
+    a = ap.parse_args()
+    phone.need('WL_SC')
+    prof = phone.profile(a.profile)
+    logs = Path(os.environ['WL_SC']) / 'inputs/logs' / a.tag
+    summary = []
+    for item in a.apps:
+        name, _, pkg = item.partition('|')
+        if not pkg:
+            raise SystemExit(f'{item}: give "<Store name>|<package>"')
+        out = logs / pkg
+        out.mkdir(parents=True, exist_ok=True)
+        record = {'package': pkg, 'name': name, 'started': time.strftime('%F %T')}
+        record['store'] = store_install(name, pkg, prof, out, a.search)
+        if record['store'].get('already_published') or record['store'].get('result') == 'published':
+            record['oh_app'] = oh_app(pkg)
+            if record['oh_app']['installed'] and record['oh_app']['label']:
+                record['launch'] = launch(pkg, record['oh_app']['label'], a.wait, out)
+        record['on_screen'] = bool(record.get('launch', {}).get('on_screen'))
+        (out / 'user-path.json').write_text(json.dumps(record, indent=1))
+        summary.append(record)
+        print(f"{pkg}: store={record['store'].get('result', 'already')}"
+              f" oh_app={record.get('oh_app', {}).get('result', '-')[:40]}"
+              f" icon={record.get('launch', {}).get('icon')} on_screen={record['on_screen']}", flush=True)
+    (logs / 'user-path.json').write_text(json.dumps(summary, indent=1))
+    print(f"{sum(r['on_screen'] for r in summary)}/{len(summary)} on screen from their icon")
+
+
+if __name__ == '__main__':
+    main()
