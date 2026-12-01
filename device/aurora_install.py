@@ -48,8 +48,24 @@ def asked(board: Board, package: str) -> int:
     return int(out.strip()) if out.strip().isdigit() else 0
 
 
-def button(board: Board, words: re.Pattern):
-    views = board.views()
+def all_views(board: Board) -> list:
+    """The views of every window, in creation order: explore.py's views() keeps one window (the last with something to
+    tap), and Westlake's install confirmation is a window of its own that it passed over (NordVPN, 2026-12-02: the
+    dialog was never tapped, and the next app's link closed it as declined)."""
+    size = board.shell(f"wc -c < {board.log}").strip()
+    start = int(size) + 1 if size.isdigit() else 1
+    board.send("v")
+    text = ""
+    for _ in range(10):
+        time.sleep(1)
+        text = board.shell(f"tail -c +{start} {board.log} | grep 'VT '", timeout=60)
+        if board.DUMP_END in text:
+            break
+    return [v for block in text.split("VT ==== root[")[1:] for v in board.parse(block)]
+
+
+def button(board: Board, words: re.Pattern, every_window: bool = False):
+    views = all_views(board) if every_window else board.views()
     hits = [v for v in views if words.match(v.text.strip())]
     clickable = [v for v in hits if v.clickable]
     return (clickable or hits or [None])[0]
@@ -115,7 +131,10 @@ def install(hdc: str, serial: str, package: str, out: Path, name: str = "") -> d
             return r
         time.sleep(4)
         board.screenshot(Path(f"{shot}-confirm"))
-        ok = button(board, CONFIRM)
+        # The confirmation's window is the newest: its matching control is the last one.
+        hits = [v for v in all_views(board) if CONFIRM.match(v.text.strip())]
+        ok = ([v for v in hits if v.clickable] or hits or [None])[-1]
+        r["confirmed_with"] = ok.text if ok is not None else None
         if ok is not None:
             board.tap(*ok.centre())
         for _ in range(30):
