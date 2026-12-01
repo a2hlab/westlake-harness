@@ -87,15 +87,35 @@ class Launcher:
         y, left, right = self.h * 52 // 100, self.w // 6, self.w * 5 // 6
         for _ in range(6):   # to the first page
             self.b.shell(f"uinput -T -m {left} {y} {right} {y} 250 >/dev/null; sleep 1")
-        for page in range(7):
+        last = None
+        for page in range(30):
             # The page must have settled: a dump taken during the page animation misplaces the icons.
             time.sleep(3)
             xy = self.find(package)
             if xy:
                 self.b.shell(f"uinput -T -c {xy[0]} {xy[1]} >/dev/null")
                 return {"page": page, "xy": list(xy)}
+            # The last page: a swipe left the icons where they were (the D600 had 8+ pages on 2026-12-02).
+            icons = self.icons()
+            if icons == last:
+                break
+            last = icons
             self.b.shell(f"uinput -T -m {right} {y} {left} {y} 250 >/dev/null")
         return None
+
+    def icons(self) -> list:
+        try:
+            tree = json.loads((self.work / "layout.json").read_text())
+        except (OSError, ValueError):
+            return []
+        found, stack = [], [tree]
+        while stack:
+            node = stack.pop()
+            a = node.get("attributes", {})
+            if a.get("id", "").startswith("AppIcon_Image_"):
+                found.append((a["id"], a.get("bounds")))
+            stack.extend(node.get("children", []))
+        return sorted(found)
 
 
 def pid_of(board: Board, package: str) -> int | None:
