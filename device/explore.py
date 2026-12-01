@@ -94,7 +94,12 @@ class Board:
             return ""
 
     def send(self, command: str) -> None:
-        self.shell(f"echo '{command}' > {self.CHANNEL}")
+        # The framework reads a mailbox of the app's own process, noice_tap.<pid>, in the /data/local/tmp the app
+        # sees (westlake §704). An app launched from the home screen sees a private /data/local/tmp (a folder in its
+        # own data), so the mailbox is reached through /proc/<pid>/root; for any other launch that path is the
+        # board's own /data/local/tmp. The shared file stays for frameworks older than the per-process mailbox.
+        mailbox = f"/proc/{self.child}/root{self.CHANNEL}.{self.child}"
+        self.shell(f"echo '{command}' > {mailbox}; echo '{command}' > {self.CHANNEL}")
 
     def alive(self) -> bool:
         return self.shell(f"[ -d /proc/{self.child} ] && echo A").strip() == "A"
@@ -320,7 +325,9 @@ def explore(device, seconds: int, out: Path, shot_every: int, settle: float) -> 
             device.start()   # Back left the app on the phone: bring it back, as a user would
             backs_here = 0
         steps.append({"t": round(time.monotonic() - t0, 1), "screen": screen, "views": len(views),
-                      "clickable": sum(v.clickable for v in views), **action})
+                      "clickable": sum(v.clickable for v in views),
+                      # The screen's words, for the journey's checks (an error dialog, a login gate).
+                      "texts": sorted({v.text[:80] for v in views if v.text.strip()})[:40], **action})
         n += 1
         time.sleep(settle)
     if died_at is None and not device.alive():
