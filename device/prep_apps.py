@@ -99,7 +99,9 @@ def main():
                             f"({d['certificate'][:8]}...{d['certificate'][-4:]})",
                 'reference': f"harness device round: {scan.get('app_name') or package}",
                 'rebuild': False, 'modify_or_resign': False, 'launch_activity': scan['main_activities'][0]})
-            if not scan.get('native_abis'):
+            # From the files themselves, not the scan: a Store install can be another version than the one scanned
+            # (Gemini 353 from Aurora is one APK without native code; the scanned 345 had an arm64 split).
+            if not any(n.startswith('lib/arm64-v8a/') for a in [base, *splits] for n in zipfile.ZipFile(a).namelist()):
                 entry['pure_java'] = True
             apps[key] = entry
             lock_path.write_text(json.dumps(lock, indent=1) + ('\n' if text.endswith('\n') else ''))
