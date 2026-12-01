@@ -16,7 +16,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ORDER = ["works", "degraded", "fails", "not installed"]
+ORDER = ["works", "login-gated", "degraded", "fails", "not installed"]
 
 
 def load(tags: list[str]) -> dict:

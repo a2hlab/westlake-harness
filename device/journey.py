@@ -20,6 +20,7 @@ failure: the journey graded what came before it.
 
 Grade (one per app):
   works       launched, first screen drawn, 3 or more screens, no death, no crash, no error dialog, came back
+  login-gated launched and drew, fewer than 3 screens, and a login gate on them: graded up to the login
   degraded    launched and drew, but fewer than 3 screens, an error dialog, or it did not come back
   fails       no launch, a blank first screen, or the process died or crashed
 Writes $WL_SC/inputs/logs/<tag>/<package>/journey.json (with explore.json, checks.json and screenshots beside it)
@@ -195,6 +196,10 @@ def finish(r: dict, out: Path, probe: Board, package: str, marker: str) -> dict:
             r["grade"], r["why"] = "fails", "died" if died else "crash"
         elif blank:
             r["grade"], r["why"] = "fails", "blank first screen"
+        elif (s["explore"]["screens"] or 0) < 3 and r["login_gate"] and not r["errors"] and s["return"] is not False:
+            # Few screens because the app wants an account first: graded up to its login (plan section 2,
+            # "not testable" beyond it), not a defect. Google One's whole app is behind "Sign in".
+            r["grade"], r["why"] = "login-gated", "stops at: " + r["login_gate"][0]
         elif (s["explore"]["screens"] or 0) < 3 or r["errors"] or s["return"] is False:
             r["grade"] = "degraded"
             r["why"] = ("error dialog" if r["errors"] else "did not come back" if s["return"] is False
