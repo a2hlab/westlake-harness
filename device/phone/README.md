@@ -25,7 +25,9 @@ Read from outside the app, ~20–60 s after the tap (`--wait`):
 - `blank`: the screenshot below the status bar is one flat colour (a window that draws nothing);
 - `crash_dumps`: OH crash reports for the bundle written since the tap.
 
-`on_screen` when it is in front, running, not blank and not crashed. The D600 rounds' host-screen check
+`on_screen` when it is in front, running, not blank and not crashed. A crash report about a process the launch never
+saw among the app's (a helper it forked: DuckDuckGo's Crashpad handler, which dies at its `execve` on OH) does not fail a
+launch that is in front and draws; such reports are listed apart (`helper_crash_dumps`). The D600 rounds' host-screen check
 (`lifecycle.screen_state`) compares with the window host's own page; a managed app has no host page, so it does
 not apply here.
 
@@ -72,6 +74,11 @@ from the Store unsigned and opened.
   the screen on.
 - The Store keeps its page when it is running: the link is given to a fresh start, and nothing is tapped until
   the Store's log shows it received that link (`open_details`).
+- Westlake's install confirmation comes once the download is done (on the N30 about 4 min). It is known by the
+  Store's log line `[WL-INSTALL] asking the user: install <package>`, not by a window (the Store's details sheet is a
+  sub-window of type 1001 too); the round waits up to 8 min for it and taps only when a Store sub-window has the
+  focus (the recent-apps view once covered the Store; Back closes it). A tap too early lands on the page, and the
+  next app's tap then answers this app's dialog.
 - OH's launcher adds a new bundle's icon some seconds after the install: the icon finder looks again.
 - An app is an OH app when it is registered for the spawn router (its `.start`), whatever its installer
   request's RESULT says (an app the PC set up after a failed request keeps the old RESULT).

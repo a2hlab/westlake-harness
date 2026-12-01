@@ -13,7 +13,8 @@ installed again; the rest of its steps run.
 
 Steps and what each records:
   store    the app's Store page (details.jpeg, or search.jpeg) and the Install tap (stops if no Install button)
-  publish  Westlake's installer published the package (installed/<package>), within 3 min
+  publish  Westlake's installer published the package (installed/<package>), within 5 min of the confirmation,
+           which comes once the download is done (within 8 min of the Install tap)
   oh_app   westlake_installd's RESULT for it (installed uid=..., or failed: <why>), within 5 min
   icon     its label (the installer's request) found on a home page: page and position
   launch   after the tap: OH has its ability in front, its process runs, the screen is not one flat colour,
@@ -23,6 +24,7 @@ import argparse
 import json
 import os
 import sys
+import re
 import time
 from pathlib import Path
 
@@ -95,6 +97,19 @@ def open_details(store: dict, pkg: str, link: str, tries: int = 3) -> bool:
     return False
 
 
+def dialog_focused(store: dict) -> bool:
+    """Whether OH's focused window is a sub-window (type 1001) of the Store: Westlake's install confirmation."""
+    dump = phone.sh("hidumper -s WindowManagerService -a '-a' 2>/dev/null")
+    focus = re.search(r'Focus window: (\d+)', dump)
+    if not focus:
+        return False
+    for line in dump.splitlines():
+        cols = line.split()
+        if len(cols) > 4 and cols[0].startswith(store['bundle']) and cols[3] == focus.group(1) and cols[4] == '1001':
+            return True
+    return False
+
+
 def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> dict:
     """Installs pkg from the Play Store as a user does: its details page, opened by the app's Play link (as a tap
     on such a link in a browser or message opens it), or with search, its name typed on OH's keyboard and the
@@ -146,20 +161,39 @@ def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> d
             return step
     # Install; Westlake's confirmation (a sub-window of type 1001 of the Store) comes once the download is
     # done: wait for it (the search path closes OH's keyboard first), confirm. Then the published package.
-    phone.sh(f"uinput -T -c {x} {y} >/dev/null 2>&1;"
-             f" for i in $(seq 1 36); do sleep 5; hidumper -s WindowManagerService -a '-a' 2>/dev/null"
-             f" | grep '{store['bundle']}' | grep -q ' 1001 ' && break; done", timeout=240)
+    # The confirmation comes once the download is done (the N30: about 4 min). It is known by the Store's log line
+    # "[WL-INSTALL] asking the user: install <package>", not by a window: the Store's details sheet is a sub-window of
+    # type 1001 too, and a tap before the dialog lands on the page (the next app's tap then answered this one's).
+    asked = (f"for q in $(pidof {store['bundle']}); do cat /data/service/el1/public/appspawnx/adapter_child_$q.stderr;"
+             f" done 2>/dev/null | grep -c 'asking the user: install {pkg} '")
+    before = phone.sh(asked).strip() or '0'
+    shown = phone.sh(f"uinput -T -c {x} {y} >/dev/null 2>&1;"
+                     f" for i in $(seq 1 96); do sleep 5; n=$({asked}); [ \"$n\" -gt {int(before) if before.isdigit() else 0} ] && echo shown && break; done",
+                     timeout=600)
+    if 'shown' not in shown:
+        step['result'] = 'no install confirmation within 8 min (download not done?)'
+        return step
     if search:
         phone.tap(*store['close_keyboard'])
     time.sleep(8)
+    # The tap goes to the confirmation only when a Store sub-window has the focus: the recent-apps view can cover the
+    # Store (the N30, 2026-11-30). Back closes such a view; then look again.
+    for _ in range(3):
+        if dialog_focused(store):
+            break
+        phone.sh('uinput -K -d 2 -u 2 >/dev/null; sleep 3')
+    else:
+        phone.screenshot(out / 'confirm.jpeg')
+        step['result'] = 'the install confirmation does not have the focus'
+        return step
     phone.screenshot(out / 'confirm.jpeg')
     phone.tap(*store['confirm'])
-    for _ in range(18):
+    for _ in range(30):
         if phone.sh(f'[ -d {phone.INSTALLED}/{pkg} ] && echo yes').strip() == 'yes':
             step['result'] = 'published'
             return step
         time.sleep(10)
-    step['result'] = 'not published within 3 min'
+    step['result'] = 'not published within 5 min of the confirmation'
     return step
 
 
