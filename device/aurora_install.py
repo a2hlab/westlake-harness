@@ -34,9 +34,9 @@ CONFIRM = re.compile(r"^(install|安装|安裝|ok|确定|確定|continue|继续)
 
 
 def published(board: Board, package: str) -> bool:
-    # record.properties is the installer's last file: base.apk alone is a publish still being written (Gemini,
-    # 2026-12-02, was taken by the store watcher at that point).
-    return board.shell(f"[ -f {INSTALLED}/{package}/record.properties ] && echo y").strip() == "y"
+    # The installer publishes a package by renaming its whole staging directory into place, so base.apk is there
+    # only once the publish is complete.
+    return board.shell(f"[ -f {INSTALLED}/{package}/base.apk ] && echo y").strip() == "y"
 
 
 def aurora_pids(board: Board) -> list[int]:
