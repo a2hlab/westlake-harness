@@ -173,6 +173,12 @@ def crash_dumps_since(mark: float, bundle: str) -> list[str]:
     return out
 
 
+def dump_pid(name: str) -> int | None:
+    """The pid a crash report is about (its Pid: line)."""
+    m = re.search(r'Pid:(\d+)', sh(f"grep -m1 '^Pid:' /data/log/faultlog/faultlogger/{name} 2>/dev/null"))
+    return int(m.group(1)) if m else None
+
+
 def board_stamp(host_stamp: str) -> str:
     """Crash file names carry the board's local time; the board's clock is read once per call."""
     board_now = sh('date +%Y%m%d%H%M%S').strip()
@@ -278,7 +284,14 @@ def judge_launch(bundle: str, shot: Path, mark: float, seen: set[int] | None = N
         'identity': identity(bundle),
     }
     result['blank'] = blank(shot) if result['screenshot'] else None
-    result['on_screen'] = bool(result['foreground'] and result['process'] and result['blank'] is False
-                               and not result['crash_dumps'])
+    # A report about a process never seen as one of the app's (a helper it forked, such as Crashpad's handler, which
+    # died at its execve: DuckDuckGo 11-30, on screen all the while) does not fail a launch that is in front and
+    # draws; it is kept apart. A report about one of the app's own processes, or of an unknown pid, does.
+    own, helpers = [], []
+    for d in result['crash_dumps']:
+        pid = dump_pid(d)
+        (helpers if pid is not None and pid not in seen and result['process'] else own).append(d)
+    result['helper_crash_dumps'] = helpers
+    result['on_screen'] = bool(result['foreground'] and result['process'] and result['blank'] is False and not own)
     result['evidence'] = keep_evidence(bundle, seen, result['crash_dumps'], result['tap_ms'], shot.parent)
     return result
