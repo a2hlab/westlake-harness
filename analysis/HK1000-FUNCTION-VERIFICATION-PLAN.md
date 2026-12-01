@@ -180,3 +180,48 @@ driver.
 - **Apps behind a login or payment** without an account are graded up to that screen ("not testable").
 - **Static tags over-count; journeys are the truth.** A journey covers the main paths, not every feature; the
   checklist is the contract, and deeper per-app flows are kept for the top apps by usage.
+
+## 10. Execution (from 2026-12-02)
+
+**Who does what.** Two Westlake sessions share the work, one per device family. Gaps found on one side are
+re-verified on the other.
+
+| | D600 board | OnePlus 6 phones (2) |
+|---|---|---|
+| Google | microG + Aurora | official Play services + Play Store (phone 1 re-registered as a phone, westlake #205) |
+| Apps | tier 1, then tier 2, every app through Aurora and the home screen | tier 1 as the second reference; then tier 3+ apps whose Google parts microG cannot serve (Play Integrity, billing) |
+| Hardware | none | camera, Bluetooth, audio, sensors, GNSS |
+| Harness | journey driver, attribution of failed steps, per-tier dashboard | Play-install path (user_round.py), phone fixes |
+| Tags | `d600-j<N>` | `op6-j<N>` |
+
+The Nord N30 does light runs only: its display mapping fails under app load and the phone resets.
+
+**Android reference.** No stock Android phone is attached today. Until one is, a D600 failure is compared with the
+same app on the phones (Westlake with official Play services), and a failure on both is checked by hand.
+
+**Pipeline per app (D600).**
+1. `device/aurora_install.py`: Aurora's page for the app, Install, Westlake's confirmation, published.
+2. The store watcher makes it a home-screen app (its own OH bundle, name and icon).
+3. `device/journey.py`: icon tap, consent, first screen, exploration, Home and back, crashes. Grade: works / degraded /
+   fails, with the reason and the screen words (error dialogs, login gates).
+4. Each *degraded* or *fails* is traced to the API that answered wrongly (section 5, step 6). The fix is verified
+   on every app the scanner says reaches that API, then locked in with a probe.
+
+**Harness changes so far.**
+- `explore.py` reaches home-screen apps: the framework's per-process mailbox is in the app's private
+  `/data/local/tmp`, reached through `/proc/<pid>/root` (westlake-harness #26).
+- `journey.py` (Level 3 journeys) and `aurora_install.py` (#26).
+
+## 11. Gap list (shared)
+
+| Gap | Seen in | Side | State |
+|---|---|---|---|
+| Credential Manager sign-in: microG returns the pre-API-34 result form | Medium, Audiomack | D600 | fixed, westlake #203 |
+| OH's foreground half-timeout stack dump kills slow starters (microG died about once a minute during sign-ins) | microG, Zalo, Threads | both | fixed, westlake #204 |
+| App native libraries staged 0644 (Crashpad cannot execve its handler) | DuckDuckGo, Audiomack | both | fixed, manifest #78 |
+| Play lists the phone as a tablet (no telephony feature claimed) | Uber, X, Instagram | phones | fixed, westlake #205 + re-registration |
+| The on-device installer read every library at once | Zoom (out of memory) | phones | westlake #206 |
+| Zoom says the device CPU is not supported | Zoom | phones | open |
+| Crashpad's handler cannot execve (no linker64 on OH) | DuckDuckGo | phones | open (the app works) |
+| A finished login screen stays on screen until the app is reopened | Audiomack | D600 | open |
+| Play billing unavailable with microG | Audiomack (and every paid in-app purchase) | D600 | by design of the route |
