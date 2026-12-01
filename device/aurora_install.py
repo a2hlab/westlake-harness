@@ -81,6 +81,42 @@ def shows_name(board: Board, name: str) -> bool:
     return any(words[0] in t for t in texts)
 
 
+def declined(board: Board, package: str) -> int:
+    pids = " ".join(map(str, aurora_pids(board)))
+    out = board.shell(f"for q in {pids}; do cat /data/service/el1/public/appspawnx/adapter_child_$q.stderr; done"
+                      f" 2>/dev/null | grep -c 'the user declined: install {package}$'")
+    return int(out.strip()) if out.strip().isdigit() else 0
+
+
+def confirm(board: Board, probe: Board, package: str, target, shot: Path, attempt: int) -> str:
+    """One Install tap and its confirmation: published, no confirmation, declined, or not published."""
+    before, refused = asked(probe, package), declined(probe, package)
+    board.tap(*target.centre())
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline and asked(probe, package) <= before and not published(probe, package):
+        time.sleep(5)
+    if published(probe, package):
+        return "published"
+    if asked(probe, package) <= before:
+        board.screenshot(Path(f"{shot}-waiting{attempt}"))
+        return "no confirmation"
+    time.sleep(4)
+    board.screenshot(Path(f"{shot}-confirm{attempt}"))
+    if declined(probe, package) > refused:
+        return "declined before it could be answered"
+    # The confirmation's window is the newest: its matching control is the last one.
+    hits = [v for v in all_views(board) if CONFIRM.match(v.text.strip())]
+    ok = ([v for v in hits if v.clickable] or hits or [None])[-1]
+    if ok is None:
+        return "confirmation without a control to confirm"
+    board.tap(*ok.centre())
+    for _ in range(30):
+        if published(probe, package):
+            return "published"
+        time.sleep(10)
+    return "not published"
+
+
 def install(hdc: str, serial: str, package: str, out: Path, name: str = "") -> dict:
     probe = Board(hdc, serial, 0)
     t0 = time.monotonic()
@@ -121,29 +157,24 @@ def install(hdc: str, serial: str, package: str, out: Path, name: str = "") -> d
     if name and not shows_name(board, name):
         r["result"] = "wrong page"
         return r
-    before = asked(probe, package)
-    board.tap(*target.centre())
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline and asked(probe, package) <= before and not published(probe, package):
-        time.sleep(5)
-    if not published(probe, package):
-        if asked(probe, package) <= before:
-            r["result"] = "no confirmation"
-            board.screenshot(Path(f"{shot}-waiting"))
-            return r
-        time.sleep(4)
-        board.screenshot(Path(f"{shot}-confirm"))
-        # The confirmation's window is the newest: its matching control is the last one.
-        hits = [v for v in all_views(board) if CONFIRM.match(v.text.strip())]
-        ok = ([v for v in hits if v.clickable] or hits or [None])[-1]
-        r["confirmed_with"] = ok.text if ok is not None else None
-        if ok is not None:
-            board.tap(*ok.centre())
-        for _ in range(30):
-            if published(probe, package):
+    r["attempts"] = []
+    for attempt in range(3):
+        # Westlake's confirmation can go away by itself just after it opens (2026-12-02: Aurora opened a window
+        # of its own at the same moment, and the dismissal counts as declined); Aurora then offers Install again.
+        if attempt:
+            target = None
+            for _ in range(6):
+                time.sleep(4)
+                target = button(board, INSTALL)
+                if target is not None:
+                    break
+            if target is None:
                 break
-            time.sleep(10)
-    r["result"] = "published" if published(probe, package) else "not published"
+        r["attempts"].append(confirm(board, probe, package, target, shot, attempt))
+        if published(probe, package):
+            break
+    r["result"] = "published" if published(probe, package) else (r["attempts"][-1] if r["attempts"] else
+                                                                     "not published")
     r["seconds"] = round(time.monotonic() - t0, 1)
     return r
 
