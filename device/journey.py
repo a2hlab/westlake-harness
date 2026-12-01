@@ -53,9 +53,12 @@ class Launcher:
 
     def __init__(self, board: Board, work: Path):
         self.b, self.work = board, work
+        self.w, self.h = board.width, board.height
 
     def home(self) -> None:
-        self.b.shell("uinput -T -m 600 1910 600 1100 300 >/dev/null; sleep 2")
+        # OH's home gesture: up from the bottom edge.
+        x = self.w // 2
+        self.b.shell(f"uinput -T -m {x} {self.h - 10} {x} {self.h * 4 // 7} 300 >/dev/null; sleep 2")
 
     def find(self, package: str):
         self.b.shell("rm -f /data/local/tmp/jl.json; uitest dumpLayout -p /data/local/tmp/jl.json >/dev/null 2>&1",
@@ -81,8 +84,9 @@ class Launcher:
     def open(self, package: str):
         """Taps the package's icon; its page and position, or None when no page has it."""
         self.home()
+        y, left, right = self.h * 52 // 100, self.w // 6, self.w * 5 // 6
         for _ in range(6):   # to the first page
-            self.b.shell("uinput -T -m 200 1000 1000 1000 250 >/dev/null; sleep 1")
+            self.b.shell(f"uinput -T -m {left} {y} {right} {y} 250 >/dev/null; sleep 1")
         for page in range(7):
             # The page must have settled: a dump taken during the page animation misplaces the icons.
             time.sleep(3)
@@ -90,7 +94,7 @@ class Launcher:
             if xy:
                 self.b.shell(f"uinput -T -c {xy[0]} {xy[1]} >/dev/null")
                 return {"page": page, "xy": list(xy)}
-            self.b.shell("uinput -T -m 1000 1000 200 1000 250 >/dev/null")
+            self.b.shell(f"uinput -T -m {right} {y} {left} {y} 250 >/dev/null")
         return None
 
 
@@ -127,9 +131,15 @@ def crashes(board: Board, package: str, marker: str) -> list[str]:
     return found
 
 
-def journey(hdc: str, serial: str, package: str, out: Path, seconds: int) -> dict:
+def sized(board: Board, size: tuple[int, int]) -> Board:
+    board.width, board.height = size
+    return board
+
+
+def journey(hdc: str, serial: str, package: str, out: Path, seconds: int,
+            size: tuple[int, int] = (1200, 1920)) -> dict:
     out.mkdir(parents=True, exist_ok=True)
-    probe = Board(hdc, serial, 0)
+    probe = sized(Board(hdc, serial, 0), size)
     launcher = Launcher(probe, out)
     marker = "/data/local/tmp/journey.start"
     probe.shell(f"aa force-stop {package} >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; touch {marker}")
@@ -150,7 +160,7 @@ def journey(hdc: str, serial: str, package: str, out: Path, seconds: int) -> dic
     if not pid:
         r["grade"], r["why"] = "fails", "no icon" if not icon else "no process"
         return finish(r, out, probe, package, marker)
-    board = Board(hdc, serial, pid)
+    board = sized(Board(hdc, serial, pid), size)
     time.sleep(6)   # the first screen draws
     (out / "consent").mkdir(exist_ok=True)
     consent = checks.run(board, [{"do": "consent"}], out / "consent")
@@ -217,6 +227,7 @@ def main() -> int:
     p.add_argument("--serial", required=True)
     p.add_argument("--tag", required=True)
     p.add_argument("--seconds", type=int, default=120)
+    p.add_argument("--size", default="1200x1920", help="the screen in pixels, WxH (D600 1200x1920)")
     p.add_argument("--list", type=Path, help="name|package lines (the matrix's tier lists)")
     p.add_argument("packages", nargs="*")
     a = p.parse_args()
@@ -227,7 +238,8 @@ def main() -> int:
     summary_path = root / "journey.json"
     summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
     for package in packages:
-        r = journey(a.hdc, a.serial, package, root / package, a.seconds)
+        size = tuple(int(v) for v in a.size.lower().split("x"))
+        r = journey(a.hdc, a.serial, package, root / package, a.seconds, size)
         summary[package] = {k: r.get(k) for k in ("grade", "why", "errors", "login_gate", "crashes")}
         summary_path.write_text(json.dumps(summary, indent=1, ensure_ascii=False) + "\n")
         print(f"{package}: {r['grade']} {r.get('why', '')}", flush=True)
