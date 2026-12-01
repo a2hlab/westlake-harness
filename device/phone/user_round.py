@@ -223,11 +223,17 @@ def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> d
     return step
 
 
-def oh_app(pkg: str) -> dict:
+def oh_app(pkg: str, since: int = 0) -> dict:
+    """The installer helper's RESULT for the package, written at or after since (board epoch seconds): a request
+    directory keeps the RESULT of the request before it (an uninstall's \"failed: not an app Westlake set up\" was read
+    as the new install's result, Zoom 11-30)."""
+    result = ''
     for _ in range(30):
-        result = phone.sh(f'cat {phone.REQUESTS}/{pkg}/RESULT 2>/dev/null').strip()
-        if result:
-            break
+        stamp = phone.sh(f'stat -c %Y {phone.REQUESTS}/{pkg}/RESULT 2>/dev/null').strip()
+        if stamp.isdigit() and int(stamp) >= since:
+            result = phone.sh(f'cat {phone.REQUESTS}/{pkg}/RESULT 2>/dev/null').strip()
+            if result:
+                break
         time.sleep(10)
     props = phone.sh(f'cat {phone.REQUESTS}/{pkg}/{PREPARED} 2>/dev/null')
     fields = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
@@ -281,9 +287,12 @@ def main():
         out = logs / pkg
         out.mkdir(parents=True, exist_ok=True)
         record = {'package': pkg, 'name': name, 'started': time.strftime('%F %T')}
+        board_now = phone.sh('date +%s').strip()
+        since = int(board_now) if board_now.isdigit() else 0
         record['store'] = store_install(name, pkg, prof, out, a.search)
         if record['store'].get('already_published') or record['store'].get('result') == 'published':
-            record['oh_app'] = oh_app(pkg)
+            # a fresh install's result is one written after this app's turn began
+            record['oh_app'] = oh_app(pkg, 0 if record['store'].get('already_published') else since)
             if record['oh_app']['installed'] and record['oh_app']['label']:
                 record['launch'] = launch(pkg, record['oh_app']['label'], a.wait, out)
         record['on_screen'] = bool(record.get('launch', {}).get('on_screen'))
