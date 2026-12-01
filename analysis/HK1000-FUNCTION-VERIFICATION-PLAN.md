@@ -210,12 +210,13 @@ same app on the phones (Westlake with official Play services), and a failure on 
 **Harness changes so far.**
 - `explore.py` reaches home-screen apps: the framework's per-process mailbox is in the app's private
   `/data/local/tmp`, reached through `/proc/<pid>/root` (westlake-harness #26).
-- `journey.py` (Level 3 journeys) and `aurora_install.py` (#26).
+- `journey.py` (Level 3 journeys) and `aurora_install.py` (#26). The Aurora path needs westlake #207.
 
 ## 11. Gap list (shared)
 
 | Gap | Seen in | Side | State |
 |---|---|---|---|
+| A new want for a running app (link, notification tap) was dropped: no onNewIntent | Aurora links; notification taps | both | fixed, westlake #207 |
 | Credential Manager sign-in: microG returns the pre-API-34 result form | Medium, Audiomack | D600 | fixed, westlake #203 |
 | OH's foreground half-timeout stack dump kills slow starters (microG died about once a minute during sign-ins) | microG, Zalo, Threads | both | fixed, westlake #204 |
 | App native libraries staged 0644 (Crashpad cannot execve its handler) | DuckDuckGo, Audiomack | both | fixed, manifest #78 |
