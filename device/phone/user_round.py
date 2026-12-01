@@ -97,6 +97,29 @@ def open_details(store: dict, pkg: str, link: str, tries: int = 3) -> bool:
     return False
 
 
+def confirm_y(shot: Path, default: int) -> int:
+    """Where the confirmation's INSTALL button is: 84 px above the bottom edge of the dialog's white box, found in a
+    column right of the button's text. The dialog's height follows its text (Teams on a OnePlus 6: the button at y 1268;
+    Anki 1362; the N30 1383): the profile's fixed point missed it once."""
+    try:
+        from PIL import Image
+        im = Image.open(shot).convert('RGB')
+    except Exception:
+        return default
+    x = min(980, im.width - 20)
+    start, best = None, None
+    for y in range(im.height):
+        r, g, b = im.getpixel((x, y))
+        white = r > 235 and g > 235 and b > 235
+        if white and start is None:
+            start = y
+        if (not white or y == im.height - 1) and start is not None:
+            if 300 < y - start < 1000 and start > 500:
+                best = y - 1
+            start = None
+    return best - 84 if best else default
+
+
 def dialog_focused(store: dict) -> bool:
     """Whether OH's focused window is a sub-window (type 1001) of the Store: Westlake's install confirmation."""
     dump = phone.sh("hidumper -s WindowManagerService -a '-a' 2>/dev/null")
@@ -187,7 +210,10 @@ def store_install(name: str, pkg: str, prof: dict, out: Path, search: bool) -> d
         step['result'] = 'the install confirmation does not have the focus'
         return step
     phone.screenshot(out / 'confirm.jpeg')
-    phone.tap(*store['confirm'])
+    cx, cy = store['confirm']
+    cy = confirm_y(out / 'confirm.jpeg', cy)
+    step['confirm_tap'] = [cx, cy]
+    phone.tap(cx, cy)
     for _ in range(30):
         if phone.sh(f'[ -d {phone.INSTALLED}/{pkg} ] && echo yes').strip() == 'yes':
             step['result'] = 'published'
