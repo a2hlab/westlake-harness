@@ -284,6 +284,12 @@ def judge_launch(bundle: str, shot: Path, mark: float, seen: set[int] | None = N
         'identity': identity(bundle),
     }
     result['blank'] = blank(shot) if result['screenshot'] else None
+    # An app that opened Play services' sheet over itself (Google's "Sign in to <app>" / account chooser: LinkedIn
+    # 11-30) has Play services' ability in front, not its own. It is the app's page all the same: in front for the
+    # judgement when the app's process runs and the screen draws, with the covering bundle named.
+    if not result['foreground'] and result['process'] and foreground('com.google.android.gms'):
+        result['foreground'] = True
+        result['covered_by'] = 'com.google.android.gms'
     # A report about a process never seen as one of the app's (a helper it forked, such as Crashpad's handler, which
     # died at its execve: DuckDuckGo 11-30, on screen all the while) does not fail a launch that is in front and
     # draws; it is kept apart. A report about one of the app's own processes, or of an unknown pid, does.

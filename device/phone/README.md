@@ -20,7 +20,8 @@ Settings as `device/config.sh` names them: `WL_SC` (evidence goes to `$WL_SC/inp
 
 Read from outside the app, ~20–60 s after the tap (`--wait`):
 
-- `foreground`: OH has the bundle's ability in front (`aa dump -a`);
+- `foreground`: OH has the bundle's ability in front (`aa dump -a`), or Play services' (a sheet it opened over the
+  app, as Google's "Sign in to <app>": `covered_by`) while the app's process runs;
 - `process`: a process of the bundle runs;
 - `blank`: the screenshot below the status bar is one flat colour (a window that draws nothing);
 - `crash_dumps`: OH crash reports for the bundle written since the tap.
