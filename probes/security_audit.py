@@ -264,9 +264,9 @@ def audit_westlake_source(source_root: Path) -> list[AuditCheck]:
             if suspicious else "no reflection/JIT noice_tap hooks found",
         ))
 
-    play_ch = source_root / "framework/play-services/java/com/westlake/play/PlayServicesChannel.java"
+    play_ch = source_root / "framework/activity/java/PlayServicesChannel.java"
     if not play_ch.is_file():
-        found = list(source_root.glob("framework/play-services/**/PlayServicesChannel.java"))
+        found = list(source_root.glob("framework/**/PlayServicesChannel.java"))
         play_ch = found[0] if found else play_ch
     if play_ch.is_file():
         txt = play_ch.read_text(errors="ignore")

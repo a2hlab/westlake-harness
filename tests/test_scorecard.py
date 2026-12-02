@@ -99,6 +99,22 @@ class ReleaseScorecardTests(unittest.TestCase):
         self.assertEqual(len(rg["journey_improvements"]), 1)
         self.assertEqual(len(rg["contract_regressions"]), 1)
 
+    def test_deduplicates_parent_summary_when_child_contracts_exist(self) -> None:
+        suite_doc = {
+            "device": "OP8T",
+            "gpu_stack": "mesa-adreno",
+            "firmware": "OpenHarmony-7.0.0.38",
+            "results": [
+                {"probe": "bionic-conformance", "passed": True, "verdict": "2 pass, 0 fail"},
+                {"probe": "bionic-conformance/bionic:a", "outcome": "pass", "passed": True, "verdict": "ok"},
+                {"probe": "bionic-conformance/bionic:b", "outcome": "pass", "passed": True, "verdict": "ok"},
+                {"probe": "service-metadata", "passed": True, "verdict": "PASS"},
+            ],
+        }
+        l2 = scorecard._summarize_l2([suite_doc], [], [])
+        self.assertEqual(l2["totals"]["contracts_passed"], 3)
+        self.assertEqual(l2["totals"]["contracts_failed"], 0)
+
     def test_cli_end_to_end_and_fail_on_regression(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
