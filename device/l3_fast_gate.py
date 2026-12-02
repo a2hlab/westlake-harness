@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""Parallel L3 Cluster-Derived Fast-Gate Fleet Runner & Unified Scorecard (ADR-0010 Phase 2).
+
+Runs real functional journeys across the cluster-derived reference set (default:
+``corpus/l3-fast-gate-hk1000.json``) in parallel across one or more OpenHarmony boards
+(Mali D600 + Mesa/Adreno OH 7.0 phones), with optional stock Android oracle delta
+attribution.
+
+Per-app journey (unified across Westlake & OH 7.0 native hosts):
+  0. Ensure installed (supports both single .apk and multi-split .xapk/.apkm via bm install -p).
+  1. Launch via ``aa start`` (or ``journey.py`` icon mode for Westlake managed boards), measure cold start & RSS.
+  2. First screen capture + blank-screen wait + consent tap.
+  3. Bounded interactive explore (uitest dumpLayout safe taps, grid/scroll/Back fallback, perceptual screen diffs).
+  4. Home -> 5s background hidden-CPU check -> relaunch return check.
+  5. Crash forensics (faultlog cppcrash + hilog tells) -> grade (works / login-gated / degraded / fails).
+
+Outputs:
+  <out>/l3-scorecard.json   Structured scorecard by grade, cluster, tier, and GPU stack
+  <out>/REPORT.md           Human-readable Markdown scorecard
+  <out>/contact-sheet.jpg   Labeled grid of live screenshots (ground truth)
+  <out>/<package>/...       Per-app journey.json and screenshots
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from explore import DENY, DENY_ID, TEXT_INPUT, View, choose, grid_points, screen_of  # noqa: E402
+from journey import ERROR, LOGIN, flat  # noqa: E402
+
+CONSENT_BTN = re.compile(
+    r"^(agree|accept|allow|continue|get started|start|next|ok|got it|i agree|accept all|allow all|"
+    r"同意|接受|允许|允許|继续|繼續|开始|開始|知道了|好的|确定|確定)$",
+    re.I,
+)
+BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+CONFLICTING_32BIT_SPLIT_RE = re.compile(r"(^|[._-])(armeabi|armeabi_v7a|armeabi-v7a|x86|mips)([._-]|$)", re.I)
+
+GRADE_ORDER = ("works", "login-gated", "degraded", "fails", "install-failed")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_device_spec(spec: str) -> dict[str, str]:
+    """Parse ``serial[:label[:gpu[:mode]]]`` device descriptor."""
+    parts = spec.split(":")
+    serial = parts[0].strip()
+    if not serial:
+        raise ValueError(f"Empty device serial in spec: {spec!r}")
+    label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else serial
+    gpu = parts[2].strip() if len(parts) > 2 and parts[2].strip() else "unknown"
+    mode = parts[3].strip() if len(parts) > 3 and parts[3].strip() else "oh-native"
+    return {"serial": serial, "label": label, "gpu": gpu, "mode": mode}
+
+
+def shard_apps_balanced(apps: list[dict[str, Any]], device_count: int) -> list[list[dict[str, Any]]]:
+    """Greedy LPT size-balanced sharding so heavy bundles do not pile onto one board."""
+    if device_count <= 0:
+        return []
+    buckets: list[list[dict[str, Any]]] = [[] for _ in range(device_count)]
+    weights = [0.0] * device_count
+    ordered = sorted(apps, key=lambda a: (-float(a.get("size_mb") or 50.0), a.get("package") or ""))
+    for app in ordered:
+        idx = min(range(device_count), key=lambda i: (weights[i], len(buckets[i])))
+        buckets[idx].append(app)
+        weights[idx] += float(app.get("size_mb") or 50.0) + 40.0
+    return buckets
+
+
+def select_install_splits(apk_names: list[str]) -> list[str]:
+    """Choose arm64-compatible split APKs from an XAPK/APKM archive."""
+    apks = [n for n in apk_names if n.lower().endswith(".apk")]
+    has_arm64 = any("arm64" in n.lower() for n in apks)
+    selected: list[str] = []
+    for name in sorted(apks):
+        low = Path(name).name.lower()
+        if has_arm64 and "arm64" not in low and CONFLICTING_32BIT_SPLIT_RE.search(low):
+            continue
+        selected.append(name)
+    return selected
+
+
+def parse_uitest_views(tree: dict[str, Any]) -> list[View]:
+    """Convert OH ``uitest dumpLayout`` JSON tree into ``explore.View`` instances."""
+    out: list[View] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        attrs = node.get("attributes") or {}
+        bounds = attrs.get("bounds") or ""
+        m = BOUNDS_RE.search(bounds)
+        if m:
+            x1, y1, x2, y2 = (int(v) for v in m.groups())
+            w, h = x2 - x1, y2 - y1
+            if w > 4 and h > 4:
+                cls = str(attrs.get("type") or "View")
+                vid = str(attrs.get("id") or "-")
+                text = str(attrs.get("text") or attrs.get("description") or "").strip()
+                clickable = str(attrs.get("clickable") or "").lower() == "true" or cls in {"Button", "Image"}
+                out.append(View(cls, vid, x1, y1, w, h, clickable, text))
+        children = node.get("children")
+        if isinstance(children, list):
+            stack.extend(reversed(children))
+    return out
+
+
+def image_dhash(image: Path) -> str | None:
+    """Compute a 64-bit difference hash (dHash) to detect visual screen transitions."""
+    try:
+        from PIL import Image
+
+        with Image.open(image) as im:
+            g = im.convert("L").resize((9, 8))
+            px = list(g.get_flattened_data()) if hasattr(g, "get_flattened_data") else list(g.getdata())
+        bits = 0
+        for row in range(8):
+            base = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if px[base + col] > px[base + col + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return None
+
+
+def hamming_hex(a: str | None, b: str | None) -> int:
+    if not a or not b:
+        return 0
+    return (int(a, 16) ^ int(b, 16)).bit_count()
+
+
+def oh_blind_tap_points(w: int, h: int) -> list[tuple[str, int, int]]:
+    """High-yield tap coordinates when OH uitest cannot inspect inside an Android surface.
+
+    Targets common consent/modal/CTA positions first (lower-center CTA 71%, bottom-right Agree 93%,
+    bottom-center Continue 91%, center dialog 58%, 80%) before falling back to explore.grid_points.
+    """
+    priority = [
+        ("cta-71", w // 2, h * 71 // 100),
+        ("cta-84", w // 2, h * 84 // 100),
+        ("agree-br", w * 75 // 100, h * 93 // 100),
+        ("cta-91", w // 2, h * 91 // 100),
+        ("dlg-58", w // 2, h * 58 // 100),
+        ("cta-80", w // 2, h * 80 // 100),
+        ("dlg-50", w // 2, h * 50 // 100),
+    ]
+    return priority + grid_points(w, h)
+
+
+def compute_delta(oh_grade: str, android_grade: str | None) -> str:
+    """Attribute OH grade relative to a stock Android reference oracle."""
+    if not android_grade:
+        return "no-oracle"
+    if android_grade in {"fails", "install-failed"} and oh_grade in {"fails", "install-failed"}:
+        return "both-fail"
+    if oh_grade == android_grade:
+        return "parity"
+    if oh_grade in {"works", "login-gated"} and android_grade in {"works", "login-gated"}:
+        return "parity"
+    if android_grade in {"works", "login-gated"} and oh_grade in {"degraded", "fails", "install-failed"}:
+        return "westlake-gap"
+    if oh_grade in {"works", "login-gated"} and android_grade in {"degraded", "fails"}:
+        return "oh-better"
+    return "delta-other"
+
+
+def grade_journey(
+    *,
+    installed: bool,
+    pid: int | None,
+    first_flat: bool | None,
+    visual_screens: int,
+    view_screens: int,
+    died_at: float | None,
+    crashes: list[str],
+    errors: list[str],
+    login_gate: list[str],
+    return_ok: bool | None,
+    hilog_faults: list[str],
+) -> tuple[str, str]:
+    """Deterministic L3 functional grading matching ``device/journey.py`` semantics."""
+    if not installed:
+        return "install-failed", "bundle install failed"
+    if not pid:
+        return "fails", "no process started"
+    if died_at is not None:
+        return "fails", f"process died at {died_at}s"
+    if crashes:
+        return "fails", f"native crash ({crashes[0]})"
+    if first_flat is True:
+        return "fails", "blank first screen"
+    effective_screens = max(visual_screens, view_screens)
+    if hilog_faults:
+        return "degraded", f"hilog tell: {hilog_faults[0]}"
+    if effective_screens < 2 and login_gate and not errors and return_ok is not False:
+        return "login-gated", f"stops at: {login_gate[0]}"
+    if errors:
+        return "degraded", f"error dialog: {errors[0]}"
+    if return_ok is False:
+        return "degraded", "did not return to foreground after Home"
+    if effective_screens < 2:
+        return "degraded", "fewer than 2 distinct screens reached"
+    return "works", ""
+
+
+class HdcBoard:
+    """Resilient OH device transport over hdc / hdc_wsl.sh."""
+
+    def __init__(self, hdc: str, serial: str, transfer_dir: Path | None = None):
+        self.base_cmd = shlex.split(hdc) + ["-t", serial]
+        self.serial = serial
+        self.transfer_dir = transfer_dir
+        self.width, self.height = 1080, 2400
+
+    def _invalidate_wsl_cache(self) -> None:
+        cache = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"wl-wsl-interop-{os.getuid()}"
+        try:
+            cache.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def shell(self, command: str, timeout: int = 30) -> tuple[int, str]:
+        last_rc, last_out = 1, ""
+        for attempt in range(3):
+            try:
+                proc = subprocess.run(
+                    self.base_cmd + ["shell", command],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_rc, last_out = 124, ""
+                self._invalidate_wsl_cache()
+                time.sleep(0.4)
+                continue
+            out = proc.stdout.replace("\r", "")
+            err = proc.stderr.replace("\r", "")
+            last_rc, last_out = proc.returncode, out
+            if "UtilAcceptVsock" in (out + err):
+                self._invalidate_wsl_cache()
+                time.sleep(0.4)
+                continue
+            if proc.returncode == 0 or out.strip():
+                return proc.returncode, out
+            if attempt < 2:
+                time.sleep(0.4)
+        return last_rc, last_out
+
+    def send_file(self, local_file: Path, remote_path: str, timeout: int = 180) -> bool:
+        staged: Path | None = None
+        src = local_file
+        if self.transfer_dir is not None and local_file.parent.resolve() != self.transfer_dir.resolve():
+            self.transfer_dir.mkdir(parents=True, exist_ok=True)
+            staged = self.transfer_dir / f"s_{self.serial[-8:]}_{os.getpid()}_{int(time.time() * 1000)}_{local_file.name}"
+            shutil.copy2(local_file, staged)
+            src = staged
+        try:
+            for attempt in range(3):
+                try:
+                    proc = subprocess.run(
+                        self.base_cmd + ["file", "send", src.name, remote_path],
+                        cwd=str(src.parent),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=timeout,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._invalidate_wsl_cache()
+                    time.sleep(0.5)
+                    continue
+                if proc.returncode == 0 and "Fail" not in (proc.stdout + proc.stderr):
+                    return True
+                if "UtilAcceptVsock" in (proc.stdout + proc.stderr):
+                    self._invalidate_wsl_cache()
+                time.sleep(0.5)
+            return False
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    def recv_file(self, remote_path: str, local_file: Path, timeout: int = 60) -> bool:
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.unlink(missing_ok=True)
+        staged: Path | None = None
+        dst = local_file
+        if self.transfer_dir is not None and local_file.parent.resolve() != self.transfer_dir.resolve():
+            self.transfer_dir.mkdir(parents=True, exist_ok=True)
+            staged = self.transfer_dir / f"r_{self.serial[-8:]}_{os.getpid()}_{int(time.time() * 1000)}_{local_file.name}"
+            staged.unlink(missing_ok=True)
+            dst = staged
+        try:
+            for attempt in range(3):
+                try:
+                    proc = subprocess.run(
+                        self.base_cmd + ["file", "recv", remote_path, dst.name],
+                        cwd=str(dst.parent),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=timeout,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._invalidate_wsl_cache()
+                    time.sleep(0.5)
+                    continue
+                if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                    if staged is not None:
+                        shutil.copy2(staged, local_file)
+                    return True
+                if "UtilAcceptVsock" in (proc.stdout + proc.stderr):
+                    self._invalidate_wsl_cache()
+                time.sleep(0.5)
+            return False
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    def detect_profile(self) -> dict[str, str]:
+        _rc, out = self.shell(
+            "echo MODEL=$(param get const.product.model 2>/dev/null); "
+            "echo FW=$(param get const.ohos.fullname 2>/dev/null); "
+            "echo API=$(param get const.ohos.apiversion 2>/dev/null); "
+            "echo SIZE=$(hidumper -s RenderService -a screen 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}' | head -n 1)",
+            timeout=25,
+        )
+        info: dict[str, str] = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                info[k.strip().lower()] = v.strip()
+        sz = info.get("size", "")
+        if "x" in sz:
+            try:
+                w, h = (int(x) for x in sz.split("x", 1))
+                if w >= 400 and h >= 400:
+                    self.width, self.height = w, h
+            except ValueError:
+                pass
+        return info
+
+    def screenshot(self, local_target: Path, remote_tag: str) -> bool:
+        remote = f"/data/local/tmp/l3_shot_{remote_tag}.jpeg"
+        self.shell(f"power-shell wakeup >/dev/null 2>&1; rm -f {remote}; snapshot_display -f {remote} >/dev/null 2>&1", 35)
+        ok = self.recv_file(remote, local_target, timeout=45)
+        self.shell(f"rm -f {remote}", 15)
+        return ok
+
+    def dump_views(self, local_json: Path, remote_tag: str) -> list[View]:
+        remote = f"/data/local/tmp/l3_ui_{remote_tag}.json"
+        self.shell(f"rm -f {remote}; uitest dumpLayout -p {remote} >/dev/null 2>&1", 25)
+        if not self.recv_file(remote, local_json, timeout=30):
+            return []
+        self.shell(f"rm -f {remote}", 15)
+        try:
+            tree = json.loads(local_json.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return []
+        return parse_uitest_views(tree)
+
+    def tap(self, x: int, y: int) -> None:
+        self.shell(f"uinput -T -c {x} {y} >/dev/null 2>&1", 15)
+
+    def scroll(self) -> None:
+        cx = self.width // 2
+        self.shell(f"uinput -T -m {cx} {self.height * 3 // 4} {cx} {self.height // 4} 300 >/dev/null 2>&1", 15)
+
+    def back(self) -> None:
+        self.shell("uinput -K -d 2 -u 2 >/dev/null 2>&1", 15)
+
+    def home(self) -> None:
+        cx = self.width // 2
+        self.shell(f"uinput -T -m {cx} {self.height - 12} {cx} {self.height * 4 // 7} 300 >/dev/null 2>&1", 15)
+
+    def pid_of(self, package: str) -> int | None:
+        _rc, out = self.shell(f"pidof {shlex.quote(package)} 2>/dev/null", 15)
+        toks = out.split()
+        return int(toks[0]) if toks and toks[0].isdigit() else None
+
+    def foreground_bundle(self) -> str:
+        _rc, out = self.shell('aa dump -a 2>/dev/null | grep -B3 "state #FOREGROUND"', 20)
+        m = re.search(r"bundle name \[([^\]]+)\]", out)
+        return m.group(1) if m else ""
+
+    def rss_kb(self, pid: int) -> int | None:
+        _rc, out = self.shell(f"grep -m1 '^VmRSS:' /proc/{pid}/status 2>/dev/null", 10)
+        m = re.search(r"(\d+)", out)
+        return int(m.group(1)) if m else None
+
+    def sample_cpu_pct(self, pid: int, window_s: float = 2.0) -> float | None:
+        def read_jiffies() -> int | None:
+            _rc, out = self.shell(f"cat /proc/{pid}/stat 2>/dev/null", 10)
+            parts = out.rsplit(")", 1)[-1].split()
+            if len(parts) < 13:
+                return None
+            try:
+                return int(parts[11]) + int(parts[12])
+            except ValueError:
+                return None
+
+        j0 = read_jiffies()
+        if j0 is None:
+            return None
+        time.sleep(window_s)
+        j1 = read_jiffies()
+        if j1 is None:
+            return None
+        # Standard Linux USER_HZ=100 -> 100 jiffies/sec per core.
+        return round(max(0.0, (j1 - j0) / window_s), 1)
+
+
+def _find_main_ability(board: HdcBoard, package: str) -> str | None:
+    _rc, out = board.shell(f"bm dump -n {shlex.quote(package)} 2>/dev/null", 25)
+    if not out.strip() or "error:" in out.lower():
+        return None
+    for pat in (
+        r'"mainElementName"\s*:\s*"([^"]+)"',
+        r'"mainAbility"\s*:\s*"([^"]+)"',
+        r'"name"\s*:\s*"([^"]*Activity[^"]*)"',
+    ):
+        m = re.search(pat, out)
+        if m and m.group(1):
+            return m.group(1)
+    return None
+
+
+def _ensure_installed(
+    board: HdcBoard,
+    package: str,
+    apk_path: Path | None,
+    staging_root: Path,
+) -> tuple[bool, bool, str]:
+    """Return (is_installed, installed_by_us, detail)."""
+    if _find_main_ability(board, package):
+        return True, False, "already installed"
+    if apk_path is None or not apk_path.exists():
+        return False, False, f"not installed and bundle missing ({apk_path})"
+
+    safe_pkg = re.sub(r"[^A-Za-z0-9_.-]+", "_", package)
+    remote_dir = f"/data/local/tmp/l3inst_{safe_pkg}"
+    board.shell(f"rm -rf {remote_dir} && mkdir -p {remote_dir}", 20)
+
+    local_stage = staging_root / f"stage_{safe_pkg}_{int(time.time())}"
+    local_stage.mkdir(parents=True, exist_ok=True)
+    try:
+        suffix = apk_path.suffix.lower()
+        split_files: list[Path] = []
+        if suffix == ".apk":
+            dst = local_stage / "base.apk"
+            shutil.copy2(apk_path, dst)
+            split_files = [dst]
+        else:
+            with zipfile.ZipFile(apk_path) as zf:
+                chosen = select_install_splits(zf.namelist())
+                if not chosen:
+                    return False, False, "bundle has no compatible arm64 APK splits"
+                for inner in chosen:
+                    out_file = local_stage / Path(inner).name
+                    with zf.open(inner) as src, out_file.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    split_files.append(out_file)
+
+        for sf in split_files:
+            if not board.send_file(sf, f"{remote_dir}/{sf.name}", timeout=240):
+                return False, False, f"hdc file send failed for {sf.name}"
+
+        _rc, inst_out = board.shell(f"bm install -p {remote_dir} 2>&1", timeout=240)
+        ok = "successfully" in inst_out.lower()
+        return ok, ok, inst_out.strip().replace("\n", " | ")[:240]
+    finally:
+        shutil.rmtree(local_stage, ignore_errors=True)
+        board.shell(f"rm -rf {remote_dir}", 20)
+
+
+def run_oh_native_journey(
+    hdc: str,
+    device: dict[str, str],
+    app: dict[str, Any],
+    apk_dir: Path | None,
+    out_dir: Path,
+    staging_root: Path,
+    seconds: int = 35,
+    cleanup: bool = False,
+) -> dict[str, Any]:
+    package = app["package"]
+    app_out = out_dir / package
+    app_out.mkdir(parents=True, exist_ok=True)
+    safe_tag = re.sub(r"[^A-Za-z0-9]+", "_", f"{device['serial']}_{package}")[-36:]
+    board = HdcBoard(hdc, device["serial"], transfer_dir=staging_root)
+    profile = board.detect_profile()
+
+    apk_path = (apk_dir / app["filename"]) if (apk_dir and app.get("filename")) else None
+    installed, installed_by_us, install_detail = _ensure_installed(board, package, apk_path, staging_root)
+    result: dict[str, Any] = {
+        "package": package,
+        "device": {**device, **profile},
+        "primary_cluster": app.get("primary_cluster"),
+        "clusters": app.get("clusters") or [],
+        "tier": app.get("tier"),
+        "install": {"ok": installed, "installed_by_us": installed_by_us, "detail": install_detail},
+        "steps": {},
+        "errors": [],
+        "login_gate": [],
+        "crashes": [],
+        "hilog_faults": [],
+    }
+    if not installed:
+        result["grade"], result["why"] = grade_journey(
+            installed=False, pid=None, first_flat=None, visual_screens=0, view_screens=0,
+            died_at=None, crashes=[], errors=[], login_gate=[], return_ok=None, hilog_faults=[],
+        )
+        (app_out / "journey.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        return result
+
+    ability = _find_main_ability(board, package) or f"{package}.MainActivity"
+    marker = f"/data/local/tmp/l3_mark_{safe_tag}"
+    board.shell(
+        f"aa force-stop {shlex.quote(package)} >/dev/null 2>&1; "
+        f"power-shell wakeup >/dev/null 2>&1; touch {marker}",
+        20,
+    )
+
+    t0 = time.monotonic()
+    _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
+    pid: int | None = None
+    front = ""
+    for _ in range(10):
+        time.sleep(2.0)
+        pid = pid or board.pid_of(package)
+        front = board.foreground_bundle()
+        if pid and front == package:
+            break
+    cold_start_s = round(time.monotonic() - t0, 1)
+    rss_kb = board.rss_kb(pid) if pid else None
+    result["steps"]["launch"] = {
+        "ability": ability,
+        "pid": pid,
+        "in_front": front == package,
+        "cold_start_s": cold_start_s,
+        "rss_kb": rss_kb,
+        "start_out": start_out.strip()[:160],
+    }
+
+    visual_hashes: list[str] = []
+    view_screens: set[str] = set()
+    all_texts: list[str] = []
+    first_flat: bool | None = None
+    died_at: float | None = None
+    return_ok: bool | None = None
+    hidden_cpu_pct: float | None = None
+    steps_log: list[dict[str, Any]] = []
+
+    if pid:
+        # First screen + blank wait (up to 18s for Unity/Unreal/Superpack cold init)
+        time.sleep(4.0)
+        waited = 4.0
+        first_shot = app_out / "first.jpeg"
+        first_views: list[View] = []
+        while True:
+            board.screenshot(first_shot, safe_tag)
+            first_flat = flat(first_shot)
+            first_views = board.dump_views(app_out / "first_ui.json", safe_tag)
+            if first_flat is False or waited >= 18.0 or board.pid_of(package) is None:
+                break
+            time.sleep(4.5)
+            waited += 4.5
+        dh = image_dhash(first_shot)
+        if dh:
+            visual_hashes.append(dh)
+        if first_views:
+            view_screens.add(screen_of(first_views))
+            all_texts.extend(v.text for v in first_views if v.text)
+
+        # Consent auto-accept
+        consent_tapped = None
+        for v in first_views:
+            if v.text and CONSENT_BTN.match(v.text.strip()) and not DENY.search(v.text):
+                cx, cy = v.centre()
+                board.tap(cx, cy)
+                consent_tapped = v.text.strip()
+                time.sleep(2.5)
+                break
+        result["steps"]["first"] = {
+            "flat": first_flat,
+            "views": len(first_views),
+            "waited_s": waited,
+            "consent_tapped": consent_tapped,
+        }
+
+        # Interactive explore
+        ex_t0 = time.monotonic()
+        tried: set[str] = set()
+        scrolled: dict[str, int] = {}
+        grid_idx = 0
+        gpts = oh_blind_tap_points(board.width, board.height)
+        step_n = 0
+        empty_uitest_streak = 0 if first_views else 1
+        while time.monotonic() - ex_t0 < seconds:
+            cur_pid = board.pid_of(package)
+            if cur_pid is None:
+                died_at = round(time.monotonic() - ex_t0, 1)
+                break
+            views = [] if empty_uitest_streak >= 2 else board.dump_views(app_out / f"ui_{step_n:02d}.json", safe_tag)
+            if views:
+                empty_uitest_streak = 0
+                sc = screen_of(views)
+                view_screens.add(sc)
+                all_texts.extend(v.text for v in views if v.text)
+            else:
+                empty_uitest_streak += 1
+                sc = f"empty-{step_n}"
+
+            target = choose(views, tried) if views else None
+            if target is not None:
+                tried.add(target.key())
+                x, y = target.centre()
+                board.tap(x, y)
+                act: dict[str, Any] = {"tap": [x, y], "text": target.text[:60]}
+            elif grid_idx < len(gpts) and (not views or scrolled.get(sc, 0) >= 1):
+                lbl, gx, gy = gpts[grid_idx]
+                grid_idx += 1
+                board.tap(gx, gy)
+                act = {"grid_tap": [gx, gy], "grid": lbl}
+            elif scrolled.get(sc, 0) < 1:
+                scrolled[sc] = scrolled.get(sc, 0) + 1
+                board.scroll()
+                act = {"scroll": True}
+            else:
+                board.back()
+                act = {"back": True}
+
+            steps_log.append({"step": step_n, "t": round(time.monotonic() - ex_t0, 1), "views": len(views), **act})
+            step_n += 1
+            time.sleep(2.0)
+            if step_n in (2, 4, 7) or (time.monotonic() - ex_t0 >= seconds):
+                shot = app_out / f"step-{step_n:02d}.jpeg"
+                if board.screenshot(shot, safe_tag):
+                    sdh = image_dhash(shot)
+                    if sdh and all(hamming_hex(sdh, prev) >= 6 for prev in visual_hashes):
+                        visual_hashes.append(sdh)
+
+        final_shot = app_out / "final.jpeg"
+        if board.screenshot(final_shot, safe_tag):
+            fdh = image_dhash(final_shot)
+            if fdh and all(hamming_hex(fdh, prev) >= 6 for prev in visual_hashes):
+                visual_hashes.append(fdh)
+
+        result["steps"]["explore"] = {
+            "seconds": round(time.monotonic() - ex_t0, 1),
+            "steps": len(steps_log),
+            "view_screens": len(view_screens),
+            "visual_screens": len(visual_hashes),
+            "died_at": died_at,
+        }
+
+        # Background -> Hidden CPU -> Relaunch return check
+        if died_at is None and board.pid_of(package) is not None:
+            board.home()
+            time.sleep(3.0)
+            bg_pid = board.pid_of(package)
+            if bg_pid is not None:
+                hidden_cpu_pct = board.sample_cpu_pct(bg_pid, window_s=2.0)
+            board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} >/dev/null 2>&1", 20)
+            time.sleep(4.0)
+            ret_pid = board.pid_of(package)
+            ret_front = board.foreground_bundle()
+            return_ok = (ret_pid is not None) and (ret_front == package)
+            board.screenshot(app_out / "return.jpeg", safe_tag)
+            result["steps"]["return"] = {
+                "ok": return_ok,
+                "same_pid": ret_pid == pid,
+                "hidden_cpu_pct": hidden_cpu_pct,
+                "rss_kb_after": board.rss_kb(ret_pid) if ret_pid else None,
+            }
+
+    # Forensics: cppcrash + hilog tells
+    _rc, crash_names = board.shell(f"find /data/log/faultlog/temp -newer {marker} -name 'cppcrash-*' 2>/dev/null", 20)
+    crashes_found: list[str] = []
+    for cname in crash_names.split():
+        _rc2, head = board.shell(f"grep -m2 -E '^(Process name|Reason)' {shlex.quote(cname)} 2>/dev/null", 15)
+        if f"Process name:{package}" in head:
+            m = re.search(r"Reason:(.*)", head)
+            crashes_found.append(f"{Path(cname).name}: {m.group(1).strip() if m else '?'}")
+
+    hilog_faults: list[str] = []
+    if pid:
+        _rc3, hlog = board.shell(
+            f"hilog -x -P {pid} 2>/dev/null | grep -E 'OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|UnsatisfiedLinkError' | head -n 5",
+            20,
+        )
+        hilog_faults = [line.strip()[:160] for line in hlog.splitlines() if line.strip()]
+
+    errors = sorted({t for t in all_texts if ERROR.search(t)})[:6]
+    login_gate = sorted({t for t in all_texts if LOGIN.search(t.strip())})[:5]
+    result["errors"] = errors
+    result["login_gate"] = login_gate
+    result["crashes"] = crashes_found
+    result["hilog_faults"] = hilog_faults
+    result["grade"], result["why"] = grade_journey(
+        installed=installed,
+        pid=pid,
+        first_flat=first_flat,
+        visual_screens=len(visual_hashes),
+        view_screens=len(view_screens),
+        died_at=died_at,
+        crashes=crashes_found,
+        errors=errors,
+        login_gate=login_gate,
+        return_ok=return_ok,
+        hilog_faults=hilog_faults,
+    )
+
+    board.shell(f"aa force-stop {shlex.quote(package)} >/dev/null 2>&1; rm -f {marker}", 15)
+    if cleanup and installed_by_us:
+        board.shell(f"bm uninstall -n {shlex.quote(package)} >/dev/null 2>&1", 45)
+    (app_out / "journey.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    return result
+
+
+def build_scorecard(
+    results: list[dict[str, Any]],
+    gate_doc: dict[str, Any],
+    android_oracle: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Roll up per-app journey results into the ADR-0010 unified scorecard."""
+    oracle = android_oracle or {}
+    grades = Counter()
+    deltas = Counter()
+    by_cluster: dict[str, Counter[str]] = defaultdict(Counter)
+    by_gpu: dict[str, Counter[str]] = defaultdict(Counter)
+    by_tier: dict[str, Counter[str]] = defaultdict(Counter)
+
+    rows: list[dict[str, Any]] = []
+    for r in sorted(results, key=lambda x: (GRADE_ORDER.index(x["grade"]) if x["grade"] in GRADE_ORDER else 9, x["package"])):
+        pkg = r["package"]
+        grade = r["grade"]
+        android_grade = oracle.get(pkg)
+        delta = compute_delta(grade, android_grade)
+        grades[grade] += 1
+        deltas[delta] += 1
+        gpu = (r.get("device") or {}).get("gpu") or "unknown"
+        by_gpu[gpu][grade] += 1
+        by_tier[f"tier_{r.get('tier', '?')}"][grade] += 1
+        for c in r.get("clusters") or ():
+            by_cluster[c][grade] += 1
+        rows.append(
+            {
+                "package": pkg,
+                "device": (r.get("device") or {}).get("label"),
+                "firmware": (r.get("device") or {}).get("fw"),
+                "gpu": gpu,
+                "tier": r.get("tier"),
+                "primary_cluster": r.get("primary_cluster"),
+                "clusters": r.get("clusters") or [],
+                "grade": grade,
+                "why": r.get("why") or "",
+                "android_grade": android_grade,
+                "delta": delta,
+                "cold_start_s": (r.get("steps") or {}).get("launch", {}).get("cold_start_s"),
+                "rss_kb": (r.get("steps") or {}).get("launch", {}).get("rss_kb"),
+                "visual_screens": (r.get("steps") or {}).get("explore", {}).get("visual_screens"),
+                "view_screens": (r.get("steps") or {}).get("explore", {}).get("view_screens"),
+                "return_ok": (r.get("steps") or {}).get("return", {}).get("ok"),
+                "hidden_cpu_pct": (r.get("steps") or {}).get("return", {}).get("hidden_cpu_pct"),
+                "crashes": len(r.get("crashes") or ()),
+            }
+        )
+
+    return {
+        "generated_at": utc_now(),
+        "total_apps": len(rows),
+        "populated_clusters": gate_doc.get("populated_cluster_count", len(by_cluster)),
+        "grades": {g: grades[g] for g in GRADE_ORDER if grades[g]},
+        "deltas": dict(sorted(deltas.items())),
+        "by_gpu": {gpu: dict(sorted(cnt.items())) for gpu, cnt in sorted(by_gpu.items())},
+        "by_tier": {t: dict(sorted(cnt.items())) for t, cnt in sorted(by_tier.items())},
+        "by_cluster": {c: dict(sorted(cnt.items())) for c, cnt in sorted(by_cluster.items())},
+        "apps": rows,
+    }
+
+
+def render_markdown(scorecard: dict[str, Any]) -> str:
+    lines = [
+        "# Westlake L3 Cluster-Derived Fast-Gate Scorecard",
+        "",
+        f"Generated: `{scorecard['generated_at']}` · Apps: **{scorecard['total_apps']}** · "
+        f"Clusters covered: **{len(scorecard['by_cluster'])}/{scorecard['populated_clusters']}**",
+        "",
+        "## Overall Grades",
+        "",
+        "| Grade | Count |",
+        "|---|---:|",
+    ]
+    for g, n in scorecard["grades"].items():
+        lines.append(f"| `{g}` | {n} |")
+
+    lines += ["", "## By GPU Stack", "", "| GPU Stack | " + " | ".join(GRADE_ORDER) + " |", "|---|" + "---:|" * len(GRADE_ORDER)]
+    for gpu, cnt in scorecard["by_gpu"].items():
+        lines.append(f"| `{gpu}` | " + " | ".join(str(cnt.get(g, 0)) for g in GRADE_ORDER) + " |")
+
+    lines += ["", "## By Technical Cluster", "", "| Cluster | " + " | ".join(GRADE_ORDER) + " |", "|---|" + "---:|" * len(GRADE_ORDER)]
+    for c, cnt in scorecard["by_cluster"].items():
+        lines.append(f"| `{c}` | " + " | ".join(str(cnt.get(g, 0)) for g in GRADE_ORDER) + " |")
+
+    lines += [
+        "",
+        "## Per-App Journey Results",
+        "",
+        "| App | Device / GPU | Primary Cluster | Grade | Why | Start (s) | Screens (vis/ui) | Return | Hidden CPU% | Crashes |",
+        "|---|---|---|---|---|---:|---|---:|---:|---:|",
+    ]
+    for a in scorecard["apps"]:
+        screens = f"{a['visual_screens'] or 0}/{a['view_screens'] or 0}"
+        ret = "yes" if a["return_ok"] is True else ("no" if a["return_ok"] is False else "-")
+        cpu = f"{a['hidden_cpu_pct']:.1f}" if isinstance(a["hidden_cpu_pct"], (int, float)) else "-"
+        st = f"{a['cold_start_s']:.1f}" if isinstance(a["cold_start_s"], (int, float)) else "-"
+        lines.append(
+            f"| `{a['package']}` | {a['device']} (`{a['gpu']}`) | `{a['primary_cluster']}` | "
+            f"**{a['grade']}** | {a['why']} | {st} | {screens} | {ret} | {cpu} | {a['crashes']} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_contact_sheet(out_dir: Path, rows: list[dict[str, Any]], dest: Path) -> bool:
+    """Create a labeled contact sheet from each app's best screenshot (final -> first -> return)."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    tiles: list[tuple[str, str, Path]] = []
+    for row in rows:
+        pkg = row["package"]
+        app_dir = out_dir / pkg
+        chosen = next((p for p in (app_dir / "final.jpeg", app_dir / "first.jpeg", app_dir / "return.jpeg") if p.exists()), None)
+        if chosen is not None:
+            tiles.append((pkg, row["grade"], chosen))
+    if not tiles:
+        return False
+    cols = min(4, len(tiles))
+    nrows = (len(tiles) + cols - 1) // cols
+    tw, th, bar = 270, 560, 44
+    canvas = Image.new("RGB", (cols * tw, nrows * (th + bar)), (20, 22, 26))
+    draw = ImageDraw.Draw(canvas)
+    colors = {"works": (46, 160, 67), "login-gated": (47, 129, 247), "degraded": (210, 153, 34), "fails": (248, 81, 73)}
+    for idx, (pkg, grade, path) in enumerate(tiles):
+        r, c = divmod(idx, cols)
+        x0, y0 = c * tw, r * (th + bar)
+        try:
+            with Image.open(path) as im:
+                im_r = im.convert("RGB").resize((tw - 8, th - 8))
+                canvas.paste(im_r, (x0 + 4, y0 + bar + 4))
+        except Exception:
+            pass
+        col = colors.get(grade, (130, 130, 130))
+        draw.rectangle([x0 + 2, y0 + 2, x0 + tw - 2, y0 + bar - 2], fill=col)
+        draw.text((x0 + 8, y0 + 6), f"{pkg[:30]}", fill=(255, 255, 255))
+        draw.text((x0 + 8, y0 + 22), f"{grade}", fill=(245, 245, 245))
+    canvas.save(dest, quality=85)
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--gate", type=Path, default=REPO_ROOT / "corpus" / "l3-fast-gate-hk1000.json")
+    parser.add_argument("--apk-dir", type=Path, help="Directory holding APK/XAPK/APKM files for installation")
+    parser.add_argument("--hdc", required=True, help="hdc executable or wrapper script")
+    parser.add_argument(
+        "--devices",
+        required=True,
+        help="Comma-separated serial[:label[:gpu[:mode]]] list to shard the gate across in parallel",
+    )
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for journeys & scorecard")
+    parser.add_argument("--staging-dir", type=Path, help="Optional host staging directory for split extraction (WSL-friendly)")
+    parser.add_argument("--seconds", type=int, default=35, help="Interactive explore duration per app in seconds")
+    parser.add_argument("--limit", type=int, help="Optional limit on number of apps from the gate manifest")
+    parser.add_argument("--android-oracle", type=Path, help="Optional JSON mapping package -> Android reference grade")
+    parser.add_argument("--cleanup", action="store_true", help="Uninstall apps installed by this run afterward")
+    args = parser.parse_args(argv)
+
+    gate_doc = json.loads(args.gate.read_text(encoding="utf-8"))
+    apps = list(gate_doc.get("apps") or [])
+    if args.limit is not None:
+        apps = apps[: args.limit]
+    devices = [parse_device_spec(s) for s in args.devices.split(",") if s.strip()]
+    if not devices:
+        raise SystemExit("No devices specified")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    staging = args.staging_dir or (args.out / "_stage")
+    staging.mkdir(parents=True, exist_ok=True)
+
+    shards = shard_apps_balanced(apps, len(devices))
+    results: list[dict[str, Any]] = []
+
+    def run_shard(dev: dict[str, str], shard: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for app in shard:
+            t0 = time.monotonic()
+            res = run_oh_native_journey(
+                args.hdc,
+                dev,
+                app,
+                args.apk_dir,
+                args.out,
+                staging,
+                seconds=args.seconds,
+                cleanup=args.cleanup,
+            )
+            print(
+                f"[{dev['label']}] {app['package']}: {res['grade']} ({res.get('why', '')}) "
+                f"in {time.monotonic() - t0:.1f}s",
+                flush=True,
+            )
+            out.append(res)
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        futs = [pool.submit(run_shard, dev, shard) for dev, shard in zip(devices, shards) if shard]
+        for fut in concurrent.futures.as_completed(futs):
+            results.extend(fut.result())
+
+    oracle = json.loads(args.android_oracle.read_text(encoding="utf-8")) if args.android_oracle else None
+    scorecard = build_scorecard(results, gate_doc, android_oracle=oracle)
+    (args.out / "l3-scorecard.json").write_text(json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n")
+    (args.out / "REPORT.md").write_text(render_markdown(scorecard), encoding="utf-8")
+    render_contact_sheet(args.out, scorecard["apps"], args.out / "contact-sheet.jpg")
+    print(f"SCORECARD: {json.dumps(scorecard['grades'])}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
