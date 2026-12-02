@@ -1,0 +1,134 @@
+"""Unit tests for the unified ADR-0010 L1-L4 release scorecard generator."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from westlake_gap import cli, scorecard
+
+
+class ReleaseScorecardTests(unittest.TestCase):
+    def _sample_l3(self, grade_a: str = "works", grade_b: str = "degraded") -> dict:
+        return {
+            "apps": [
+                {
+                    "package": "com.example.unity",
+                    "gpu_stack": "mesa-adreno",
+                    "device_label": "OP8T",
+                    "firmware": "OpenHarmony-7.0.0.38",
+                    "tier": 1,
+                    "primary_cluster": "unity",
+                    "clusters": ["unity", "gms_core"],
+                    "grade": grade_a,
+                },
+                {
+                    "package": "com.example.maps",
+                    "gpu_stack": "mali",
+                    "device_label": "D600",
+                    "firmware": "OpenHarmony-6.1.0.31",
+                    "tier": 1,
+                    "primary_cluster": "gms_maps",
+                    "clusters": ["gms_maps"],
+                    "grade": grade_b,
+                    "why": "stuck on consent",
+                },
+            ]
+        }
+
+    def _sample_l2_probe(self, fail_one: bool = False) -> dict:
+        return {
+            "probe": "bionic-conformance",
+            "device": "OP8T",
+            "gpu_stack": "mesa-adreno",
+            "firmware": "OpenHarmony-7.0.0.38",
+            "contracts": [
+                {"name": "bionic:errno-and-strerror", "outcome": "PASS", "detail": "threads=8 bad=0"},
+                {
+                    "name": "bionic:addrinfo-and-netdb",
+                    "outcome": "FAIL" if fail_one else "PASS",
+                    "detail": "offset mismatch" if fail_one else "sizeof=48",
+                },
+                {"name": "bionic:upstream-gtest", "outcome": "ABSENT", "detail": "standalone"},
+            ],
+        }
+
+    def test_build_and_render_markdown(self) -> None:
+        doc = scorecard.build_release_scorecard(
+            release_label="RC-test",
+            runtime_commit="abc1234",
+            l1_corpus={"total_apks": 982, "exclusion_shares": {"32bit_only": 14}},
+            l1_wire=[{"serial": "OP8T", "firmware": "OpenHarmony-7.0.0.38", "gpu_stack": "mesa-adreno",
+                      "checks": [{"name": "symbols", "passed": True}]}],
+            l2_probes=[self._sample_l2_probe(fail_one=False)],
+            l2_security=[{"serial": "OP8T", "firmware": "OpenHarmony-7.0.0.38", "selinux": "Enforcing",
+                          "checks": [{"id": "adr0012:stage-run-sh-ownership", "passed": True, "severity": "p0"}]}],
+            l3_scorecards=[self._sample_l3()],
+        )
+        self.assertEqual(doc["product_compatibility"]["l3_fast_gate"]["total_journeys"], 2)
+        self.assertEqual(doc["product_compatibility"]["l3_fast_gate"]["works_rate_pct"], 50.0)
+        self.assertEqual(doc["engineering_health"]["l2_conformance"]["totals"]["contracts_passed"], 2)
+        self.assertEqual(doc["engineering_health"]["l2_conformance"]["totals"]["contracts_absent"], 1)
+        self.assertTrue(doc["engineering_health"]["l1_static_and_wire"]["wire_all_passed"])
+
+        md = scorecard.render_markdown(doc)
+        self.assertIn("1. Product Compatibility (Primary Metric", md)
+        self.assertIn("2. Engineering Health (Beside Journeys", md)
+        self.assertIn("`abc1234`", md)
+        self.assertIn("`bionic-conformance`", md)
+
+    def test_regression_gate_catches_works_to_fails_and_contract_fail(self) -> None:
+        base = scorecard.build_release_scorecard(
+            release_label="RC-1",
+            runtime_commit="aaa1111",
+            l2_probes=[self._sample_l2_probe(fail_one=False)],
+            l3_scorecards=[self._sample_l3(grade_a="works", grade_b="degraded")],
+        )
+        regressed = scorecard.build_release_scorecard(
+            release_label="RC-2",
+            runtime_commit="bbb2222",
+            l2_probes=[self._sample_l2_probe(fail_one=True)],
+            l3_scorecards=[self._sample_l3(grade_a="fails", grade_b="works")],
+            baseline=base,
+        )
+        rg = regressed["regression_gate"]
+        self.assertFalse(rg["gate_passed"])
+        self.assertEqual(rg["works_to_fails_count"], 1)
+        self.assertEqual(len(rg["journey_improvements"]), 1)
+        self.assertEqual(len(rg["contract_regressions"]), 1)
+
+    def test_cli_end_to_end_and_fail_on_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_l3 = root / "base-l3.json"
+            cur_l3 = root / "cur-l3.json"
+            base_l3.write_text(json.dumps(self._sample_l3(grade_a="works")))
+            cur_l3.write_text(json.dumps(self._sample_l3(grade_a="fails")))
+
+            rc1 = cli.main([
+                "release-scorecard",
+                "--release-label", "RC-1",
+                "--commit", "aaa1111",
+                "--l3-scorecard", str(base_l3),
+                "--out", str(root / "out1"),
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertTrue((root / "out1" / "release-scorecard.json").is_file())
+            self.assertTrue((root / "out1" / "RELEASE-SCORECARD.md").is_file())
+
+            rc2 = cli.main([
+                "release-scorecard",
+                "--release-label", "RC-2",
+                "--commit", "bbb2222",
+                "--l3-scorecard", str(cur_l3),
+                "--baseline", str(root / "out1" / "release-scorecard.json"),
+                "--fail-on-regression",
+                "--out", str(root / "out2"),
+            ])
+            self.assertEqual(rc2, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -278,6 +278,23 @@ def parser() -> argparse.ArgumentParser:
     matrix.add_argument("--limit", type=int, help="optional APK scan limit")
     matrix.add_argument("--per-cluster", type=int, default=2, help="target apps per cluster")
     matrix.add_argument("--max-apps", type=int, default=28, help="max apps in the L3 fast-gate set")
+
+    sc = commands.add_parser(
+        "release-scorecard",
+        help="aggregate ADR-0010 L1-L4 artifacts into a release scorecard and optional regression gate",
+    )
+    sc.add_argument("--release-label", required=True, help="release / RC label")
+    sc.add_argument("--commit", required=True, help="runtime commit SHA or ref")
+    sc.add_argument("--l1-corpus", type=Path, help="L1 corpus summary JSON")
+    sc.add_argument("--l1-wire", action="append", type=Path, default=[], help="L1 OH wire-contract JSON")
+    sc.add_argument("--l2-probe", action="append", type=Path, default=[], help="L2 probe JSON")
+    sc.add_argument("--l2-deqp", action="append", type=Path, default=[], help="L2 dEQP summary JSON")
+    sc.add_argument("--l2-security", action="append", type=Path, default=[], help="L2 host security audit JSON")
+    sc.add_argument("--l3-scorecard", action="append", type=Path, default=[], help="L3 fleet fast-gate scorecard JSON")
+    sc.add_argument("--l4-scorecard", action="append", type=Path, default=[], help="L4 journey scorecard JSON")
+    sc.add_argument("--baseline", type=Path, help="prior release-scorecard.json for regression gating")
+    sc.add_argument("--fail-on-regression", action="store_true", help="exit 1 if regression gate fails")
+    sc.add_argument("--out", required=True, type=Path, help="output directory")
     return root
 
 
@@ -313,6 +330,33 @@ def main(argv: list[str] | None = None) -> int:
         if args.limit is not None:
             cli_args += ["--limit", str(args.limit)]
         return matrix_main(cli_args)
+    if args.command == "release-scorecard":
+        from .scorecard import main as scorecard_main
+
+        cli_args = [
+            "--release-label", args.release_label,
+            "--commit", args.commit,
+            "--out", str(args.out),
+        ]
+        if args.l1_corpus:
+            cli_args += ["--l1-corpus", str(args.l1_corpus)]
+        for p in args.l1_wire:
+            cli_args += ["--l1-wire", str(p)]
+        for p in args.l2_probe:
+            cli_args += ["--l2-probe", str(p)]
+        for p in args.l2_deqp:
+            cli_args += ["--l2-deqp", str(p)]
+        for p in args.l2_security:
+            cli_args += ["--l2-security", str(p)]
+        for p in args.l3_scorecard:
+            cli_args += ["--l3-scorecard", str(p)]
+        for p in args.l4_scorecard:
+            cli_args += ["--l4-scorecard", str(p)]
+        if args.baseline:
+            cli_args += ["--baseline", str(args.baseline)]
+        if args.fail_on_regression:
+            cli_args.append("--fail-on-regression")
+        return scorecard_main(cli_args)
     if args.command == "trace-framework-check":
         import pickle
 
