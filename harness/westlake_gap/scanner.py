@@ -363,13 +363,95 @@ def legacy_init(readelf_text: str) -> dict[str, Any]:
 
 
 _VERSIONED_IMPORT = re.compile(r"\sUND\s+([A-Za-z_][\w.$]*)@([A-Za-z_]\w*)")
+_LIBC_VERSION_API = {
+    "LIBC": 21,
+    "LIBC_N": 24,
+    "LIBC_O": 26,
+    "LIBC_P": 28,
+    "LIBC_Q": 29,
+    "LIBC_R": 30,
+    "LIBC_S": 31,
+    "LIBC_T": 33,
+    "LIBC_U": 34,
+    "LIBC_V": 35,
+}
+_DF_STATIC_TLS = 0x10
+_BITS_32_ABIS = frozenset({"armeabi", "armeabi-v7a", "x86", "mips"})
+
+
+def libc_version_api_level(tag: str) -> int | None:
+    """Map an Android Bionic symbol version tag (LIBC_N..LIBC_37) to its integer API level."""
+    if tag in _LIBC_VERSION_API:
+        return _LIBC_VERSION_API[tag]
+    match = re.fullmatch(r"LIBC_(\d+)", tag)
+    if match:
+        return int(match.group(1))
+    return None
 
 
 def import_versions(readelf_text: str) -> dict[str, Any]:
     """Imports that ask for a symbol version (Bionic's libc: __system_property_read_callback@LIBC_O),
     from readelf's dynamic symbol table."""
     found = {match[1]: match[2] for match in _VERSIONED_IMPORT.finditer(readelf_text)}
-    return {"import_versions": found} if found else {}
+    if not found:
+        return {}
+    tags = sorted(set(found.values()))
+    api_levels = [lvl for tag in tags if (lvl := libc_version_api_level(tag)) is not None]
+    out: dict[str, Any] = {
+        "import_versions": found,
+        "import_version_tags": tags,
+    }
+    if api_levels:
+        out["max_libc_version_api"] = max(api_levels)
+    return out
+
+
+def elf_page_and_tls_signals(data: bytes) -> dict[str, Any]:
+    """Extract ELF PT_LOAD page alignment (4 KB vs 16 KB) and static TLS segment metadata.
+
+    Feeds ADR-0010 L1 static gates (16 KB page-size readiness and DF_STATIC_TLS / PT_TLS arena sizing).
+    """
+    try:
+        from elftools.elf.dynamic import DynamicSection
+        from elftools.elf.elffile import ELFFile
+
+        elf = ELFFile(io.BytesIO(data))
+        load_aligns: list[int] = []
+        pt_tls_memsz = 0
+        pt_tls_filesz = 0
+        pt_tls_align = 0
+        for seg in elf.iter_segments():
+            seg_type = seg["p_type"]
+            if seg_type == "PT_LOAD":
+                load_aligns.append(int(seg["p_align"]))
+            elif seg_type == "PT_TLS":
+                pt_tls_memsz = int(seg["p_memsz"])
+                pt_tls_filesz = int(seg["p_filesz"])
+                pt_tls_align = int(seg["p_align"])
+        has_df_static_tls = False
+        for sec in elf.iter_sections():
+            if not isinstance(sec, DynamicSection):
+                continue
+            try:
+                for tag in sec.iter_tags():
+                    if tag.entry.d_tag == "DT_FLAGS" and (int(tag.entry.d_val) & _DF_STATIC_TLS):
+                        has_df_static_tls = True
+                        break
+            except Exception:
+                continue
+        min_align = min(load_aligns) if load_aligns else None
+        max_align = max(load_aligns) if load_aligns else None
+        return {
+            "pt_load_min_align": min_align,
+            "pt_load_max_align": max_align,
+            "page_size_16k_aligned": bool(load_aligns) and min_align is not None and min_align >= 16384,
+            "has_df_static_tls": has_df_static_tls,
+            "pt_tls_memsz": pt_tls_memsz,
+            "pt_tls_filesz": pt_tls_filesz,
+            "pt_tls_align": pt_tls_align,
+        }
+    except Exception:
+        return {}
 
 
 _SIGNAL_NAMES = ("sigaction", "sigaction64", "sigprocmask", "sigprocmask64", "pthread_sigmask", "pthread_sigmask64")
@@ -849,6 +931,7 @@ def read_elf(
             **bionic_static_mutexes(raw),
             **thread_handles_in_argument(raw),
             **bionic_tls_slots(raw),
+            **elf_page_and_tls_signals(raw),
             **import_versions(text),
             "exported_symbols": sorted(exports),
             "undefined_symbols": sorted(undefined),
@@ -1800,6 +1883,96 @@ def _split_components(feature_splits: dict[str, Any]) -> dict[str, dict[str, int
     return found
 
 
+def _parse_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_component_name(name: str, package: str) -> str:
+    if not name:
+        return ""
+    if name.startswith("."):
+        return f"{package}{name}" if package else name
+    if "." not in name and package:
+        return f"{package}.{name}"
+    return name
+
+
+def provider_manifests(parts: Iterable[Any], package: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (all_providers, foreign_process_providers) across base APK and feature splits."""
+    ns = "{http://schemas.android.com/apk/res/android}"
+    seen: set[tuple[str, str, str]] = set()
+    all_providers: list[dict[str, Any]] = []
+    foreign: list[dict[str, Any]] = []
+    for part in parts:
+        try:
+            manifest = part.get_android_manifest_xml()
+        except Exception:
+            continue
+        if manifest is None:
+            continue
+        app_el = manifest.find("application")
+        app_process = (app_el.get(ns + "process") if app_el is not None else None) or package
+        for elem in manifest.iter("provider"):
+            raw_name = elem.get(ns + "name") or ""
+            name = _normalize_component_name(raw_name, package)
+            if not name:
+                continue
+            authorities = elem.get(ns + "authorities") or ""
+            process = elem.get(ns + "process") or app_process
+            key = (name, authorities, process)
+            if key in seen:
+                continue
+            seen.add(key)
+            rec = {
+                "name": name,
+                "authorities": authorities,
+                "process": process,
+                "exported": str(elem.get(ns + "exported") or "").lower() == "true",
+            }
+            all_providers.append(rec)
+            if process and process != package:
+                foreign.append(rec)
+    all_providers.sort(key=lambda item: (item["name"], item["process"], item["authorities"]))
+    foreign.sort(key=lambda item: (item["name"], item["process"], item["authorities"]))
+    return all_providers, foreign
+
+
+def foreign_process_provider_audit(
+    foreign_providers: Iterable[dict[str, Any]],
+    defined_classes: set[str],
+) -> dict[str, Any]:
+    """Audit manifest providers declared in foreign processes (:notification, :push, etc.) against APK DEXes.
+
+    Detects Meta/Superpack-style providers whose classes are omitted from packaged DEXes and would
+    crash bindApplication if the runtime attempts to instantiate them in the main process.
+    """
+    providers = list(foreign_providers)
+    in_dex = 0
+    dex_absent: list[dict[str, Any]] = []
+    for item in providers:
+        desc = class_name_to_descriptor(item.get("name") or "")
+        if desc and desc in defined_classes:
+            in_dex += 1
+        else:
+            dex_absent.append(item)
+    return {
+        "total": len(providers),
+        "in_dex": in_dex,
+        "dex_absent_count": len(dex_absent),
+        "dex_absent": dex_absent,
+    }
+
+
+def is_32bit_only_abis(abis: Iterable[str]) -> bool:
+    abi_set = {a for a in abis if a}
+    return bool(abi_set) and "arm64-v8a" not in abi_set and bool(abi_set & _BITS_32_ABIS)
+
+
 def apk_metadata(path: Path) -> dict[str, Any]:
     quiet_androguard()
     base = {
@@ -1813,8 +1986,11 @@ def apk_metadata(path: Path) -> dict[str, Any]:
     try:
         container: dict[str, Any] = {}
         feature_splits: dict[str, Any] = {}
+        native_entries: list[str] = []
         if path.suffix.lower() == ".apk":
             apk = APK(str(path), skip_analysis=False)
+            files = apk.get_files() or []
+            native_entries = [name for name in files if name.startswith("lib/") and name.endswith(".so")]
         else:
             with zipfile.ZipFile(path) as archive:
                 try:
@@ -1826,6 +2002,16 @@ def apk_metadata(path: Path) -> dict[str, Any]:
                     raise ValueError("bundle contains no APK files")
                 apk = APK(archive.read(inner_names[0]), raw=True, skip_analysis=False)
                 feature_splits = _feature_splits(archive, inner_names[1:])
+                for inner_name in inner_names:
+                    try:
+                        with _inner_zip(archive, inner_name) as inner_zip:
+                            native_entries.extend(
+                                f"{inner_name}!{member}"
+                                for member in inner_zip.namelist()
+                                if member.startswith("lib/") and member.endswith(".so")
+                            )
+                    except (KeyError, OSError, zipfile.BadZipFile):
+                        continue
                 container = {
                     "container_format": path.suffix.lower().lstrip("."),
                     "split_apks": inner_names,
@@ -1844,25 +2030,35 @@ def apk_metadata(path: Path) -> dict[str, Any]:
                     certificates.add(sha256_bytes(bytes(cert)))
             except Exception:
                 pass
-        files = apk.get_files() or []
-        native_entries = [name for name in files if name.startswith("lib/") and name.endswith(".so")]
-        abis = sorted({name.split("/", 2)[1] for name in native_entries if name.count("/") >= 2})
+        abis = sorted(
+            {
+                entry.split("!", 1)[-1].split("/", 2)[1]
+                for entry in native_entries
+                if entry.split("!", 1)[-1].count("/") >= 2
+            }
+        )
         # Components a feature split declares are the app's, as the package manager merges them:
         # Chrome's launcher and 48 more activities are in its "chrome" split (Brave's, 71 more).
         parts = [apk, *feature_splits.values()]
+        package_name = apk.get_package() or ""
         activity_names = sorted({name for part in parts for name in (part.get_activities() or [])})
+        provider_components, foreign_providers = provider_manifests(parts, package_name)
+        min_sdk = apk.get_min_sdk_version()
+        target_sdk = apk.get_target_sdk_version()
         return {
             **base,
             **container,
             "manifest_available": True,
-            "package": apk.get_package(),
+            "package": package_name or apk.get_package(),
             # The label alone, when androguard cannot read the resource table (newer encodings): five
             # apps lost their whole manifest record, launcher included, to that one failure.
             "app_name": _app_label(apk),
             "version_code": apk.get_androidversion_code(),
             "version_name": apk.get_androidversion_name(),
-            "min_sdk": apk.get_min_sdk_version(),
-            "target_sdk": apk.get_target_sdk_version(),
+            "min_sdk": min_sdk,
+            "target_sdk": target_sdk,
+            "min_sdk_int": _parse_int(min_sdk),
+            "target_sdk_int": _parse_int(target_sdk),
             # A launcher entry may be an <activity-alias>: no class has its name, and what
             # starts is its targetActivity (Organic Maps, Element, Gallery, Fennec).
             "main_activities": sorted({target for part in parts for target in _launch_targets(part)}),
@@ -1873,11 +2069,14 @@ def apk_metadata(path: Path) -> dict[str, Any]:
             "services": sum(len(part.get_services() or []) for part in parts),
             "receivers": sum(len(part.get_receivers() or []) for part in parts),
             "providers": sum(len(part.get_providers() or []) for part in parts),
+            "provider_components": provider_components,
+            "foreign_process_providers": foreign_providers,
             "feature_split_components": _split_components(feature_splits),
             "permissions": sorted(apk.get_permissions() or []),
             "features": sorted(apk.get_features() or []),
             "signing_certificate_sha256": sorted(certificates),
             "abis": abis,
+            "is_32bit_only": is_32bit_only_abis(abis),
             "native_library_entries": len(native_entries),
         }
     except Exception as exc:
@@ -2389,6 +2588,9 @@ def scan_apk(
                     evidence=evidence, reached_from=elf["name"], state=member["state"],
                 ))
 
+    provider_audit, platform_signals = _build_provider_and_signals(
+        identity, defined, inventory, elf_records, selected_elfs
+    )
     findings.sort(key=lambda x: (x["kind"], x["dependency"]["owner"], x["dependency"].get("name") or "", x["dependency"].get("signature") or ""))
     result = {
         "schema_version": SCHEMA_VERSION,
@@ -2402,6 +2604,8 @@ def scan_apk(
             # Each launch activity's superclass chain, up to the first class the APK does not
             # define: which engine base class (libGDX, SDL, Flutter, NativeActivity...) it runs on.
             "launch_activity_chains": _activity_chains(identity.get("main_activities") or [], inventory.superclasses),
+            "foreign_process_provider_audit": provider_audit,
+            "platform_signals": platform_signals,
             "platform_type_references": len(inventory.type_refs),
             "platform_method_references": len(inventory.method_refs),
             "platform_field_references": len(inventory.field_refs),
@@ -2456,6 +2660,135 @@ def scan_apk(
     }
     refresh_scan_summary(result)
     return result
+
+
+_PACKER_LIBRARY_PATTERNS = (
+    ("pairip", ("libpairipcore.so",)),
+    ("dexhelper", ("libdexhelper.so", "libdexhelper-x86.so")),
+    ("jiagu", ("libjiagu.so", "libjiagu_64.so", "libjiagu_a64.so")),
+    ("secneo", ("libdexjni.so", "libsecmain.so", "libsecexe.so")),
+    ("tersafe", ("libtersafe.so", "libtersafe2.so", "libanogs.so")),
+    ("ijiami", ("libexec.so", "libexecmain.so")),
+)
+
+
+def extract_platform_signals(
+    identity: dict[str, Any],
+    defined_classes: set[str],
+    type_refs: Iterable[str],
+    elf_records: Iterable[dict[str, Any]],
+    selected_elfs: Iterable[dict[str, Any]],
+    provider_audit: dict[str, Any],
+) -> dict[str, Any]:
+    """Summarize ADR-0010 L1 static ABI, policy-wall, and engine-cluster signals for one APK."""
+    all_elfs = list(elf_records)
+    sel_elfs = list(selected_elfs)
+    available_abis = sorted({r["abi"] for r in all_elfs if r.get("abi")} | set(identity.get("abis") or ()))
+    arm64_elfs = [r for r in all_elfs if r.get("abi") == "arm64-v8a" and "page_size_16k_aligned" in r]
+    non_16k_arm64 = [r["name"] for r in arm64_elfs if not r.get("page_size_16k_aligned")]
+    static_tls_elfs = [r for r in sel_elfs if r.get("has_df_static_tls")]
+    max_tls_memsz = max((int(r.get("pt_tls_memsz") or 0) for r in sel_elfs), default=0)
+    version_tags = sorted({tag for r in sel_elfs for tag in (r.get("import_version_tags") or ())})
+    version_apis = [lvl for tag in version_tags if (lvl := libc_version_api_level(tag)) is not None]
+
+    so_basenames = {
+        Path(str(r.get("archive_entry") or r.get("name") or "")).name.lower()
+        for r in all_elfs
+    }
+    all_types = set(defined_classes) | set(type_refs)
+    has_prefix = lambda *prefixes: any(t.startswith(prefixes) for t in all_types)
+
+    packers = sorted(
+        label
+        for label, names in _PACKER_LIBRARY_PATTERNS
+        if any(name in so_basenames for name in names)
+    )
+    if any(t.startswith("Lcom/pairip/") for t in defined_classes) and "pairip" not in packers:
+        packers.append("pairip")
+        packers.sort()
+
+    play_integrity = has_prefix(
+        "Lcom/google/android/play/core/integrity/",
+        "Lcom/google/android/gms/safetynet/",
+    )
+    widevine_drm = "Landroid/media/MediaDrm;" in all_types or any(
+        "widevine" in name for name in so_basenames
+    )
+
+    clusters: set[str] = set()
+    if has_prefix("Landroidx/compose/"):
+        clusters.add("compose")
+    if "libflutter.so" in so_basenames or has_prefix("Lio/flutter/embedding/"):
+        clusters.add("flutter")
+    if "libreactnativejni.so" in so_basenames or "libreactnative.so" in so_basenames or has_prefix("Lcom/facebook/react/"):
+        clusters.add("react_native")
+    if "libunity.so" in so_basenames or has_prefix("Lcom/unity3d/player/"):
+        clusters.add("unity")
+    if "libue4.so" in so_basenames or "libunreal.so" in so_basenames or has_prefix("Lcom/epicgames/ue4/", "Lcom/epicgames/unreal/"):
+        clusters.add("unreal")
+    if any(name.startswith("libcocos") for name in so_basenames) or has_prefix("Lorg/cocos2dx/"):
+        clusters.add("cocos")
+    if "libxul.so" in so_basenames or has_prefix("Lorg/mozilla/geckoview/"):
+        clusters.add("geckoview")
+    if "Landroid/webkit/WebView;" in all_types or "libmonochrome.so" in so_basenames or "libchrome.so" in so_basenames:
+        clusters.add("chromium_webview")
+    if has_prefix("Lcom/google/android/gms/auth/", "Landroidx/credentials/", "Lcom/google/android/gms/common/GoogleApiAvailability"):
+        clusters.add("gms_core")
+    if has_prefix("Lcom/google/android/gms/maps/"):
+        clusters.add("gms_maps")
+    if has_prefix("Lcom/android/billingclient/"):
+        clusters.add("play_billing")
+    if "libsuperpack-jni.so" in so_basenames or has_prefix("Lcom/facebook/superpack/", "Lcom/facebook/soloader/"):
+        clusters.add("meta_superpack")
+    if (identity.get("split_count") or 0) > 1 and "arm64-v8a" in available_abis:
+        clusters.add("multi_split_arm64")
+    if provider_audit.get("dex_absent_count", 0) > 0:
+        clusters.add("foreign_dex_absent_provider")
+    if has_prefix("Landroid/hardware/camera2/", "Landroidx/camera/"):
+        clusters.add("camera2")
+    if any(name in so_basenames for name in ("liboboe.so", "libaaudio.so")) or has_prefix("Landroid/media/AudioTrack;", "Landroid/media/MediaCodec;"):
+        clusters.add("native_audio_media")
+    if not (clusters & {"compose", "flutter", "react_native", "unity", "unreal", "cocos", "geckoview"}):
+        clusters.add("view_classic")
+
+    return {
+        "available_abis": available_abis,
+        "arm64_available": "arm64-v8a" in available_abis,
+        "is_32bit_only": is_32bit_only_abis(available_abis),
+        "page_size_16k_ready": not non_16k_arm64,
+        "non_16k_arm64_elf_count": len(non_16k_arm64),
+        "static_tls_elf_count": len(static_tls_elfs),
+        "max_pt_tls_memsz": max_tls_memsz,
+        "import_version_tags": version_tags,
+        "max_libc_version_api": max(version_apis) if version_apis else None,
+        "min_sdk": identity.get("min_sdk_int"),
+        "target_sdk": identity.get("target_sdk_int"),
+        "policy_walls": {
+            "play_integrity": play_integrity,
+            "widevine_drm": widevine_drm,
+            "anti_cheat_or_packer": packers,
+        },
+        "clusters": sorted(clusters),
+    }
+
+
+def _build_provider_and_signals(
+    identity: dict[str, Any],
+    defined: set[str],
+    inventory: DexInventory,
+    elf_records: list[dict[str, Any]],
+    selected_elfs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    audit = foreign_process_provider_audit(identity.get("foreign_process_providers") or [], defined)
+    signals = extract_platform_signals(
+        identity,
+        defined,
+        inventory.type_refs,
+        elf_records,
+        selected_elfs,
+        audit,
+    )
+    return audit, signals
 
 
 def refresh_scan_summary(scan: dict[str, Any]) -> None:

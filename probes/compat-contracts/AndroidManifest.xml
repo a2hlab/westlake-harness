@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.westlake.probe.compat"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <queries>
+        <package android:name="com.google.android.gms" />
+        <package android:name="com.android.vending" />
+        <package android:name="org.westlake.probe.contracts" />
+    </queries>
+
+    <application
+        android:name=".ProbeApplication"
+        android:allowBackup="false"
+        android:label="Westlake Compat Contracts Probe"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <!-- Present in DEX, main process: MUST be instantiated during bindApplication. -->
+        <provider
+            android:name=".LocalProbeProvider"
+            android:authorities="org.westlake.probe.compat.local"
+            android:exported="false" />
+
+        <!-- Intentionally absent from APK DEXes and pinned to a foreign process (Meta :notification pattern).
+             Main-process bindApplication MUST skip it instead of crashing with ClassNotFoundException. -->
+        <provider
+            android:name=".MissingForeignProvider"
+            android:authorities="org.westlake.probe.compat.missing_foreign"
+            android:exported="false"
+            android:process=":notification" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

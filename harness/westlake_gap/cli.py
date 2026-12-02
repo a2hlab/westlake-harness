@@ -266,6 +266,18 @@ def parser() -> argparse.ArgumentParser:
     gap.add_argument("--blockers-status", action="store_true",
                      help="report known blockers as open/closed against this provider instead of as a backtest")
     gap.add_argument("--out", required=True, type=Path, help="output directory")
+
+    matrix = commands.add_parser(
+        "cluster-gate",
+        help="scan an APK corpus for ADR-0010 L1 ABI/policy signals and derive the L3 cluster fast-gate set",
+    )
+    matrix.add_argument("--apk-dir", required=True, type=Path, help="directory of APK/XAPK/APKM files")
+    matrix.add_argument("--apps-csv", type=Path, help="optional rank-ordered apps.csv")
+    matrix.add_argument("--out", required=True, type=Path, help="output directory")
+    matrix.add_argument("--workers", type=int, default=8, help="parallel scan workers")
+    matrix.add_argument("--limit", type=int, help="optional APK scan limit")
+    matrix.add_argument("--per-cluster", type=int, default=2, help="target apps per cluster")
+    matrix.add_argument("--max-apps", type=int, default=28, help="max apps in the L3 fast-gate set")
     return root
 
 
@@ -286,6 +298,21 @@ def _runtime_libraries(path: Path | None) -> list[str] | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "cluster-gate":
+        from .app_matrix import main as matrix_main
+
+        cli_args = [
+            "--apk-dir", str(args.apk_dir),
+            "--out-dir", str(args.out),
+            "--workers", str(args.workers),
+            "--per-cluster", str(args.per_cluster),
+            "--max-apps", str(args.max_apps),
+        ]
+        if args.apps_csv:
+            cli_args += ["--apps-csv", str(args.apps_csv)]
+        if args.limit is not None:
+            cli_args += ["--limit", str(args.limit)]
+        return matrix_main(cli_args)
     if args.command == "trace-framework-check":
         import pickle
 
