@@ -103,6 +103,31 @@ class ProbeSuite(unittest.TestCase):
     def test_dirty_builds_never_match_a_commit(self) -> None:
         self.assertFalse(("dirty-" + "f6dc6150").startswith("f6dc6150"))
 
+    def test_compat_contracts_probe_and_hilog_guards(self) -> None:
+        compat = SUITE["compat-contracts"]
+        lines = [
+            "[WL-CONTRACT] am:foreign-process-provider-dex-absent PASS local ok",
+            "[WL-CONTRACT] pm:cross-pkg-locate-apk PASS sibling=com.google.android.gms",
+            "[WL-CONTRACT] pm:gles-feature-info-ordering PASS total=35 named=34 glesEntries=1 maxGles=0x30000",
+            "[WL-CONTRACT] net:conn-jni-permission-safety PASS active=true",
+            "[WL-CONTRACT] am:foreground-half-timeout PASS toResume=567ms toFirstFrame=631ms budget=1800ms",
+            "[WL-CONTRACT] pm:split-apk-install-session PASS sessionId=1003 splits=[config.arm64_v8a.apk, base.apk]",
+            "[WL-CONTRACT] done",
+        ]
+        self.assertEqual(run_suite.evaluate(lines, compat, []), "pass")
+        contracts = {c["row"]: c for c in run_suite.contract_results(lines, compat)}
+        self.assertEqual(len(contracts), 6)
+        self.assertTrue(all(c["passed"] for c in contracts.values()))
+        # OH_ConnJni ret=201 or LIFECYCLE_HALF_TIMEOUT in hilog must fail the probe even if in-app lines passed.
+        self.assertEqual(
+            run_suite.evaluate(lines, compat, ["E C015b0/OH_ConnJni: ret=201 permission denied"]),
+            "fail",
+        )
+        self.assertEqual(
+            run_suite.evaluate(lines, compat, ["W C01300/AppMS: LIFECYCLE_HALF_TIMEOUT pid=1234"]),
+            "fail",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
