@@ -406,6 +406,7 @@ def fast_scan_apk(path: Path, rank: int | None = None) -> dict[str, Any]:
     return {
         "package": identity["package"],
         "filename": path.name,
+        "size_bytes": path.stat().st_size if path.exists() else 0,
         "rank": rank,
         "manifest_available": manifest_ok,
         "split_count": split_count,
@@ -609,14 +610,17 @@ def summarize_corpus(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _candidate_sort_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+def _candidate_sort_key(rec: dict[str, Any], prefer_max_mb: float = 350.0) -> tuple[Any, ...]:
     sig = rec.get("platform_signals") or {}
     walls = sig.get("policy_walls") or {}
     has_packer = bool(walls.get("anti_cheat_or_packer"))
     has_integrity = bool(walls.get("play_integrity"))
     has_drm = bool(walls.get("widevine_drm"))
+    size_bytes = int(rec.get("size_bytes") or 0)
+    oversized = size_bytes > int(prefer_max_mb * 1024 * 1024)
     rank = rec.get("rank")
     return (
+        oversized,
         has_packer,
         has_drm,
         has_integrity,
@@ -631,11 +635,13 @@ def select_cluster_fast_gate(
     records: Iterable[dict[str, Any]],
     per_cluster: int = 2,
     max_apps: int = 28,
+    prefer_max_mb: float = 350.0,
 ) -> dict[str, Any]:
     """Derive the L3 Cluster-Derived Fast-Gate Reference Set from corpus records.
 
     Picks up to ``per_cluster`` runnable arm64/pure-Java representatives for every populated
-    cluster (avoiding 32-bit-only apps and preferring clean, non-DRM/non-packed high-rank apps).
+    cluster (avoiding 32-bit-only apps and preferring compact <= ``prefer_max_mb`` non-packed
+    high-rank apps so per-build fleet gates stay under 10 minutes).
     """
     all_items = list(records)
     eligible = [
@@ -652,7 +658,7 @@ def select_cluster_fast_gate(
         for cluster in (rec.get("platform_signals") or {}).get("clusters") or ():
             by_cluster[cluster].append(rec)
     for cluster in by_cluster:
-        by_cluster[cluster].sort(key=_candidate_sort_key)
+        by_cluster[cluster].sort(key=lambda r: _candidate_sort_key(r, prefer_max_mb=prefer_max_mb))
 
     selected_by_pkg: dict[str, dict[str, Any]] = {}
     selected_order: list[str] = []
@@ -693,6 +699,7 @@ def select_cluster_fast_gate(
             {
                 "package": pkg,
                 "filename": rec.get("filename"),
+                "size_mb": round(int(rec.get("size_bytes") or 0) / (1024 * 1024), 1),
                 "rank": rec.get("rank"),
                 "tier": rec.get("tier"),
                 "primary_cluster": rec.get("_primary_cluster"),
@@ -711,6 +718,7 @@ def select_cluster_fast_gate(
         "selection_policy": {
             "per_cluster_target": per_cluster,
             "max_apps": max_apps,
+            "prefer_max_mb": prefer_max_mb,
             "excludes_32bit_only": True,
             "prefers_non_policy_walled_high_rank": True,
         },
