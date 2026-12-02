@@ -1,0 +1,75 @@
+{
+  "description": "Curated upstream AOSP bionic-unit-tests manifest and documented OH-host-model exclusions (ADR-0010 Layer 2.2).",
+  "curated_sources": [
+    "alloca_test.cpp",
+    "arpa_inet_test.cpp",
+    "byteswap_test.cpp",
+    "ctype_test.cpp",
+    "endian_test.cpp",
+    "fnmatch_test.cpp",
+    "libgen_basename_test.cpp",
+    "libgen_test.cpp",
+    "linux_swab_test.cpp",
+    "netinet_ether_test.cpp",
+    "regex_test.cpp",
+    "stdalign_test.cpp",
+    "stdarg_test.cpp",
+    "stdatomic_test.cpp",
+    "stdint_test.cpp",
+    "strings_test.cpp",
+    "sys_param_test.cpp",
+    "sys_sysinfo_test.cpp",
+    "sys_sysmacros_test.cpp",
+    "sys_types_test.cpp",
+    "thread_local_test.cpp"
+  ],
+  "excluded_suites": [
+    {
+      "pattern": "dl*.*",
+      "category": "linker_internals",
+      "reason": "OpenHarmony host dynamic linker (musl ld-musl) owns ELF loading; Android linker namespace/private dlext internals are not applicable in the host-linker model."
+    },
+    {
+      "pattern": "elftls*.*",
+      "category": "raw_tpidr_el0_and_linker_tls",
+      "reason": "Raw Bionic TLS slot assumptions (tpidr_el0 layout / Bionic ELF TLS descriptor internals) differ by design under the dual-domain OH host process model (ADR-0011)."
+    },
+    {
+      "pattern": "malloc*.*:scudo*.*:bionic_allocator*.*:gwp_asan*.*:hwasan*.*:heap_tagging*.*",
+      "category": "musl_malloc_internals",
+      "reason": "Host OH allocator (musl/jemalloc) replaces Scudo/GWP-ASan/MTE/Bionic allocator internals."
+    },
+    {
+      "pattern": "system_properties*.*:properties*.*",
+      "category": "android_property_daemon",
+      "reason": "Android /dev/__properties__ area and property_service daemon do not exist natively on OpenHarmony."
+    },
+    {
+      "pattern": "fdsan*.*:fdtrack*.*",
+      "category": "fdsan_until_w1",
+      "reason": "Bionic fdsan/fdtrack hooks are deferred until ADR-0010 W1 descriptor safety-net lands."
+    },
+    {
+      "pattern": "*DeathTest.*:*_DeathTest.*",
+      "category": "death_subprocess_tests",
+      "reason": "In-process JNI library runner cannot fork/exec standalone gtest death-test subprocesses."
+    },
+    {
+      "pattern": "netdb.getaddrinfo_NULL_host:netdb.gethostbyname*:netdb.getserv*:netdb.getproto*",
+      "category": "android_netd_resolver",
+      "reason": "Android netd DNS/service-database IPC tests depend on Android netd/etc files rather than OH netmanager."
+    }
+  ],
+  "excluded_tests": [
+    {
+      "pattern": "ctype.*_l",
+      "category": "musl_locale_l_edge",
+      "reason": "Locale-extended ctype_*_l edge cases depend on Bionic's internal C.UTF-8 locale table."
+    },
+    {
+      "pattern": "thread_local.atexit_order",
+      "category": "cxa_thread_atexit_host_order",
+      "reason": "Exact destructor interleaving with host musl __cxa_atexit is tracked separately under ADR-0011."
+    }
+  ]
+}
