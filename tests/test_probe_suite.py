@@ -135,6 +135,28 @@ class ProbeSuite(unittest.TestCase):
         sample_dump = '{"hapModuleInfos":[{"mainElementName":"org.westlake.probe.bionic.MainActivity"}]}'
         self.assertEqual(run_suite.parse_main_element_name(sample_dump), "org.westlake.probe.bionic.MainActivity")
 
+    def test_android_mode_helpers_and_ring_buffer_accumulation(self) -> None:
+        probes_root = Path(__file__).parents[1] / "probes"
+        self.assertEqual(
+            run_suite.apk_main_activity(probes_root / "api37-contracts", "org.westlake.probe.api37"),
+            "org.westlake.probe.api37/.MainActivity",
+        )
+        raw_suite = json.loads((probes_root / "suite.json").read_text())["probes"]
+        android_names = {p["name"] for p in run_suite.filter_suite_for_mode(raw_suite, "android")}
+        self.assertNotIn("webview-boundaries", android_names, "westlake_only probes skipped by default in android mode")
+        self.assertIn("api37-contracts", android_names)
+        explicit = [p["name"] for p in run_suite.filter_suite_for_mode(raw_suite, "android", ["webview-boundaries"])]
+        self.assertEqual(explicit, ["webview-boundaries"], "--only overrides westlake_only skip")
+        bms_names = {p["name"] for p in run_suite.filter_suite_for_mode(raw_suite, "bms")}
+        self.assertIn("webview-boundaries", bms_names)
+
+        # Ring-buffer accumulation preserves earlier lines that rolled off in later polls without duplicating.
+        acc: list[str] = []
+        seen: set[str] = set()
+        run_suite.accumulate_lines(acc, seen, ["[WL-CONTRACT] a PASS 1", "[WL-CONTRACT] b PASS 2"])
+        run_suite.accumulate_lines(acc, seen, ["[WL-CONTRACT] b PASS 2", "[WL-CONTRACT] done"])
+        self.assertEqual(acc, ["[WL-CONTRACT] a PASS 1", "[WL-CONTRACT] b PASS 2", "[WL-CONTRACT] done"])
+
 
 if __name__ == "__main__":
     unittest.main()

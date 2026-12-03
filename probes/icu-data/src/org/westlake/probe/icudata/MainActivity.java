@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
             return zone.getID() + " raw=" + zone.getRawOffset();
         });
         check("TimeZone default", () -> java.util.TimeZone.getDefault().getID());
-        check("java.time zone ids", () -> String.valueOf(java.time.zone.ZoneRulesProvider.getAvailableZoneIds().size()));
+        check("java.time zone ids", () -> String.valueOf(java.time.ZoneId.getAvailableZoneIds().size()));
         check("java.time ZoneId.of", () -> java.time.ZoneId.of("Europe/Paris").getRules().toString());
         check("java.time systemDefault", () -> java.time.ZoneId.systemDefault().toString());
         // Skia (Flutter) reads the system font list from these fixed paths.
@@ -81,7 +81,7 @@ public class MainActivity extends Activity {
             return "German (Germany) from Locale three times, and from ULocale";
         });
         contract("data:tzdata", () -> {
-            int zones = java.time.zone.ZoneRulesProvider.getAvailableZoneIds().size();
+            int zones = java.time.ZoneId.getAvailableZoneIds().size();
             String rules = java.time.ZoneId.of("Europe/Paris").getRules().getStandardOffset(java.time.Instant.EPOCH).toString();
             java.util.TimeZone paris = java.util.TimeZone.getTimeZone("Europe/Paris");
             int icuZones = android.icu.util.TimeZone.getAvailableIDs().length;
