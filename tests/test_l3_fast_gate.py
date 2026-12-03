@@ -223,6 +223,26 @@ class L3FastGateTest(unittest.TestCase):
         self.assertIn("com.foo", md)
         self.assertIn("com.bar", md)
 
+    def test_detect_runtime_policy_hits_v10_4(self) -> None:
+        clean = l3.detect_runtime_policy_hits(["normal log line"], ["Sign in"])
+        self.assertFalse(clean["any_hit"])
+        self.assertFalse(clean["widevine_drm"])
+        self.assertFalse(clean["play_integrity"])
+        self.assertFalse(clean["anti_tamper"])
+
+        hit = l3.detect_runtime_policy_hits(
+            [
+                "MediaDrm: creating session for edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "PlayIntegrity: StandardIntegrityManager token requested",
+                "LicenseClient: pairip check failed",
+            ]
+        )
+        self.assertTrue(hit["any_hit"])
+        self.assertTrue(hit["widevine_drm"])
+        self.assertTrue(hit["play_integrity"])
+        self.assertTrue(hit["anti_tamper"])
+        self.assertEqual(len(hit["samples"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
