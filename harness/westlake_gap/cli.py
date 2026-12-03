@@ -303,7 +303,7 @@ def parser() -> argparse.ArgumentParser:
     )
     abig.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir")
     abig.add_argument("--map-txt", action="append", default=[], help="libname.so=/path/to/file.map.txt (repeatable)")
-    abig.add_argument("--api-level", type=int, default=35, help="target Android API level (default: 35 / AOSP 15)")
+    abig.add_argument("--api-level", type=int, default=37, help="target Android API level (default: 37 / AOSP 17)")
     abig.add_argument("--bionic-clang", type=Path, help="aarch64-linux-android*-clang path")
     abig.add_argument("--musl-root", type=Path, help="OpenHarmony musl source tree")
     abig.add_argument("--provider-dir", action="append", type=Path, default=[], help="deployed runtime/shim .so dir(s)")

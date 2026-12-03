@@ -168,7 +168,7 @@ def parse_map_txt(
     text: str,
     *,
     arch: str = "arm64",
-    api_level: int = 35,
+    api_level: int = 37,
     include_platform_only: bool = False,
 ) -> dict[str, Any]:
     """Parse an AOSP `.map.txt` symbol version script for one architecture & API level.
@@ -262,7 +262,7 @@ def parse_map_txt(
 def generate_ndk_export_gate(
     ndk_api_dir: Path,
     map_files: dict[str, Path] | None = None,
-    api_level: int = 35,
+    api_level: int = 37,
 ) -> dict[str, Any]:
     """Generate the versioned public NDK reference catalog from NDK stubs + optional AOSP `.map.txt`.
 
@@ -847,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ADR-0010 L1.1 NDK export gate & Bionic-vs-musl dual-header ABI parity.")
     ap.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir (e.g. .../aarch64-linux-android/35).")
     ap.add_argument("--map-txt", action="append", default=[], help="Optional `libname.so=/path/to/lib.map.txt` (repeatable).")
-    ap.add_argument("--api-level", type=int, default=35, help="Target Android API level for .map.txt filtering (default: 35 / AOSP 15).")
+    ap.add_argument("--api-level", type=int, default=37, help="Target Android API level for .map.txt filtering (default: 37 / AOSP 17).")
     ap.add_argument("--bionic-clang", type=Path, help="Path to aarch64-linux-android*-clang.")
     ap.add_argument("--musl-root", type=Path, help="Path to OpenHarmony musl source tree (with include/ & arch/aarch64/).")
     ap.add_argument("--provider-dir", action="append", type=Path, default=[], help="Deployed runtime/shim .so dir(s) to diff against gate.")
