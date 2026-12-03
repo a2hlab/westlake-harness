@@ -68,9 +68,18 @@ REGION_PAT = re.compile(
     r"region (is )?not supported|service unavailable in your area|当前地区不支持|暂不支持您所在的地区)",
     re.I,
 )
+_BENIGN_HILOG_RE = re.compile(
+    r"(histogramClient|OH_NARGuard.*using .*fallback|RsFrameReportExt.*libframe_ui_intf|FrameSched.*libframe_ui_intf)",
+    re.I,
+)
+
 FORENSICS_HILOG_RE = (
-    "OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|UnsatisfiedLinkError|"
-    "FATAL EXCEPTION|FATAL:|NativeWindowRequestBuffer.*ret:|SIGSEGV|SIGABRT|JNI DETECTED ERROR"
+    "OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|LIFECYCLE_TIMEOUT|UnsatisfiedLinkError|"
+    "FATAL EXCEPTION|FATAL:|NativeWindowRequestBuffer.*ret:|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|"
+    "JNI DETECTED ERROR|InvalidDisplayException|BadTokenException|EGL_BAD_|EglManager::swapBuffers|"
+    "MediaExtractor|MediaMetadataRetriever|MediaPlayer\\._prepare|assertStateLocked|"
+    "Abort message|Fatal signal|dlopen failed|cannot locate symbol|Error relocating|"
+    "NoClassDefFoundError|NoSuchMethodError|OutOfMemoryError|VerifyError"
 )
 POLICY_TELEMETRY_RE = (
     "MediaDrm|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|widevine|DRM_ERROR|CRYPTO_ERROR|"
@@ -80,6 +89,173 @@ POLICY_TELEMETRY_RE = (
 _RT_WIDEVINE_RE = re.compile(r"(MediaDrm|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|widevine|DRM_ERROR|CRYPTO_ERROR)", re.I)
 _RT_INTEGRITY_RE = re.compile(r"(PlayIntegrity|StandardIntegrity|IntegrityManager|IntegrityService|SafetyNet)", re.I)
 _RT_ANTITAMPER_RE = re.compile(r"(pairip|LicenseClient|apiguard|RootBeer|anti.?tamper)", re.I)
+
+
+def parse_faultlog_entry(filename: str, text: str) -> dict[str, Any]:
+    """Parse an OH faultlogger or Android tombstone stacktrace file header into structured metadata."""
+    base = Path(filename).name
+    kind = "unknown"
+    for prefix in ("cppcrash", "stacktrace", "sysfreeze", "appfreeze", "jscrash"):
+        if base.startswith(prefix):
+            kind = prefix
+            break
+
+    process = ""
+    for pat in (
+        r"^Cmdline:\s*(.+)$",
+        r"^Process name:\s*(.+)$",
+        r"^Module name:\s*(.+)$",
+        r"^PACKAGE_NAME:\s*(.+)$",
+    ):
+        m = re.search(pat, text, re.M)
+        if m and m.group(1).strip():
+            process = m.group(1).strip().split()[0]
+            break
+
+    pid_str = ""
+    for pat in (r"^pid:\s*(\d+)", r"^Pid:\s*(\d+)", r"^PID:\s*(\d+)"):
+        m = re.search(pat, text, re.M)
+        if m:
+            pid_str = m.group(1)
+            break
+
+    reason = ""
+    for pat in (
+        r"^Abort message:\s*(.+)$",
+        r"^Reason:\s*(.+)$",
+        r"^STRINGID:\s*(.+)$",
+        r"^(signal \d+ \([^)]+\)[^\n]*)$",
+    ):
+        m = re.search(pat, text, re.M)
+        if m and m.group(1).strip():
+            reason = m.group(1).strip()[:160]
+            break
+
+    frames: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if re.match(r"^#0[0-7]\s+pc\s+", s):
+            frames.append(s[:180])
+            if len(frames) >= 5:
+                break
+
+    top_frame = ""
+    for fr in frames:
+        # Prefer first non-libc/libart/liblog/libbinder frame as diagnostic anchor
+        if not any(lib in fr for lib in ("/libc.so", "/libart.so", "/liblog.so", "/libbinder.so")):
+            top_frame = fr
+            break
+    if not top_frame and frames:
+        top_frame = frames[0]
+
+    non_fatal_sample = (kind == "stacktrace") and bool(
+        re.search(r"signal 35 \(<debuggerd signal>\)|SIGUSR1", reason, re.I)
+    )
+    summary_parts = [p for p in (base, process or None, reason or None) if p]
+    if top_frame:
+        summary_parts.append(top_frame[:120])
+    return {
+        "file": base,
+        "kind": kind,
+        "process": process,
+        "pid": pid_str,
+        "reason": reason or "unknown",
+        "non_fatal_sample": non_fatal_sample,
+        "frames": frames,
+        "top_frame": top_frame,
+        "summary": " | ".join(summary_parts)[:260],
+    }
+
+
+def classify_root_causes(result: dict[str, Any]) -> list[str]:
+    """Map captured journey faults, faultlogs, and lifecycle metrics to canonical RC clusters (or NEW-RC)."""
+    grade = result.get("grade") or ""
+    why = result.get("why") or ""
+    crashes = list(result.get("crashes") or [])
+    bg_crashes = list(result.get("background_crashes") or [])
+    hilog_faults = list(result.get("hilog_faults") or [])
+    forensics = list(result.get("forensics_sample") or [])
+    steps = result.get("steps") or {}
+    kr_ok = (steps.get("kill_restore") or {}).get("ok")
+    ret_step = steps.get("return") or {}
+    hidden_cpu = ret_step.get("hidden_cpu_pct")
+
+    app_blob = "\n".join(crashes + hilog_faults + forensics + [why])
+    bg_blob = "\n".join(bg_crashes)
+    rcs: list[str] = []
+
+    def add(tag: str) -> None:
+        if tag not in rcs:
+            rcs.append(tag)
+
+    # Known canonical clusters (RC-01..RC-24)
+    if re.search(r"EGL_BAD_NATIVE_WINDOW|0x300b|EglManager::swapBuffers|SkiaOpenGLPipeline::getFra|NativeWindowRequestBuffer", app_blob, re.I):
+        add("RC-01:egl-bad-native-window")
+    if re.search(r"MediaExtractor|MediaMetadataRetriever|MediaPlayer\._prepare", app_blob, re.I):
+        add("RC-02:media-extractor-player")
+    if re.search(r"SensorManager::assertStateLocked", app_blob, re.I):
+        add("RC-03:libsensor-assert-abort")
+    elif re.search(r"SensorManager::assertStateLocked", bg_blob, re.I):
+        add("RC-03:bg-gms-libsensor-abort")
+    if re.search(r"LIFECYCLE_HALF_TIMEOUT|LIFECYCLE_TIMEOUT|signal 35 \(<debuggerd signal>\)", app_blob, re.I):
+        add("RC-05:lifecycle-timeout")
+    if re.search(r"InvalidDisplayException", app_blob, re.I):
+        add("RC-08:invalid-display")
+    if re.search(r"UnsatisfiedLinkError|Error relocating|cannot locate symbol|dlopen failed", app_blob, re.I):
+        add("RC-09:native-symbol-loader")
+    if re.search(r"RSRenderServiceConnectHub::~RSRender", app_blob + "\n" + bg_blob, re.I):
+        add("RC-10:oh-kit-rs-shutdown-segv")
+    if re.search(r"libwebviewchromium\.so.*SIGTRAP|SIGTRAP.*libwebviewchromium\.so", app_blob, re.I):
+        add("RC-12:webview-chromium-trap")
+    if re.search(r"SecurityException:\s*Package\s+\S+\s+does not belong to\s+\d+", app_blob, re.I):
+        add("RC-17:appops-uid-package-mismatch")
+    if re.search(r"OFFICEASSERT|files/data/applibs|files/fastdeploy", app_blob, re.I):
+        add("RC-18:office-split-assets")
+    if re.search(r"bundle manager service is died|9568391", app_blob + "\n" + str((result.get("install") or {}).get("detail", "")), re.I):
+        add("RC-20:bms-foundation-crash")
+    if re.search(r"WindowId\.equals|WindowIdApi18", app_blob, re.I):
+        add("RC-21:window-id-null")
+    if re.search(r"libgallium.*unsafe_free", app_blob, re.I):
+        add("RC-22:mesa-gallium-segv")
+    if re.search(r"MediaDrm\.isCryptoSchemeSupported|Failed to query crypto scheme support", app_blob, re.I):
+        add("RC-23:mediadrm-query-throw")
+    if re.search(r"Error receiving broadcast", app_blob, re.I) and re.search(r"NullPointerException", app_blob, re.I):
+        add("RC-24:broadcast-receiver-npe")
+    if re.search(r"ActivityNotFoundException.*android\.intent\.action\.VIEW.*https?://", app_blob, re.I):
+        add("RC-25:intent-view-web-missing")
+    if re.search(r"scudo::reportMisalignedPointer|sqlite3_free", app_blob, re.I):
+        add("RC-26:libsqlite-scudo-abort")
+    if re.search(r"libttcrypto\.so.*SIGSEGV|SIGSEGV.*libttcrypto\.so", app_blob, re.I):
+        add("RC-27:mali-libttcrypto-segv")
+    if (result.get("runtime_policy_hits") or {}).get("anti_tamper") and grade == "fails" and not crashes and not hilog_faults:
+        add("POLICY:pairip-or-anti-tamper")
+    if kr_ok is False or "kill/restore failed" in why:
+        add("RC-06:h3-kill-restore")
+    if (isinstance(hidden_cpu, (int, float)) and hidden_cpu > 25.0) or "hidden CPU high" in why:
+        add("RC-06b:h6-hidden-cpu")
+
+    # Detect unrecognized crash / fatal Java exception signatures as NEW-RC candidates
+    if re.search(r"10106102|device screen is locked", app_blob + "\n" + str(((steps.get("launch") or {}).get("start_out", ""))), re.I):
+        add("HARNESS-ENV:screen-locked-after-bms-restart")
+    if grade in ("fails", "degraded") and not any(
+        r.startswith(("RC-01", "RC-02", "RC-03:lib", "RC-05", "RC-08", "RC-09", "RC-10", "RC-12", "RC-17", "RC-18", "RC-20", "RC-21", "RC-22", "RC-23", "RC-24", "RC-25", "RC-26", "RC-27", "POLICY:", "NEW-RC:", "HARNESS-ENV:"))
+        for r in rcs
+    ):
+        caused = re.search(r"Caused by:\s*([a-zA-Z0-9_.$]+(?:Exception|Error))", app_blob)
+        exc_m = caused or re.search(r"\b([a-zA-Z0-9_.]*(?:Exception|Error|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|SIGILL))\b", app_blob)
+        if exc_m and (crashes or hilog_faults or forensics):
+            sig = exc_m.group(1).split(".")[-1]
+            add(f"NEW-RC:{sig}")
+        elif "did not return to foreground" in why:
+            add("RC-06:h3-return-to-foreground")
+        elif "blank first screen" in why:
+            add("RC-14:blank-first-screen")
+        elif "process died" in why or "no process started" in why:
+            add("RC-14:silent-process-exit")
+        elif "fewer than 2 distinct screens" in why:
+            add("RC-15:single-screen-stall")
+
+    return rcs
 
 
 def detect_runtime_policy_hits(log_lines: list[str], texts: list[str] | None = None) -> dict[str, Any]:
@@ -364,7 +540,10 @@ class HdcBoard:
     """Resilient OH device transport over hdc / hdc_wsl.sh."""
 
     def __init__(self, hdc: str, serial: str, transfer_dir: Path | None = None):
-        self.base_cmd = shlex.split(hdc) + ["-t", serial]
+        cmd_parts = shlex.split(hdc)
+        if cmd_parts and ("/" in cmd_parts[0] or Path(cmd_parts[0]).exists()):
+            cmd_parts[0] = str(Path(cmd_parts[0]).resolve())
+        self.base_cmd = cmd_parts + ["-t", serial]
         self.serial = serial
         self.transfer_dir = transfer_dir
         self.width, self.height = 1080, 2400
@@ -685,6 +864,18 @@ def _ensure_installed(
 
         _rc, inst_out = board.shell(f"bm install -p {remote_dir} 2>&1", timeout=240)
         ok = "successfully" in inst_out.lower()
+        if not ok and ("9568391" in inst_out or "bundle manager service is died" in inst_out.lower()):
+            # Record RC-20 BMS crash, wait for foundation to recover & unlock screen, then retry install once
+            time.sleep(12.0)
+            board.shell(
+                "power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; "
+                "uinput -T -m 540 1900 540 600 200 >/dev/null 2>&1",
+                20,
+            )
+            _rc2, inst_out2 = board.shell(f"bm install -p {remote_dir} 2>&1", timeout=240)
+            ok = "successfully" in inst_out2.lower()
+            combined = f"BMS_CRASH_RECOVERED(9568391) -> {inst_out2.strip()}"
+            return ok, ok, combined.replace("\n", " | ")[:240]
         return ok, ok, inst_out.strip().replace("\n", " | ")[:240]
     finally:
         shutil.rmtree(local_stage, ignore_errors=True)
@@ -746,6 +937,15 @@ def run_oh_native_journey(
 
     launch_t0 = time.monotonic()
     _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
+    if "10106102" in start_out or "screen is locked" in start_out.lower():
+        board.shell(
+            "power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; "
+            "uinput -T -m 540 1900 540 600 200 >/dev/null 2>&1",
+            20,
+        )
+        time.sleep(1.5)
+        launch_t0 = time.monotonic()
+        _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
     pid: int | None = None
     front = ""
     for _ in range(10):
@@ -902,6 +1102,13 @@ def run_oh_native_journey(
             "died_phase": died_phase,
         }
 
+        # Catch processes that died right at the end of explore before lifecycle checks
+        if died_at is None and board.pid_of(package) is None:
+            died_at = round(time.monotonic() - launch_t0, 1)
+            died_phase = "post_explore"
+            result["steps"]["explore"]["died_at"] = died_at
+            result["steps"]["explore"]["died_phase"] = died_phase
+
         # H3 Lifecycle Step 1: Back key stability check (must stay alive and non-blank)
         back_ok: bool | None = None
         if died_at is None and board.pid_of(package) is not None:
@@ -914,6 +1121,8 @@ def run_oh_native_journey(
             b_flat = flat(b_shot)
             back_ok = (b_pid is not None) and (b_flat is not True)
             result["steps"]["back"] = {"ok": back_ok, "alive": b_pid is not None, "flat": b_flat}
+            if b_pid is None:
+                return_ok = False
 
         # H3 Lifecycle Step 2: Home -> Hidden CPU -> Relaunch return check
         if died_at is None and board.pid_of(package) is not None:
@@ -959,37 +1168,78 @@ def run_oh_native_journey(
                 "flat": r_flat,
             }
 
-    # H4 Forensics: cppcrash + hilog tells (both by PID and by package name for early exits)
-    _rc, crash_names = board.shell(f"find /data/log/faultlog/temp -newer {marker} -name 'cppcrash-*' 2>/dev/null", 20)
+    # H4 Deep Bug Capture: faultlog/temp (cppcrash + OH 7.0 stacktrace tombstones) + faultlogger (sysfreeze/appfreeze/cppcrash/jscrash)
+    _rc, crash_names = board.shell(
+        f"find /data/log/faultlog/temp /data/log/faultlog/faultlogger -maxdepth 1 -newer {marker} "
+        r"\( -name 'cppcrash-*' -o -name 'stacktrace-*' -o -name 'sysfreeze-*' -o -name 'appfreeze-*' -o -name 'jscrash-*' \) "
+        "2>/dev/null | head -n 30",
+        25,
+    )
     crashes_found: list[str] = []
+    freeze_samples: list[str] = []
+    background_crashes: list[str] = []
+    faultlog_blocks: list[str] = []
     for cname in crash_names.split():
-        _rc2, head = board.shell(f"grep -m2 -E '^(Process name|Reason)' {shlex.quote(cname)} 2>/dev/null", 15)
-        if f"Process name:{package}" in head:
-            m = re.search(r"Reason:(.*)", head)
-            crashes_found.append(f"{Path(cname).name}: {m.group(1).strip() if m else '?'}")
+        _rc2, head = board.shell(f"head -n 45 {shlex.quote(cname)} 2>/dev/null", 15)
+        if not head.strip():
+            continue
+        parsed = parse_faultlog_entry(cname, head)
+        proc = parsed["process"]
+        f_pid = parsed["pid"]
+        is_app = (
+            (proc and (proc == package or proc.startswith(f"{package}:")))
+            or (pid is not None and f_pid == str(pid))
+            or (f"-{package}-" in Path(cname).name)
+        )
+        if is_app:
+            if parsed.get("non_fatal_sample") and died_at is None:
+                freeze_samples.append(parsed["summary"])
+                faultlog_blocks.append(f"=== APP FREEZE/STACK SAMPLE (NON-FATAL): {cname} ===\n{head.strip()}")
+            else:
+                crashes_found.append(parsed["summary"])
+                faultlog_blocks.append(f"=== APP FAULTLOG: {cname} ===\n{head.strip()}")
+        elif proc and not parsed.get("non_fatal_sample"):
+            background_crashes.append(parsed["summary"])
+            faultlog_blocks.append(f"=== BG/SYSTEM FAULTLOG: {cname} ===\n{head.strip()}")
+    if faultlog_blocks:
+        (app_out / "faultlog_traces.txt").write_text("\n\n".join(faultlog_blocks) + "\n", encoding="utf-8")
 
     hilog_faults: list[str] = []
     forensics_lines: list[str] = []
     if pid:
         _rc3, hlog = board.shell(
-            f"hilog -x -P {pid} 2>/dev/null | grep -A 4 -E {shlex.quote(FORENSICS_HILOG_RE)} | head -n 20",
+            f"hilog -x -P {pid} 2>/dev/null | grep -v 'histogramClient' | grep -A 16 -E {shlex.quote(FORENSICS_HILOG_RE)} | head -n 50",
             20,
         )
-        forensics_lines = [line.strip()[:220] for line in hlog.splitlines() if line.strip() and line.strip() != "--" and "HDC_LOG:" not in line]
-        hilog_faults = [ln for ln in forensics_lines if re.search(FORENSICS_HILOG_RE, ln)][:5]
-    else:
-        # Early-exit forensics: search recent hilog mentioning this package
+        forensics_lines = [
+            line.strip()[:220]
+            for line in hlog.splitlines()
+            if line.strip() and line.strip() != "--" and "HDC_LOG:" not in line and not _BENIGN_HILOG_RE.search(line)
+        ]
+        hilog_faults = [ln for ln in forensics_lines if re.search(FORENSICS_HILOG_RE, ln)][:8]
+    if not forensics_lines and (pid is None or died_at is not None or first_flat is True):
+        # Silent-exit / early-death fallback: search recent hilog mentioning this package or PID (including AAFWK/AndroidRuntime/OhZygote)
+        pid_pat = f"| {pid} " if pid else ""
         _rc3, hlog = board.shell(
-            f"hilog -x 2>/dev/null | grep -F {shlex.quote(package)} | tail -n 20",
+            f"hilog -x 2>/dev/null | grep -v 'histogramClient' | grep -E {shlex.quote(re.escape(package) + pid_pat)} "
+            "| grep -iE ' (E|F) |FATAL|Exception|Error|LIFECYCLE|timeout|died|exit|kill|SIG|abort|InvalidDisplay|EGL_BAD|Bufferqueue|assert' | tail -n 30",
             20,
         )
-        forensics_lines = [line.strip()[:220] for line in hlog.splitlines() if line.strip() and "HDC_LOG:" not in line]
+        forensics_lines = [
+            line.strip()[:220]
+            for line in hlog.splitlines()
+            if line.strip() and "HDC_LOG:" not in line and not _BENIGN_HILOG_RE.search(line)
+        ]
         hilog_faults = [
             ln for ln in forensics_lines
             if re.search(FORENSICS_HILOG_RE, ln)
-        ][:5]
-    if forensics_lines or crashes_found:
-        (app_out / "forensics.txt").write_text("\n".join(crashes_found + forensics_lines) + "\n", encoding="utf-8")
+        ][:8]
+    if forensics_lines or crashes_found or background_crashes:
+        out_forensics = list(crashes_found) + list(forensics_lines)
+        if background_crashes:
+            out_forensics.append("--- background_crashes ---")
+            out_forensics.extend(background_crashes[:8])
+        (app_out / "forensics.txt").write_text("\n".join(out_forensics) + "\n", encoding="utf-8")
 
     policy_log_lines: list[str] = []
     if pid:
@@ -1006,8 +1256,10 @@ def run_oh_native_journey(
     result["errors"] = errors
     result["login_gate"] = login_gate
     result["crashes"] = crashes_found
+    result["freeze_samples"] = freeze_samples[:6]
+    result["background_crashes"] = background_crashes[:10]
     result["hilog_faults"] = hilog_faults
-    result["forensics_sample"] = forensics_lines[:6]
+    result["forensics_sample"] = forensics_lines[:10]
     result["grade"], result["why"] = grade_journey(
         installed=installed,
         pid=pid,
@@ -1024,6 +1276,7 @@ def run_oh_native_journey(
         hidden_cpu_pct=hidden_cpu_pct,
         shots_captured=shots_captured,
     )
+    result["root_causes"] = classify_root_causes(result)
     attr_kind, attr_detail = attribute_failure(
         result["grade"],
         result["why"],
@@ -1094,12 +1347,24 @@ def build_scorecard(
                 "hidden_cpu_pct": (r.get("steps") or {}).get("return", {}).get("hidden_cpu_pct"),
                 "attribution": (r.get("attribution") or {}).get("kind", "none"),
                 "crashes": len(r.get("crashes") or ()),
+                "background_crashes": len(r.get("background_crashes") or ()),
+                "root_causes": list(r.get("root_causes") or classify_root_causes(r)),
                 "static_policy_refs": r.get("static_policy_refs") or {},
                 "runtime_policy_hits": r.get("runtime_policy_hits") or {},
             }
         )
 
     attributions = Counter(row["attribution"] for row in rows if row["attribution"] != "none")
+    rc_counts: Counter[str] = Counter()
+    rc_apps: dict[str, list[str]] = defaultdict(list)
+    new_rc_counts: Counter[str] = Counter()
+    for row in rows:
+        for rc in row.get("root_causes") or ():
+            rc_counts[rc] += 1
+            if row["package"] not in rc_apps[rc]:
+                rc_apps[rc].append(row["package"])
+            if rc.startswith("NEW-RC:"):
+                new_rc_counts[rc] += 1
     # V10-4: compare static APK references vs live runtime invocations across the cohort
     rt_summary: dict[str, dict[str, int]] = {}
     for key, static_key in (
@@ -1118,6 +1383,11 @@ def build_scorecard(
         "grades": {g: grades[g] for g in GRADE_ORDER if grades[g]},
         "attributions": dict(sorted(attributions.items())),
         "deltas": dict(sorted(deltas.items())),
+        "root_cause_clusters": {
+            rc: {"count": cnt, "apps": sorted(rc_apps[rc])}
+            for rc, cnt in sorted(rc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        },
+        "new_root_causes": dict(sorted(new_rc_counts.items())),
         "runtime_policy_summary": rt_summary,
         "by_gpu": {gpu: dict(sorted(cnt.items())) for gpu, cnt in sorted(by_gpu.items())},
         "by_tier": {t: dict(sorted(cnt.items())) for t, cnt in sorted(by_tier.items())},
@@ -1157,12 +1427,25 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
     for c, cnt in scorecard["by_cluster"].items():
         lines.append(f"| `{c}` | " + " | ".join(str(cnt.get(g, 0)) for g in GRADE_ORDER) + " |")
 
+    rc_clusters = scorecard.get("root_cause_clusters") or {}
+    if rc_clusters:
+        lines += [
+            "",
+            "## Captured Root-Cause Clusters (Deep Bug Capture)",
+            "",
+            "| Root Cause Cluster | Journeys | Apps |",
+            "|---|---:|---|",
+        ]
+        for rc, info in rc_clusters.items():
+            apps_str = ", ".join(f"`{p}`" for p in (info.get("apps") or [])[:8])
+            lines.append(f"| `{rc}` | {info.get('count', 0)} | {apps_str} |")
+
     lines += [
         "",
         "## Per-App Journey Results",
         "",
-        "| App | Device / GPU / Base | Referenced Cluster | Grade | Why | Start (s) | Screens (vis/ui) | Return | Kill/Restore | Hidden CPU% | Crashes |",
-        "|---|---|---|---|---|---:|---|---:|---:|---:|---:|",
+        "| App | Device / GPU / Base | Referenced Cluster | Grade | Root Causes | Why | Start (s) | Screens (vis/ui) | Return | Kill/Restore | Hidden CPU% | Crashes |",
+        "|---|---|---|---|---|---|---:|---|---:|---:|---:|---:|",
     ]
     for a in scorecard["apps"]:
         screens = f"{a['visual_screens'] or 0}/{a['view_screens'] or 0}"
@@ -1171,9 +1454,10 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         cpu = f"{a['hidden_cpu_pct']:.1f}" if isinstance(a["hidden_cpu_pct"], (int, float)) else "-"
         st = f"{a['cold_start_s']:.1f}" if isinstance(a["cold_start_s"], (int, float)) else "-"
         base = a.get("runtime_base") or "unknown"
+        rcs = ", ".join(f"`{r}`" for r in (a.get("root_causes") or [])) or "-"
         lines.append(
             f"| `{a['package']}` | {a['device']} (`{a['gpu']}`, `{base}`) | `{a['primary_cluster']}` | "
-            f"**{a['grade']}** | {a['why']} | {st} | {screens} | {ret} | {kr} | {cpu} | {a['crashes']} |"
+            f"**{a['grade']}** | {rcs} | {a['why']} | {st} | {screens} | {ret} | {kr} | {cpu} | {a['crashes']} |"
         )
     return "\n".join(lines) + "\n"
 

@@ -243,6 +243,121 @@ class L3FastGateTest(unittest.TestCase):
         self.assertTrue(hit["anti_tamper"])
         self.assertEqual(len(hit["samples"]), 3)
 
+    def test_parse_faultlog_entry_tombstone_and_sysfreeze(self) -> None:
+        tombstone = (
+            "Cmdline: com.taobao.taobao\n"
+            "pid: 20463, tid: 20500\n"
+            "signal 6 (SIGABRT), code -6 (SI_TKILL)\n"
+            "backtrace:\n"
+            "      #00 pc 0000000000076cf8  /system/android/lib64/libc.so (abort+156)\n"
+            "      #04 pc 0000000000734404  /system/android/lib64/libhwui.so (EglManager::swapBuffers+260)\n"
+        )
+        p1 = l3.parse_faultlog_entry("/data/log/faultlog/temp/stacktrace-20463-1796278712220", tombstone)
+        self.assertEqual(p1["kind"], "stacktrace")
+        self.assertEqual(p1["process"], "com.taobao.taobao")
+        self.assertEqual(p1["pid"], "20463")
+        self.assertIn("SIGABRT", p1["reason"])
+        self.assertIn("EglManager::swapBuffers", p1["top_frame"])
+
+        sysfreeze = (
+            "Module name:com.discord\n"
+            "Pid:16457\n"
+            "Reason:LIFECYCLE_TIMEOUT\n"
+            "STRINGID:LIFECYCLE_TIMEOUT\n"
+        )
+        p2 = l3.parse_faultlog_entry("/data/log/faultlog/faultlogger/sysfreeze-com.discord-1.log", sysfreeze)
+        self.assertEqual(p2["kind"], "sysfreeze")
+        self.assertEqual(p2["process"], "com.discord")
+        self.assertEqual(p2["reason"], "LIFECYCLE_TIMEOUT")
+
+    def test_classify_root_causes_known_and_new(self) -> None:
+        r_egl = {
+            "grade": "fails",
+            "why": "process died at 10.1s from launch",
+            "crashes": ["stacktrace-1 | com.taobao.taobao | signal 6 (SIGABRT) | EglManager::swapBuffers"],
+            "background_crashes": ["stacktrace-2 | com.google.android.gms.unstable | SensorManager::assertStateLocked"],
+        }
+        rcs = l3.classify_root_causes(r_egl)
+        self.assertIn("RC-01:egl-bad-native-window", rcs)
+        self.assertIn("RC-03:bg-gms-libsensor-abort", rcs)
+
+        r_new = {
+            "grade": "fails",
+            "why": "process died at 8.0s from launch",
+            "crashes": [],
+            "hilog_faults": ["FATAL EXCEPTION: java.lang.IllegalArgumentException: bad arg"],
+        }
+        self.assertEqual(l3.classify_root_causes(r_new), ["NEW-RC:IllegalArgumentException"])
+
+        r_appops = {
+            "grade": "fails",
+            "why": "process died at 9.7s from launch",
+            "crashes": [],
+            "hilog_faults": ["java.lang.SecurityException: Package com.facebook.lite does not belong to 20010154"],
+        }
+        self.assertIn("RC-17:appops-uid-package-mismatch", l3.classify_root_causes(r_appops))
+
+        r_drm = {
+            "grade": "fails",
+            "why": "process died at 10.7s from launch",
+            "crashes": [],
+            "hilog_faults": ["java.lang.IllegalArgumentException: Failed to query crypto scheme support", "at android.media.MediaDrm.isCryptoSchemeSupported"],
+        }
+        self.assertIn("RC-23:mediadrm-query-throw", l3.classify_root_causes(r_drm))
+
+        r_winid = {
+            "grade": "fails",
+            "why": "process died at 9.9s from launch",
+            "crashes": [],
+            "hilog_faults": ["NullPointerException: WindowId.equals(Object) on null at androidx.transition.j0.equals(WindowIdApi18.java:11)"],
+        }
+        self.assertIn("RC-21:window-id-null", l3.classify_root_causes(r_winid))
+
+        r_view_web = {
+            "grade": "fails",
+            "why": "process died at 11.2s from launch",
+            "crashes": [],
+            "hilog_faults": [
+                "android.content.ActivityNotFoundException: No Activity found to handle Intent { act=android.intent.action.VIEW dat=https://www.amazon.com/ }"
+            ],
+        }
+        self.assertEqual(l3.classify_root_causes(r_view_web), ["RC-25:intent-view-web-missing"])
+
+        r_sqlite = {
+            "grade": "fails",
+            "why": "process died at 9.4s from launch",
+            "crashes": [
+                "stacktrace-1472 | com.zyhwplatform.shortplay | signal 6 (SIGABRT) | scudo::reportMisalignedPointer / sqlite3_free"
+            ],
+            "hilog_faults": [],
+        }
+        self.assertEqual(l3.classify_root_causes(r_sqlite), ["RC-26:libsqlite-scudo-abort"])
+
+        r_ttcrypto = {
+            "grade": "fails",
+            "why": "process died at 8.5s from launch",
+            "crashes": [
+                "cppcrash-23968 | com.zhiliaoapp.musically | signal 11 (SIGSEGV) | libttcrypto.so"
+            ],
+            "hilog_faults": [],
+        }
+        self.assertEqual(l3.classify_root_causes(r_ttcrypto), ["RC-27:mali-libttcrypto-segv"])
+
+        r_pairip = {
+            "grade": "fails",
+            "why": "process died at 4.0s from launch",
+            "crashes": [],
+            "hilog_faults": [],
+            "runtime_policy_hits": {"any_hit": True, "anti_tamper": True},
+        }
+        self.assertEqual(l3.classify_root_causes(r_pairip), ["POLICY:pairip-or-anti-tamper"])
+
+        sig35 = l3.parse_faultlog_entry(
+            "/data/log/faultlog/temp/stacktrace-123-1",
+            "Cmdline: com.foo\npid: 123\nsignal 35 (<debuggerd signal>), code -2 (SI_TIMER)\n",
+        )
+        self.assertTrue(sig35["non_fatal_sample"])
+
 
 if __name__ == "__main__":
     unittest.main()
