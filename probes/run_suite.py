@@ -142,6 +142,38 @@ def apk_package_name(probe_dir: Path) -> str | None:
     return m.group(1) if m else None
 
 
+def apk_main_activity(probe_dir: Path, pkg: str) -> str:
+    """Extract the first launchable activity component (`pkg/activity`) from AndroidManifest.xml."""
+    manifest = probe_dir / "AndroidManifest.xml"
+    if manifest.is_file():
+        txt = manifest.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'<activity[^>]*android:name\s*=\s*"([^"]+)"', txt)
+        if m:
+            act = m.group(1)
+            if act.startswith(".") or "." in act:
+                return f"{pkg}/{act}"
+            return f"{pkg}/.{act}"
+    return f"{pkg}/.MainActivity"
+
+
+def accumulate_lines(acc: list[str], seen: set[str], incoming: list[str]) -> None:
+    """Append previously unseen log lines in order (prevents ring-buffer wrap loss across polls)."""
+    for ln in incoming:
+        if ln not in seen:
+            seen.add(ln)
+            acc.append(ln)
+
+
+def filter_suite_for_mode(suite: list[dict[str, Any]], mode: str, only: list[str] | None = None) -> list[dict[str, Any]]:
+    """Select probes for the target mode; skip westlake_only probes in android mode unless explicitly named."""
+    if only:
+        want = set(only)
+        return [p for p in suite if p["name"] in want]
+    if mode == "android":
+        return [p for p in suite if not p.get("westlake_only")]
+    return list(suite)
+
+
 def parse_main_element_name(bm_dump_text: str) -> str | None:
     """Extract mainElementName (or first ability name) from `bm dump -n <pkg>` output."""
     for pat in (r'"mainElementName"\s*:\s*"([^"]+)"', r'"abilityName"\s*:\s*"([^"]+)"'):
@@ -302,6 +334,155 @@ def run_probe(probe: dict[str, Any], args: argparse.Namespace, device: Device, l
             "verdict": ("timeout: " if status == "pending" else "") + " | ".join(verdict_lines)[:400]}
 
 
+class AdbDevice:
+    """Native Android reference device transport over adb (handles Windows adb.exe under WSL)."""
+
+    def __init__(self, adb: str, serial: str, staging_dir: Path | None = None):
+        self.adb = adb
+        self.serial = serial
+        self.staging_dir = staging_dir
+        self.env = dict(os.environ)
+        if adb.endswith(".exe"):
+            self._refresh_wsl_interop()
+
+    def _refresh_wsl_interop(self) -> None:
+        run_wsl = Path("/run/WSL")
+        if not run_wsl.is_dir():
+            return
+        socks = sorted(run_wsl.glob("*_interop"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for s in socks:
+            env = {**os.environ, "WSL_INTEROP": str(s)}
+            try:
+                r = subprocess.run(
+                    ["/mnt/c/Windows/System32/whoami.exe"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=3,
+                )
+                if r.returncode == 0:
+                    self.env["WSL_INTEROP"] = str(s)
+                    return
+            except Exception:
+                continue
+
+    def _run(self, cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            shlex.split(self.adb) + ["-s", self.serial] + cmd,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+
+    def shell(self, command: str, timeout: int = 60) -> str:
+        try:
+            done = self._run(["shell", command], timeout=timeout)
+            return (done.stdout or "").replace("\r", "")
+        except subprocess.TimeoutExpired:
+            return ""
+
+    def logcat_clear(self) -> None:
+        try:
+            self._run(["logcat", "-c"], timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def logcat_dump(self, timeout: int = 30) -> str:
+        try:
+            done = self._run(["logcat", "-d"], timeout=timeout)
+            return (done.stdout or "").replace("\r", "")
+        except subprocess.TimeoutExpired:
+            return ""
+
+    def install(self, apk: Path, timeout: int = 90) -> tuple[bool, str]:
+        target = apk
+        staged: Path | None = None
+        if self.staging_dir is not None:
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            staged = self.staging_dir / apk.name
+            shutil.copy2(apk, staged)
+            target = staged
+        try:
+            path_arg = str(target)
+            if self.adb.endswith(".exe"):
+                path_arg = subprocess.check_output(["wslpath", "-w", str(target)], text=True).strip()
+            done = self._run(["install", "-r", "-g", path_arg], timeout=timeout)
+            out = ((done.stdout or "") + "\n" + (done.stderr or "")).replace("\r", "").strip()
+            return (done.returncode == 0 and "Success" in out), out
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+
+def run_probe_android(probe: dict[str, Any], args: argparse.Namespace, device: AdbDevice) -> dict[str, Any]:
+    """Run a white-box probe on a native Android reference phone (`adb install -r -g` + `am start` + `logcat`)."""
+    result = {"probe": probe["name"], "passed": False}
+    apk = HERE / probe["apk"]
+    if not apk.exists():
+        return {**result, "verdict": "not run: APK not built (run its build.sh)"}
+    pkg = probe.get("package") or apk_package_name(HERE / probe["name"])
+    if not pkg:
+        return {**result, "verdict": "not run: could not determine package from AndroidManifest.xml"}
+
+    device.shell(f"am force-stop {pkg} >/dev/null 2>&1 || true; pm uninstall {pkg} >/dev/null 2>&1 || true", timeout=30)
+    ok, inst_out = device.install(apk, timeout=90)
+    if not ok:
+        return {**result, "verdict": f"not run: adb install failed: {inst_out[-180:]}"}
+
+    comp = apk_main_activity(HERE / probe["name"], pkg)
+    device.logcat_clear()
+    device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard", timeout=15)
+    start_out = device.shell(f"am start -W -n {comp}", timeout=30)
+    if "Error" in start_out and "Status: ok" not in start_out:
+        device.shell(f"pm uninstall {pkg} >/dev/null 2>&1 || true", timeout=20)
+        return {**result, "verdict": f"not run: am start failed: {start_out.strip()[-180:]}"}
+
+    pats = markers(probe)
+    status, lines, tapped = "pending", [], False
+    seen_lines: set[str] = set()
+    deadline = time.monotonic() + min(args.timeout, 60)
+    run_dir = args.work / ("android-" + probe["name"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            raw_log = device.logcat_dump(timeout=30)
+            matched = [ln for ln in raw_log.splitlines() if any(p in ln for p in pats)]
+            accumulate_lines(lines, seen_lines, matched)
+            target = tap_target(lines, probe)
+            if target and not tapped:
+                device.shell(f"input tap {target[0]} {target[1]}", timeout=15)
+                tapped = True
+                continue
+            status = evaluate(lines, probe)
+            if status != "pending":
+                break
+            if "FATAL EXCEPTION" in raw_log and pkg in raw_log:
+                status = "fail"
+                lines.append("(probe crashed with FATAL EXCEPTION)")
+                break
+        (run_dir / "logcat.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    finally:
+        device.shell(f"am force-stop {pkg} >/dev/null 2>&1 || true; pm uninstall {pkg} >/dev/null 2>&1 || true", timeout=30)
+
+    contracts = contract_results(lines, probe)
+    if contracts:
+        failed = [c["row"] for c in contracts if not c["passed"]]
+        absent = sum(1 for c in contracts if c["outcome"] == "absent")
+        summary = (f"{len(contracts) - len(failed) - absent} pass, {absent} truthfully absent, {len(failed)} fail"
+                   + (": " + ", ".join(failed) if failed else ""))
+        return {**result, "passed": status == "pass" and not failed, "contracts": contracts,
+                "verdict": ("timeout: " if status == "pending" else "") + summary}
+    verdict_lines = [line.strip() for line in lines if not (probe.get("tap") and probe["tap"]["after"] in line)]
+    rows = row_results(lines, probe)
+    return {**result, "passed": status == "pass", **({"contracts": rows} if rows else {}),
+            "verdict": ("timeout: " if status == "pending" else "") + " | ".join(verdict_lines)[:400]}
+
+
 def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Device) -> dict[str, Any]:
     """Run a white-box probe via native OH BMS (`bm install -p` + `aa start` + `hilog -x`)."""
     result = {"probe": probe["name"], "passed": False}
@@ -336,17 +517,19 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
     grep_args = " ".join("-e " + json.dumps(p) for p in all_pats)
 
     status, lines, hilog_hits, tapped = "pending", [], [], False
-    deadline = time.monotonic() + min(args.timeout, 45)
+    seen_lines: set[str] = set()
+    seen_hilog: set[str] = set()
+    deadline = time.monotonic() + min(args.timeout, 60)
     run_dir = args.work / ("bms-" + probe["name"])
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
         while time.monotonic() < deadline:
-            time.sleep(2.5)
+            time.sleep(2.0)
             raw_lines = [ln for ln in device.shell(f"hilog -x | grep -F {grep_args} 2>/dev/null", timeout=30).splitlines() if ln.strip()]
             # Drop the shell command echo line from HDC_LOG itself.
             raw_lines = [ln for ln in raw_lines if "ExecuteCommand cmd:hilog" not in ln and "HDC_LOG:" not in ln]
-            lines = [ln for ln in raw_lines if any(p in ln for p in pats)]
-            hilog_hits = [ln for ln in raw_lines if any(m in ln for m in fail_hilog)]
+            accumulate_lines(lines, seen_lines, [ln for ln in raw_lines if any(p in ln for p in pats)])
+            accumulate_lines(hilog_hits, seen_hilog, [ln for ln in raw_lines if any(m in ln for m in fail_hilog)])
             target = tap_target(lines, probe)
             if target and not tapped:
                 device.shell(f"uinput -T -c {target[0]} {target[1]} >/dev/null 2>&1", timeout=15)
@@ -388,17 +571,19 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mode", choices=("westlake", "bms"), default="westlake",
-                        help="Launch mode: 'westlake' (probe_source_app.py) or 'bms' (native OH bm install + aa start).")
+    parser.add_argument("--mode", choices=("westlake", "bms", "android"), default="westlake",
+                        help="Launch mode: 'westlake' (probe_source_app.py), 'bms' (OH bm install + aa start), "
+                             "or 'android' (native Android reference phone via adb).")
     parser.add_argument("--suite", type=Path, default=HERE / "suite.json")
     parser.add_argument("--manifest", type=Path, help="launcher repo: tools/, app-inputs.lock.json (westlake mode)")
     parser.add_argument("--workspace", type=Path, help="source workspace passed to probe_source_app.py (westlake mode)")
     parser.add_argument("--westlake-source", type=Path, help="westlake source tree (westlake mode)")
     parser.add_argument("--framework-report", type=Path, help="device-report.json of the build under test (westlake mode)")
-    parser.add_argument("--commit-label", default="", help="commit/build label (used in --mode bms)")
+    parser.add_argument("--commit-label", default="", help="commit/build label (used in --mode bms/android)")
     parser.add_argument("--gpu-stack", default="", help="optional GPU stack label recorded in results JSON")
-    parser.add_argument("--staging-dir", type=Path, help="optional local staging dir for WSL hdc file send")
-    parser.add_argument("--hdc", required=True)
+    parser.add_argument("--staging-dir", type=Path, help="optional local staging dir for WSL hdc/adb file transfer")
+    parser.add_argument("--hdc", default="", help="OH hdc executable or wrapper (required in westlake/bms modes)")
+    parser.add_argument("--adb", default="", help="Android adb executable (required in android mode)")
     parser.add_argument("--serial", required=True)
     parser.add_argument("--work", required=True, type=Path, help="scratch directory for staged inputs and launch reports")
     parser.add_argument("--results", required=True, type=Path, help="probe-results.json to merge into (created if absent)")
@@ -408,33 +593,56 @@ def main() -> int:
                         help="the provider's own launch arguments, passed to probe_source_app.py as given")
     args = parser.parse_args()
 
-    suite = json.loads(args.suite.read_text())["probes"]
-    if args.only:
-        suite = [p for p in suite if p["name"] in args.only]
+    raw_suite = json.loads(args.suite.read_text())["probes"]
+    suite = filter_suite_for_mode(raw_suite, args.mode, args.only)
     args.work.mkdir(parents=True, exist_ok=True)
-    device = Device(args.hdc, args.serial, staging_dir=args.staging_dir)
 
-    if args.mode == "westlake":
-        for req in ("manifest", "workspace", "westlake_source", "framework_report"):
-            if getattr(args, req) is None:
-                parser.error(f"--{req.replace('_', '-')} is required in --mode westlake")
-        lock = json.loads((args.manifest / "app-inputs.lock.json").read_text())
-        commit = westlake_commit(args.westlake_source)
+    lock: dict[str, Any] = {}
+    if args.mode == "android":
+        if not args.adb:
+            parser.error("--adb is required in --mode android")
+        adb_dev = AdbDevice(args.adb, args.serial, staging_dir=args.staging_dir)
+        adb_dev.shell("svc power stayon usb", timeout=15)
+        rel = adb_dev.shell("getprop ro.build.version.release", timeout=15).strip()
+        sdk = adb_dev.shell("getprop ro.build.version.sdk", timeout=15).strip()
+        lineage = adb_dev.shell("getprop ro.lineage.version", timeout=15).strip()
+        firmware = f"Android-{rel}-API{sdk}" + (f"-{lineage}" if lineage else "")
+        commit = args.commit_label or f"android{rel}-api{sdk}-native"
+        device: Any = adb_dev
     else:
-        lock = {}
-        commit = args.commit_label or (westlake_commit(args.westlake_source) if args.westlake_source else "bms-live")
+        if not args.hdc:
+            parser.error("--hdc is required in --mode westlake and --mode bms")
+        device = Device(args.hdc, args.serial, staging_dir=args.staging_dir)
+        if args.mode == "westlake":
+            for req in ("manifest", "workspace", "westlake_source", "framework_report"):
+                if getattr(args, req) is None:
+                    parser.error(f"--{req.replace('_', '-')} is required in --mode westlake")
+            lock = json.loads((args.manifest / "app-inputs.lock.json").read_text())
+            commit = westlake_commit(args.westlake_source)
+        else:
+            commit = args.commit_label or (westlake_commit(args.westlake_source) if args.westlake_source else "bms-live")
+        firmware = device.shell("param get const.ohos.fullname 2>/dev/null", timeout=15).strip()
 
-    firmware = device.shell("param get const.ohos.fullname 2>/dev/null", timeout=15).strip()
     today = datetime.date.today().isoformat()
     new = []
-    for probe in suite:
-        outcome = run_probe_bms(probe, args, device) if args.mode == "bms" else run_probe(probe, args, device, lock)
-        meta = {"device": args.serial, "firmware": firmware, **({"gpu_stack": args.gpu_stack} if args.gpu_stack else {})}
-        new.append({"probe": outcome["probe"], "westlake_commit": commit, "date": today,
-                    "verdict": outcome["verdict"], "passed": outcome["passed"], **meta})
-        new += [{"probe": c["probe"], "row": c["row"], "outcome": c["outcome"], "westlake_commit": commit,
-                 "date": today, "verdict": c["verdict"], "passed": c["passed"], **meta} for c in outcome.get("contracts", [])]
-        print(f"{'PASS' if outcome['passed'] else 'FAIL'} {probe['name']}: {outcome['verdict'][:160]}", flush=True)
+    try:
+        for probe in suite:
+            if args.mode == "android":
+                outcome = run_probe_android(probe, args, device)
+            elif args.mode == "bms":
+                outcome = run_probe_bms(probe, args, device)
+            else:
+                outcome = run_probe(probe, args, device, lock)
+            meta = {"device": args.serial, "firmware": firmware, **({"gpu_stack": args.gpu_stack} if args.gpu_stack else {})}
+            new.append({"probe": outcome["probe"], "westlake_commit": commit, "date": today,
+                        "verdict": outcome["verdict"], "passed": outcome["passed"], **meta})
+            new += [{"probe": c["probe"], "row": c["row"], "outcome": c["outcome"], "westlake_commit": commit,
+                     "date": today, "verdict": c["verdict"], "passed": c["passed"], **meta} for c in outcome.get("contracts", [])]
+            print(f"{'PASS' if outcome['passed'] else 'FAIL'} {probe['name']}: {outcome['verdict'][:160]}", flush=True)
+    finally:
+        if args.mode == "android":
+            device.shell("svc power stayon false", timeout=15)
+
     document = json.loads(args.results.read_text()) if args.results.exists() else {"results": []}
     if firmware:
         document["firmware"] = firmware

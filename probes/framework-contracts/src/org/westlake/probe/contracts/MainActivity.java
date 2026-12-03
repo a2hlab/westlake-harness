@@ -237,9 +237,13 @@ public class MainActivity extends Activity {
                 throw fail("scheduled (pending=" + (jobs.getPendingJob(ProbeJob.NOW) != null) + ") but never ran in 15 s");
             }
             // A job 1.5 s ahead that needs a network: pending until it runs, not run before its time,
-            // given the network it runs on, and no longer pending once it is done.
+            // given the network it runs on, and no longer pending once it is done. An 8 s override
+            // deadline prevents Android 15–17's inexact TimeController alarm batching from deferring
+            // the 1.5 s minimum-latency job past the 10 s await window while preserving both latency
+            // and network verification.
             long scheduledAt = SystemClock.elapsedRealtime();
             jobs.schedule(new JobInfo.Builder(ProbeJob.LATER, service).setMinimumLatency(1500)
+                    .setOverrideDeadline(8000)
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build());
             boolean pending = jobs.getPendingJob(ProbeJob.LATER) != null;
             if (!ProbeJob.LATER_RAN.await(10, TimeUnit.SECONDS)) {
@@ -389,10 +393,22 @@ public class MainActivity extends Activity {
             nm.notify(4244, new Notification.Builder(this, "wl-probe")
                     .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("probe").build());
             boolean listed = false;
-            for (StatusBarNotification posted : nm.getActiveNotifications()) listed |= posted.getId() == 4244;
+            long listUntil = SystemClock.elapsedRealtime() + (enabled ? 1500 : 250);
+            while (SystemClock.elapsedRealtime() < listUntil) {
+                listed = false;
+                for (StatusBarNotification posted : nm.getActiveNotifications()) listed |= posted.getId() == 4244;
+                if (listed) break;
+                Thread.sleep(50);
+            }
             nm.cancel(4244);
-            boolean gone = true;
-            for (StatusBarNotification posted : nm.getActiveNotifications()) gone &= posted.getId() != 4244;
+            boolean gone = false;
+            long cancelUntil = SystemClock.elapsedRealtime() + 1500;
+            while (SystemClock.elapsedRealtime() < cancelUntil) {
+                gone = true;
+                for (StatusBarNotification posted : nm.getActiveNotifications()) gone &= posted.getId() != 4244;
+                if (gone) break;
+                Thread.sleep(50);
+            }
             if (enabled && !listed) throw fail("posted with notifications allowed, and not among the active notifications");
             if (!enabled && listed) throw fail("listed though the user has not allowed notifications");
             if (!gone) throw fail("still active after cancel");
