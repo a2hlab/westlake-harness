@@ -295,7 +295,23 @@ class L3FastGateTest(unittest.TestCase):
             "crashes": [],
             "hilog_faults": ["java.lang.SecurityException: Package com.facebook.lite does not belong to 20010154"],
         }
-        self.assertIn("NEW-RC:appops-uid-package-mismatch", l3.classify_root_causes(r_appops))
+        self.assertIn("RC-17:appops-uid-package-mismatch", l3.classify_root_causes(r_appops))
+
+        r_drm = {
+            "grade": "fails",
+            "why": "process died at 10.7s from launch",
+            "crashes": [],
+            "hilog_faults": ["java.lang.IllegalArgumentException: Failed to query crypto scheme support", "at android.media.MediaDrm.isCryptoSchemeSupported"],
+        }
+        self.assertIn("RC-23:mediadrm-query-throw", l3.classify_root_causes(r_drm))
+
+        r_winid = {
+            "grade": "fails",
+            "why": "process died at 9.9s from launch",
+            "crashes": [],
+            "hilog_faults": ["NullPointerException: WindowId.equals(Object) on null at androidx.transition.j0.equals(WindowIdApi18.java:11)"],
+        }
+        self.assertIn("RC-21:window-id-null", l3.classify_root_causes(r_winid))
 
         sig35 = l3.parse_faultlog_entry(
             "/data/log/faultlog/temp/stacktrace-123-1",

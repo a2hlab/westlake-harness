@@ -68,7 +68,10 @@ REGION_PAT = re.compile(
     r"region (is )?not supported|service unavailable in your area|当前地区不支持|暂不支持您所在的地区)",
     re.I,
 )
-_BENIGN_HILOG_RE = re.compile(r"(histogramClient|OH_NARGuard.*using .*fallback)", re.I)
+_BENIGN_HILOG_RE = re.compile(
+    r"(histogramClient|OH_NARGuard.*using .*fallback|RsFrameReportExt.*libframe_ui_intf|FrameSched.*libframe_ui_intf)",
+    re.I,
+)
 
 FORENSICS_HILOG_RE = (
     "OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|LIFECYCLE_TIMEOUT|UnsatisfiedLinkError|"
@@ -185,8 +188,8 @@ def classify_root_causes(result: dict[str, Any]) -> list[str]:
         if tag not in rcs:
             rcs.append(tag)
 
-    # Known canonical clusters (RC-01..RC-15)
-    if re.search(r"EGL_BAD_NATIVE_WINDOW|0x300b|EglManager::swapBuffers|NativeWindowRequestBuffer", app_blob, re.I):
+    # Known canonical clusters (RC-01..RC-24)
+    if re.search(r"EGL_BAD_NATIVE_WINDOW|0x300b|EglManager::swapBuffers|SkiaOpenGLPipeline::getFra|NativeWindowRequestBuffer", app_blob, re.I):
         add("RC-01:egl-bad-native-window")
     if re.search(r"MediaExtractor|MediaMetadataRetriever|MediaPlayer\._prepare", app_blob, re.I):
         add("RC-02:media-extractor-player")
@@ -200,24 +203,35 @@ def classify_root_causes(result: dict[str, Any]) -> list[str]:
         add("RC-08:invalid-display")
     if re.search(r"UnsatisfiedLinkError|Error relocating|cannot locate symbol|dlopen failed", app_blob, re.I):
         add("RC-09:native-symbol-loader")
-    if re.search(r"RSRenderServiceConnectHub::~RSRenderServiceConnectHub", app_blob + "\n" + bg_blob, re.I):
+    if re.search(r"RSRenderServiceConnectHub::~RSRender", app_blob + "\n" + bg_blob, re.I):
         add("RC-10:oh-kit-rs-shutdown-segv")
     if re.search(r"libwebviewchromium\.so.*SIGTRAP|SIGTRAP.*libwebviewchromium\.so", app_blob, re.I):
         add("RC-12:webview-chromium-trap")
+    if re.search(r"SecurityException:\s*Package\s+\S+\s+does not belong to\s+\d+", app_blob, re.I):
+        add("RC-17:appops-uid-package-mismatch")
+    if re.search(r"OFFICEASSERT|files/data/applibs|files/fastdeploy", app_blob, re.I):
+        add("RC-18:office-split-assets")
+    if re.search(r"bundle manager service is died|9568391", app_blob + "\n" + str((result.get("install") or {}).get("detail", "")), re.I):
+        add("RC-20:bms-foundation-crash")
+    if re.search(r"WindowId\.equals|WindowIdApi18", app_blob, re.I):
+        add("RC-21:window-id-null")
+    if re.search(r"libgallium.*unsafe_free", app_blob, re.I):
+        add("RC-22:mesa-gallium-segv")
+    if re.search(r"MediaDrm\.isCryptoSchemeSupported|Failed to query crypto scheme support", app_blob, re.I):
+        add("RC-23:mediadrm-query-throw")
+    if re.search(r"Error receiving broadcast", app_blob, re.I) and re.search(r"NullPointerException", app_blob, re.I):
+        add("RC-24:broadcast-receiver-npe")
     if kr_ok is False or "kill/restore failed" in why:
         add("RC-06:h3-kill-restore")
     if (isinstance(hidden_cpu, (int, float)) and hidden_cpu > 25.0) or "hidden CPU high" in why:
         add("RC-06b:h6-hidden-cpu")
 
     # Detect unrecognized crash / fatal Java exception signatures as NEW-RC candidates
-    if re.search(r"SecurityException:\s*Package\s+\S+\s+does not belong to\s+\d+", app_blob, re.I):
-        add("NEW-RC:appops-uid-package-mismatch")
-    if re.search(r"bundle manager service is died|9568391", app_blob + "\n" + str((result.get("install") or {}).get("detail", "")), re.I):
-        add("NEW-RC:bms-foundation-crash")
     if re.search(r"10106102|device screen is locked", app_blob + "\n" + str(((steps.get("launch") or {}).get("start_out", ""))), re.I):
         add("HARNESS-ENV:screen-locked-after-bms-restart")
     if grade in ("fails", "degraded") and not any(
-        r.startswith(("RC-01", "RC-02", "RC-03:lib", "RC-05", "RC-08", "RC-09", "RC-10", "RC-12", "NEW-RC:", "HARNESS-ENV:")) for r in rcs
+        r.startswith(("RC-01", "RC-02", "RC-03:lib", "RC-05", "RC-08", "RC-09", "RC-10", "RC-12", "RC-17", "RC-18", "RC-20", "RC-21", "RC-22", "RC-23", "RC-24", "NEW-RC:", "HARNESS-ENV:"))
+        for r in rcs
     ):
         caused = re.search(r"Caused by:\s*([a-zA-Z0-9_.$]+(?:Exception|Error))", app_blob)
         exc_m = caused or re.search(r"\b([a-zA-Z0-9_.]*(?:Exception|Error|SIGSEGV|SIGABRT|SIGTRAP|SIGBUS|SIGILL))\b", app_blob)
@@ -842,6 +856,18 @@ def _ensure_installed(
 
         _rc, inst_out = board.shell(f"bm install -p {remote_dir} 2>&1", timeout=240)
         ok = "successfully" in inst_out.lower()
+        if not ok and ("9568391" in inst_out or "bundle manager service is died" in inst_out.lower()):
+            # Record RC-20 BMS crash, wait for foundation to recover & unlock screen, then retry install once
+            time.sleep(12.0)
+            board.shell(
+                "power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; "
+                "uinput -T -m 540 1900 540 600 200 >/dev/null 2>&1",
+                20,
+            )
+            _rc2, inst_out2 = board.shell(f"bm install -p {remote_dir} 2>&1", timeout=240)
+            ok = "successfully" in inst_out2.lower()
+            combined = f"BMS_CRASH_RECOVERED(9568391) -> {inst_out2.strip()}"
+            return ok, ok, combined.replace("\n", " | ")[:240]
         return ok, ok, inst_out.strip().replace("\n", " | ")[:240]
     finally:
         shutil.rmtree(local_stage, ignore_errors=True)
@@ -903,6 +929,15 @@ def run_oh_native_journey(
 
     launch_t0 = time.monotonic()
     _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
+    if "10106102" in start_out or "screen is locked" in start_out.lower():
+        board.shell(
+            "power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; "
+            "uinput -T -m 540 1900 540 600 200 >/dev/null 2>&1",
+            20,
+        )
+        time.sleep(1.5)
+        launch_t0 = time.monotonic()
+        _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
     pid: int | None = None
     front = ""
     for _ in range(10):
@@ -1059,6 +1094,13 @@ def run_oh_native_journey(
             "died_phase": died_phase,
         }
 
+        # Catch processes that died right at the end of explore before lifecycle checks
+        if died_at is None and board.pid_of(package) is None:
+            died_at = round(time.monotonic() - launch_t0, 1)
+            died_phase = "post_explore"
+            result["steps"]["explore"]["died_at"] = died_at
+            result["steps"]["explore"]["died_phase"] = died_phase
+
         # H3 Lifecycle Step 1: Back key stability check (must stay alive and non-blank)
         back_ok: bool | None = None
         if died_at is None and board.pid_of(package) is not None:
@@ -1071,6 +1113,8 @@ def run_oh_native_journey(
             b_flat = flat(b_shot)
             back_ok = (b_pid is not None) and (b_flat is not True)
             result["steps"]["back"] = {"ok": back_ok, "alive": b_pid is not None, "flat": b_flat}
+            if b_pid is None:
+                return_ok = False
 
         # H3 Lifecycle Step 2: Home -> Hidden CPU -> Relaunch return check
         if died_at is None and board.pid_of(package) is not None:
