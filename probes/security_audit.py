@@ -311,8 +311,15 @@ def _hdc_shell(hdc: str, serial: str, cmd: str, timeout: int = 20) -> str:
     return last_out
 
 
-def collect_device_audit(hdc: str, serial: str, westlake_source: Path | None = None) -> dict[str, Any]:
+def collect_device_audit(
+    hdc: str,
+    serial: str,
+    westlake_source: Path | None = None,
+    *,
+    device_label: str | None = None,
+) -> dict[str, Any]:
     firmware = _hdc_shell(hdc, serial, "param get const.ohos.fullname").strip()
+    model = _hdc_shell(hdc, serial, "param get const.product.model").strip()
     selinux = _hdc_shell(hdc, serial, "getenforce 2>/dev/null || echo unknown").strip()
 
     def stat_globs(shell_expr: str) -> list[StatEntry]:
@@ -366,10 +373,11 @@ def collect_device_audit(hdc: str, serial: str, westlake_source: Path | None = N
     failed_count = sum(1 for c in checks if not c.passed)
     p0_failed = sum(1 for c in checks if not c.passed and c.severity == "p0")
 
+    label = device_label or model or "unknown"
     return {
         "schema": "westlake.security_audit.v1",
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "serial": serial,
+        "device_label": label,
         "firmware": firmware,
         "selinux": selinux,
         "summary": {
@@ -387,11 +395,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Host-side ADR-0012 security & privilege boundary auditor.")
     ap.add_argument("--hdc", default="hdc", help="Path to hdc executable.")
     ap.add_argument("--serial", required=True, help="Target OH device serial.")
+    ap.add_argument("--device-label", help="Human-readable label for reports (avoids publishing raw serials).")
     ap.add_argument("--westlake-source", type=Path, help="Optional local westlake tree for static Stage 0 checks.")
     ap.add_argument("--out", type=Path, help="Write JSON report to this path.")
     args = ap.parse_args(argv)
 
-    report = collect_device_audit(args.hdc, args.serial, westlake_source=args.westlake_source)
+    report = collect_device_audit(
+        args.hdc,
+        args.serial,
+        westlake_source=args.westlake_source,
+        device_label=args.device_label,
+    )
     rendered = json.dumps(report, indent=2) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -401,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = report["summary"]
     print(
-        f"[security-audit] {args.serial} ({report['firmware']}): "
+        f"[security-audit] {report['device_label']} ({report['firmware']}): "
         f"{s['passed']}/{s['total']} PASS, {s['failed']} FAIL (p0_failed={s['p0_failed']})",
         file=sys.stderr,
     )

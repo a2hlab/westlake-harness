@@ -292,6 +292,7 @@ def parser() -> argparse.ArgumentParser:
     sc.add_argument("--l2-security", action="append", type=Path, default=[], help="L2 host security audit JSON")
     sc.add_argument("--l3-scorecard", action="append", type=Path, default=[], help="L3 fleet fast-gate scorecard JSON")
     sc.add_argument("--l4-scorecard", action="append", type=Path, default=[], help="L4 journey scorecard JSON")
+    sc.add_argument("--device-map", action="append", default=[], help="serial=label mapping to redact raw serials")
     sc.add_argument("--baseline", type=Path, help="prior release-scorecard.json for regression gating")
     sc.add_argument("--fail-on-regression", action="store_true", help="exit 1 if regression gate fails")
     sc.add_argument("--out", required=True, type=Path, help="output directory")
@@ -302,10 +303,16 @@ def parser() -> argparse.ArgumentParser:
     )
     abig.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir")
     abig.add_argument("--map-txt", action="append", default=[], help="libname.so=/path/to/file.map.txt (repeatable)")
-    abig.add_argument("--api-level", type=int, default=33, help="target Android API level")
+    abig.add_argument("--api-level", type=int, default=35, help="target Android API level (default: 35 / AOSP 15)")
     abig.add_argument("--bionic-clang", type=Path, help="aarch64-linux-android*-clang path")
     abig.add_argument("--musl-root", type=Path, help="OpenHarmony musl source tree")
-    abig.add_argument("--provider-dir", action="append", type=Path, default=[], help="board/runtime .so dir(s)")
+    abig.add_argument("--provider-dir", action="append", type=Path, default=[], help="deployed runtime/shim .so dir(s)")
+    abig.add_argument("--deployed-manifest", action="append", type=Path, default=[], help="deployed nm -D / firmware ABI JSON manifest(s)")
+    abig.add_argument("--baseline-eval", type=Path, help="prior ndk-export-gate.json for regression diff")
+    abig.add_argument("--shim-source", action="append", type=Path, default=[], help="shim C/C++ source file(s) for V11-4 translation audit")
+    abig.add_argument("--translation-map", type=Path, help="JSON mapping divergent constant/field -> translation site & test")
+    abig.add_argument("--fail-on-missing-symbols", action="store_true", help="exit 1 if deployed export evaluation fails")
+    abig.add_argument("--fail-on-untranslated", action="store_true", help="exit 1 if any Bionic-vs-musl divergence is untranslated")
     abig.add_argument("--out", required=True, type=Path, help="output directory")
     return root
 
@@ -364,6 +371,8 @@ def main(argv: list[str] | None = None) -> int:
             cli_args += ["--l3-scorecard", str(p)]
         for p in args.l4_scorecard:
             cli_args += ["--l4-scorecard", str(p)]
+        for item in args.device_map:
+            cli_args += ["--device-map", item]
         if args.baseline:
             cli_args += ["--baseline", str(args.baseline)]
         if args.fail_on_regression:
@@ -383,6 +392,18 @@ def main(argv: list[str] | None = None) -> int:
             cli_args += ["--musl-root", str(args.musl_root)]
         for p in args.provider_dir:
             cli_args += ["--provider-dir", str(p)]
+        for p in args.deployed_manifest:
+            cli_args += ["--deployed-manifest", str(p)]
+        if args.baseline_eval:
+            cli_args += ["--baseline-eval", str(args.baseline_eval)]
+        for p in args.shim_source:
+            cli_args += ["--shim-source", str(p)]
+        if args.translation_map:
+            cli_args += ["--translation-map", str(args.translation_map)]
+        if args.fail_on_missing_symbols:
+            cli_args.append("--fail-on-missing-symbols")
+        if args.fail_on_untranslated:
+            cli_args.append("--fail-on-untranslated")
         return abi_main(cli_args)
     if args.command == "trace-framework-check":
         import pickle

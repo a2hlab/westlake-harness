@@ -373,12 +373,71 @@ def detect_gpu_stack(shell_probe_out: str) -> str:
     return "unknown"
 
 
-def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
-    """Run fast read-only behavioral wire-contract checks against a live OH board."""
+BEHAVIORAL_WIRE_CONTRACTS: tuple[dict[str, str], ...] = (
+    {
+        "name": "oh:behavior:foreground-deadline-204",
+        "adr_ref": "westlake#204",
+        "description": "Foreground-report deadline before OH half-timeout stack dump",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:ability-lifecycle-timeouts",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "Ability lifecycle start/foreground/background/terminate timeout envelope",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:window-stacking-order",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "Sub-window and dialog stacking order vs. creation order",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:session-connect-and-teardown",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "ISession::Connect, avoid-area dispatch, and sub-window teardown",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:native-window-swapchain-fence",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "OHNativeWindow request/flush buffer swapchain and sync fence lifecycle",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:ohaudio-stream-lifecycle",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "OHAudio stream open, write, pause, stop, and release",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:avcodec-surface-decode",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "AVCodec hardware surface decode round-trip",
+        "status": "not_implemented",
+    },
+)
+
+
+def probe_device_liveness(runner: HdcRunner, *, device_label: str | None = None) -> dict[str, Any]:
+    """Run fast read-only host liveness checks against a live OH board.
+
+    IMPORTANT (ADR-0010 Review V10-2): these checks prove host service and
+    library *liveness* only. The 7 behavioral host contracts (foreground
+    deadline #204, lifecycle timeouts, window stacking, session teardown,
+    swapchain/fence, OHAudio, AVCodec) are tracked separately under
+    ``behavioral_contracts`` and remain ``not_implemented`` until each has a
+    dedicated probe that would fail on a regressing firmware.
+    """
     checks: list[dict[str, Any]] = []
 
     def add_check(name: str, passed: bool, detail: str, latency_ms: float | None = None) -> None:
-        item: dict[str, Any] = {"name": name, "passed": passed, "detail": detail}
+        item: dict[str, Any] = {
+            "name": name,
+            "category": "liveness",
+            "passed": passed,
+            "detail": detail,
+        }
         if latency_ms is not None:
             item["latency_ms"] = latency_ms
         checks.append(item)
@@ -410,7 +469,7 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
     gpu_stack = detect_gpu_stack(info["gpu_hint"] + " " + info.get("hardware", ""))
     info["gpu_stack"] = gpu_stack
     add_check(
-        "oh:firmware-identity",
+        "oh:liveness:firmware-identity",
         rc == 0 and bool(info.get("fullname")),
         f"fullname={info.get('fullname', '?')} api={info.get('api', '?')} "
         f"model={info.get('model', '?')} gpu={gpu_stack}",
@@ -425,30 +484,30 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
     missing_req = [s for s in required_services if s not in ps_out]
     present_opt = [s for s in optional_services if s in ps_out]
     add_check(
-        "oh:host-services-alive",
+        "oh:liveness:host-services-alive",
         rc == 0 and not missing_req,
         f"required_ok={present_req} missing_required={missing_req} optional_alive={present_opt}",
         ms,
     )
 
-    # 3. Ability Manager responsiveness & aa dump -a wire contract (< 5000 ms)
+    # 3. Ability Manager dump responsiveness (< 5000 ms)
     rc, aa_out, ms = runner.shell("aa dump -a 2>&1 | head -n 40", timeout=25)
     aa_ok = rc == 0 and ("Mission" in aa_out or "Ability" in aa_out or "bundle name" in aa_out.lower())
     add_check(
-        "oh:ability-manager-dump",
+        "oh:liveness:ability-manager-dump",
         aa_ok and ms < 5000.0,
         f"rc={rc} lines={len(aa_out.splitlines())} elapsed_ms={ms}",
         ms,
     )
 
-    # 4. WindowManagerService / SceneBoard avoid-area & window stacking wire contract
+    # 4. WindowManagerService / SceneBoard dump responsiveness (< 5000 ms)
     rc, wm_out, ms = runner.shell("hidumper -s WindowManagerService -a -a 2>&1 | head -n 60", timeout=25)
     wm_ok = rc == 0 and ("WindowName" in wm_out or "DisplayId" in wm_out or "WinId" in wm_out)
     has_focus_or_z = ("Focus" in wm_out or "ZOrder" in wm_out or "WindowName" in wm_out)
     add_check(
-        "oh:window-manager-contract",
+        "oh:liveness:window-manager-dump",
         wm_ok and has_focus_or_z and ms < 5000.0,
-        f"rc={rc} lines={len(wm_out.splitlines())} has_stacking={has_focus_or_z} elapsed_ms={ms}",
+        f"rc={rc} lines={len(wm_out.splitlines())} has_window_rows={has_focus_or_z} elapsed_ms={ms}",
         ms,
     )
 
@@ -457,30 +516,30 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
     core_required = ("libEGL.so", "libGLESv3.so", "libsurface.z.so", "libhilog.so")
     missing_core = [lib for lib in core_required if lib not in located]
     add_check(
-        "oh:core-host-libs",
+        "oh:liveness:core-host-libs",
         not missing_core,
         f"found={len(located)}/{len(CORE_OH_HOST_LIBS)} missing_core={missing_core} "
         f"has_apk_installer={'libapk_installer.so' in located}",
     )
 
-    # 6. NativeWindow / render_service screen & GPU device node contract
+    # 6. NativeWindow library, render_service screen dump & GPU device node presence
     rc_rs, rs_out, ms_rs = runner.shell("hidumper -s 10 -a screen 2>&1 | head -n 25", timeout=20)
     gpu_dev_ok = any(tok in info.get("gpu_hint", "") for tok in ("/dev/mali", "/dev/dri/", "/dev/kgsl"))
     nw_ok = ("libnative_window.so" in located and "libsurface.z.so" in located and "render_service" in present_req)
     add_check(
-        "oh:native-window-and-gpu-stack",
+        "oh:liveness:native-window-and-gpu-node",
         nw_ok and gpu_dev_ok and rc_rs == 0 and ms_rs < 5000.0,
         f"gpu={gpu_stack} gpu_dev={gpu_dev_ok} nw_libs={nw_ok} rs_lines={len(rs_out.splitlines())} elapsed_ms={ms_rs}",
         ms_rs,
     )
 
-    # 7. OHAudio & AVCodec host service + NDK library wire contract
+    # 7. OHAudio & AVCodec host service + NDK library presence
     audio_libs_ok = "libohaudio.so" in located
     codec_libs_ok = ("libnative_media_vdec.so" in located and "libnative_media_codecbase.so" in located)
     audio_svc = "audio_server" in present_opt
     codec_svc = "av_codec_service" in present_opt
     add_check(
-        "oh:audio-and-avcodec-services",
+        "oh:liveness:audio-and-avcodec-present",
         audio_libs_ok and codec_libs_ok and audio_svc and codec_svc,
         f"audio_server={audio_svc} av_codec_service={codec_svc} libohaudio={audio_libs_ok} avcodec_libs={codec_libs_ok}",
     )
@@ -493,28 +552,37 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
             timeout=20,
         )
         add_check(
-            "oh:apk-installer-lib",
+            "oh:liveness:apk-installer-lib",
             rc == 0 and installer_path in stat_out,
             stat_out.strip().replace("\n", " | ")[:240],
             ms,
         )
     else:
         add_check(
-            "oh:apk-installer-lib",
+            "oh:liveness:apk-installer-lib",
             True,
             "absent on this host image (expected on OH 6.1 D600 without native APK installer)",
         )
 
-    passed_all = all(c["passed"] for c in checks)
+    liveness_passed = all(c["passed"] for c in checks)
+    label = device_label or info.get("model") or "unknown"
     return {
         "generated_at": utc_now(),
-        "serial": runner.serial,
+        "device_label": label,
+        "probe_scope": "liveness_only",
         "firmware_info": info,
-        "passed": passed_all,
+        "liveness_passed": liveness_passed,
+        "behavioral_gate_status": "not_implemented",
+        "behavioral_contracts": [dict(c) for c in BEHAVIORAL_WIRE_CONTRACTS],
+        "passed": liveness_passed,
         "passed_count": sum(1 for c in checks if c["passed"]),
         "total_count": len(checks),
         "checks": checks,
     }
+
+
+# Backwards-compatible alias; reports explicitly carry probe_scope="liveness_only".
+probe_device_behavior = probe_device_liveness
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -534,9 +602,10 @@ def main(argv: list[str] | None = None) -> int:
     p_cap.add_argument("--staging-dir", type=Path, help="Optional directory for pulling libs (useful under WSL)")
     p_cap.add_argument("--out", type=Path, required=True, help="Output firmware ABI JSON path")
 
-    p_probe = sub.add_parser("probe-device", help="Run behavioral wire-contract checks on a live OH board")
+    p_probe = sub.add_parser("probe-device", help="Run host liveness checks on a live OH board (behavioral contracts tracked separately)")
     p_probe.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
     p_probe.add_argument("--serial", required=True, help="Device serial/target")
+    p_probe.add_argument("--device-label", help="Human-readable label for reports (avoids publishing raw serials)")
     p_probe.add_argument("--out", type=Path, help="Optional output JSON report path")
 
     args = parser.parse_args(argv)
@@ -576,15 +645,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "probe-device":
         runner = HdcRunner(args.hdc, args.serial)
-        report = probe_device_behavior(runner)
+        report = probe_device_liveness(runner, device_label=args.device_label)
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         for chk in report["checks"]:
             status = "PASS" if chk["passed"] else "FAIL"
             print(f"[{status}] {chk['name']}: {chk['detail']}")
-        print(f"overall={report['passed_count']}/{report['total_count']} passed={report['passed']}")
-        return 0 if report["passed"] else 1
+        print(
+            f"liveness={report['passed_count']}/{report['total_count']} passed={report['liveness_passed']} "
+            f"behavioral_gate={report['behavioral_gate_status']} ({len(report['behavioral_contracts'])} contracts pending)"
+        )
+        return 0 if report["liveness_passed"] else 1
 
     return 2
 

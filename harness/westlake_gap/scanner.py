@@ -2764,9 +2764,9 @@ def extract_platform_signals(
         "min_sdk": identity.get("min_sdk_int"),
         "target_sdk": identity.get("target_sdk_int"),
         "policy_walls": {
-            "play_integrity": play_integrity,
-            "widevine_drm": widevine_drm,
-            "anti_cheat_or_packer": packers,
+            "references_play_integrity": play_integrity,
+            "references_widevine_drm": widevine_drm,
+            "references_anti_cheat_or_packer": packers,
         },
         "clusters": sorted(clusters),
     }

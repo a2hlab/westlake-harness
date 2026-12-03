@@ -14,13 +14,42 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-GRADES = ("works", "login-gated", "degraded", "fails", "install-failed")
+GRADES = ("works", "login-gated", "degraded", "fails", "install-failed", "invalid")
+
+_RAW_SERIAL_RE = re.compile(r"^[0-9a-fA-F]{8,}$|^[A-Z0-9]{10,}$")
+
+
+def sanitize_device_label(
+    raw: str | None,
+    *,
+    explicit_label: str | None = None,
+    model: str | None = None,
+    device_map: dict[str, str] | None = None,
+) -> str:
+    """Return a human-readable device label, never a raw hardware board serial (Review V10-13)."""
+    if explicit_label and not _RAW_SERIAL_RE.match(explicit_label):
+        return explicit_label
+    if raw and device_map and raw in device_map:
+        return device_map[raw]
+    if raw and not _RAW_SERIAL_RE.match(raw):
+        return raw
+    if model and not _RAW_SERIAL_RE.match(model):
+        if raw:
+            tag = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:4]
+            return f"{model}-{tag}"
+        return model
+    if raw:
+        tag = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+        return f"board-{tag}"
+    return "unknown"
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -30,6 +59,8 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _summarize_l1(
     corpus_doc: dict[str, Any] | None,
     wire_docs: list[dict[str, Any]],
+    *,
+    device_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     corpus_summary: dict[str, Any] = {}
     if corpus_doc:
@@ -46,9 +77,15 @@ def _summarize_l1(
         if isinstance(abi_bd.get("is_32bit_only"), dict):
             exclusions["32bit_only"] = f"{abi_bd['is_32bit_only'].get('count', 0)} ({abi_bd['is_32bit_only'].get('pct', 0)}%)"
         pw = corpus_doc.get("policy_walls") or {}
-        for k in ("anti_cheat_or_packer", "play_integrity", "widevine_drm"):
-            if isinstance(pw.get(k), dict):
-                exclusions[k] = f"{pw[k].get('count', 0)} ({pw[k].get('pct', 0)}%)"
+        # Review V10-4: always publish static DEX/ELF hits as `references_*`, not proven runtime requirements.
+        for new_k, legacy_k in (
+            ("references_anti_cheat_or_packer", "anti_cheat_or_packer"),
+            ("references_play_integrity", "play_integrity"),
+            ("references_widevine_drm", "widevine_drm"),
+        ):
+            val = pw.get(new_k) if isinstance(pw.get(new_k), dict) else pw.get(legacy_k)
+            if isinstance(val, dict):
+                exclusions[new_k] = f"{val.get('count', 0)} ({val.get('pct', 0)}%)"
         pg16 = corpus_doc.get("page_size_16k") or {}
         if pg16:
             exclusions["page_size_16k_ready"] = f"{pg16.get('ready', 0)}/{pg16.get('arm64_apps_evaluated', 0)} ({pg16.get('ready_pct_of_arm64_native', 0)}%)"
@@ -67,6 +104,7 @@ def _summarize_l1(
 
     wire_runs: list[dict[str, Any]] = []
     wire_failed = 0
+    behavioral_statuses: set[str] = set()
     for doc in wire_docs:
         checks = doc.get("checks") or doc.get("results") or []
         fw_info = doc.get("firmware_info") or {}
@@ -74,10 +112,25 @@ def _summarize_l1(
         failed = sum(1 for c in checks if not (c.get("passed") or c.get("status") == "pass"))
         if failed:
             wire_failed += failed
+        beh_status = doc.get("behavioral_gate_status") or (
+            "not_implemented" if doc.get("probe_scope") == "liveness_only" or all(
+                str(c.get("name") or "").startswith("oh:") and "behavior:" not in str(c.get("name") or "")
+                for c in checks
+            ) else "evaluated"
+        )
+        behavioral_statuses.add(beh_status)
+        label = sanitize_device_label(
+            doc.get("serial") or doc.get("device"),
+            explicit_label=doc.get("device_label"),
+            model=fw_info.get("model"),
+            device_map=device_map,
+        )
         wire_runs.append({
-            "serial": doc.get("serial") or doc.get("device") or fw_info.get("model") or "unknown",
+            "device": label,
             "firmware": doc.get("firmware") or doc.get("oh_version") or fw_info.get("fullname") or "unknown",
             "gpu_stack": doc.get("gpu_stack") or fw_info.get("gpu_stack") or "unknown",
+            "probe_scope": doc.get("probe_scope") or "liveness_only",
+            "behavioral_gate_status": beh_status,
             "passed": passed,
             "failed": failed,
             "total": len(checks),
@@ -91,14 +144,23 @@ def _summarize_l1(
         "corpus": corpus_summary,
         "wire_contracts": wire_runs,
         "wire_all_passed": wire_failed == 0 and len(wire_runs) > 0,
+        "wire_failed_count": wire_failed,
+        "behavioral_gate_status": (
+            "not_implemented"
+            if (not behavioral_statuses or "not_implemented" in behavioral_statuses)
+            else "evaluated"
+        ),
     }
 
 
-def _extract_l2_probe_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_l2_probe_entries(
+    doc: dict[str, Any],
+    *,
+    device_map: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Accept both `probes/run_suite.py` results documents and per-probe contract snapshots."""
     entries: list[dict[str, Any]] = []
     if "results" in doc and isinstance(doc["results"], list):
-        # Deduplicate parent summary rows when granular `probe/contract` child rows exist.
         parents_with_children = {
             r.get("probe", "").split("/", 1)[0]
             for r in doc["results"]
@@ -108,9 +170,14 @@ def _extract_l2_probe_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
             pname = str(r.get("probe") or "unknown")
             if "/" not in pname and pname in parents_with_children:
                 continue
+            dev_label = sanitize_device_label(
+                r.get("device") or doc.get("device"),
+                explicit_label=r.get("device_label") or doc.get("device_label"),
+                device_map=device_map,
+            )
             entries.append({
                 "suite": pname,
-                "device": r.get("device") or doc.get("device") or "unknown",
+                "device": dev_label,
                 "gpu_stack": r.get("gpu_stack") or doc.get("gpu_stack") or "unknown",
                 "firmware": r.get("firmware") or doc.get("firmware") or "unknown",
                 "outcome": r.get("outcome") or ("pass" if r.get("passed") else "fail"),
@@ -119,9 +186,12 @@ def _extract_l2_probe_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
             })
         return entries
 
-    # Single-probe snapshot format: {probe, device, gpu_stack, firmware, contracts: [{name, outcome, detail}]}
     probe_name = doc.get("probe") or doc.get("suite") or "probe"
-    device = doc.get("device") or doc.get("serial") or "unknown"
+    device = sanitize_device_label(
+        doc.get("device") or doc.get("serial"),
+        explicit_label=doc.get("device_label"),
+        device_map=device_map,
+    )
     gpu = doc.get("gpu_stack") or "unknown"
     fw = doc.get("firmware") or "unknown"
     for c in doc.get("contracts") or []:
@@ -143,15 +213,18 @@ def _summarize_l2(
     probe_docs: list[dict[str, Any]],
     deqp_docs: list[dict[str, Any]],
     security_docs: list[dict[str, Any]],
+    *,
+    device_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     contracts: list[dict[str, Any]] = []
     for doc in probe_docs:
-        contracts.extend(_extract_l2_probe_entries(doc))
+        contracts.extend(_extract_l2_probe_entries(doc, device_map=device_map))
 
     by_probe: dict[str, dict[str, Any]] = {}
+    sec_contract_failures: list[dict[str, Any]] = []
     for item in contracts:
         root_probe = item["suite"].split("/", 1)[0]
-        key = f"{root_probe}@{item['gpu_stack']}({item['device']})"
+        key = f"{root_probe}@{item['device']}({item['gpu_stack']})"
         bucket = by_probe.setdefault(key, {
             "probe": root_probe,
             "device": item["device"],
@@ -169,13 +242,25 @@ def _summarize_l2(
         else:
             bucket["failed"] += 1
             bucket["failures"].append({"contract": item["suite"], "detail": item["detail"]})
+            if root_probe == "security-isolation" or "/sec:" in item["suite"]:
+                sec_contract_failures.append({
+                    "device": item["device"],
+                    "gpu_stack": item["gpu_stack"],
+                    "contract": item["suite"],
+                    "detail": item["detail"],
+                })
 
     deqp_runs: list[dict[str, Any]] = []
     for doc in deqp_docs:
         counts = doc.get("counts") or doc.get("summary") or {}
+        dev_label = sanitize_device_label(
+            doc.get("serial") or doc.get("device"),
+            explicit_label=doc.get("device_label"),
+            device_map=device_map,
+        )
         deqp_runs.append({
             "suite": doc.get("suite") or doc.get("case_list") or "deqp",
-            "device": doc.get("serial") or doc.get("device") or "unknown",
+            "device": dev_label,
             "gpu_stack": doc.get("gpu_stack") or "unknown",
             "passed": int(counts.get("Pass", counts.get("pass", 0))),
             "failed": int(counts.get("Fail", counts.get("fail", 0))),
@@ -191,14 +276,19 @@ def _summarize_l2(
         passed = sum(1 for c in checks if c.get("passed"))
         failed = sum(1 for c in checks if not c.get("passed"))
         p0_fail = [c for c in checks if not c.get("passed") and c.get("severity") == "p0"]
+        dev_label = sanitize_device_label(
+            doc.get("serial"),
+            explicit_label=doc.get("device_label"),
+            device_map=device_map,
+        )
         for c in p0_fail:
             p0_failures.append({
-                "device": doc.get("serial") or "unknown",
+                "device": dev_label,
                 "id": c.get("id"),
                 "detail": c.get("detail"),
             })
         sec_runs.append({
-            "serial": doc.get("serial") or "unknown",
+            "device": dev_label,
             "firmware": doc.get("firmware") or "unknown",
             "selinux": doc.get("selinux") or "unknown",
             "passed": passed,
@@ -220,12 +310,19 @@ def _summarize_l2(
             "contracts_absent": sum(1 for c in contracts if c["outcome"] == "absent"),
             "contracts_failed": sum(1 for c in contracts if not c["passed"]),
             "security_p0_failed": len(p0_failures),
+            "security_contracts_failed": len(sec_contract_failures),
         },
         "p0_security_failures": p0_failures,
+        "security_contract_failures": sec_contract_failures,
     }
 
 
-def _summarize_journeys(scorecards: list[dict[str, Any]], scope_label: str) -> dict[str, Any]:
+def _summarize_journeys(
+    scorecards: list[dict[str, Any]],
+    scope_label: str,
+    *,
+    device_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     apps: list[dict[str, Any]] = []
     for doc in scorecards:
         for item in doc.get("apps") or doc.get("results") or []:
@@ -235,20 +332,54 @@ def _summarize_journeys(scorecards: list[dict[str, Any]], scope_label: str) -> d
     by_gpu: dict[str, dict[str, int]] = defaultdict(lambda: {g: 0 for g in GRADES})
     by_tier: dict[str, dict[str, int]] = defaultdict(lambda: {g: 0 for g in GRADES})
     by_cluster: dict[str, dict[str, int]] = defaultdict(lambda: {g: 0 for g in GRADES})
+    by_base: dict[str, dict[str, Any]] = {}
     firmwares: set[str] = set()
     gpu_stacks: set[str] = set()
+    pkgs_by_gpu: dict[str, dict[str, str]] = defaultdict(dict)
+    oracle_paired = 0
+    westlake_gaps = 0
 
     app_index: dict[str, dict[str, Any]] = {}
     for a in apps:
         pkg = a.get("package") or a.get("pkg") or "unknown"
         gpu = a.get("gpu_stack") or a.get("gpu") or "unknown"
+        dev_label = sanitize_device_label(
+            a.get("device"),
+            explicit_label=a.get("device_label"),
+            device_map=device_map,
+        )
         raw_tier = a.get("tier")
         tier = (f"tier_{raw_tier}" if isinstance(raw_tier, int) else str(raw_tier)) if raw_tier is not None else "unassigned"
         grade = a.get("grade") or "fails"
         fw = a.get("firmware") or a.get("oh_version") or ""
+        runtime_base = a.get("runtime_base") or "unknown"
+        install_path = a.get("install_path") or "unknown"
+        android_grade = a.get("android_grade")
+        delta = a.get("delta") or ("no-oracle" if not android_grade else "unknown")
+        if android_grade:
+            oracle_paired += 1
+            if delta == "westlake-gap":
+                westlake_gaps += 1
         if fw:
             firmwares.add(fw)
         gpu_stacks.add(gpu)
+        pkgs_by_gpu[gpu][pkg] = grade
+
+        base_bucket = by_base.setdefault(runtime_base, {
+            "runtime_base": runtime_base,
+            "journeys": 0,
+            "firmwares": set(),
+            "gpu_stacks": set(),
+            "install_paths": set(),
+            "grades": {g: 0 for g in GRADES},
+        })
+        base_bucket["journeys"] += 1
+        if fw:
+            base_bucket["firmwares"].add(fw)
+        base_bucket["gpu_stacks"].add(gpu)
+        base_bucket["install_paths"].add(install_path)
+        if grade in base_bucket["grades"]:
+            base_bucket["grades"][grade] += 1
 
         if grade in by_gpu[gpu]:
             by_gpu[gpu][grade] += 1
@@ -259,61 +390,150 @@ def _summarize_journeys(scorecards: list[dict[str, Any]], scope_label: str) -> d
             if grade in by_cluster[cl]:
                 by_cluster[cl][grade] += 1
 
-        app_index[f"{pkg}@{gpu}"] = {
+        # Key by package + device label + GPU so multiple devices on the same stack never collide.
+        app_index[f"{pkg}@{dev_label}({gpu})"] = {
             "package": pkg,
             "gpu_stack": gpu,
-            "device": a.get("device_label") or a.get("device") or "unknown",
+            "device": dev_label,
+            "firmware": fw or "unknown",
+            "runtime_base": runtime_base,
+            "install_path": install_path,
             "tier": tier,
             "primary_cluster": a.get("primary_cluster") or (clusters[0] if clusters else ""),
             "grade": grade,
             "why": a.get("why") or "",
+            "android_grade": android_grade,
+            "delta": delta,
+            "kill_restore_ok": a.get("kill_restore_ok"),
             "hidden_cpu_pct": a.get("hidden_cpu_pct"),
             "crashes": a.get("crash_count", a.get("crashes", 0)),
         }
 
+    # Matched Mali vs Mesa comparison (Review V10-10): compare only packages tested on BOTH stacks.
+    matched_mali_mesa: list[dict[str, str]] = []
+    if "mali" in pkgs_by_gpu and "mesa-adreno" in pkgs_by_gpu:
+        common_pkgs = sorted(set(pkgs_by_gpu["mali"]) & set(pkgs_by_gpu["mesa-adreno"]))
+        for p in common_pkgs:
+            matched_mali_mesa.append({
+                "package": p,
+                "mali": pkgs_by_gpu["mali"][p],
+                "mesa_adreno": pkgs_by_gpu["mesa-adreno"][p],
+            })
+
+    by_base_serializable = {
+        k: {
+            "runtime_base": v["runtime_base"],
+            "journeys": v["journeys"],
+            "firmwares": sorted(v["firmwares"]),
+            "gpu_stacks": sorted(v["gpu_stacks"]),
+            "install_paths": sorted(v["install_paths"]),
+            "grades": v["grades"],
+        }
+        for k, v in sorted(by_base.items())
+    }
+
     total = len(apps)
+    valid_total = total - grade_counts.get("invalid", 0)
     works = grade_counts.get("works", 0)
     return {
         "scope": scope_label,
         "total_journeys": total,
-        "works_rate_pct": round((100.0 * works / total), 1) if total else 0.0,
+        "valid_journeys": valid_total,
+        "oracle_paired_journeys": oracle_paired,
+        "oracle_present": oracle_paired > 0,
+        "attributed_westlake_gaps": westlake_gaps if oracle_paired > 0 else None,
+        "works_rate_pct": round((100.0 * works / valid_total), 1) if valid_total else 0.0,
         "grades": {g: grade_counts.get(g, 0) for g in GRADES},
         "gpu_stacks": sorted(gpu_stacks),
         "firmwares": sorted(firmwares),
+        "clusters_referenced": len(by_cluster),
         "clusters_covered": len(by_cluster),
         "by_gpu_stack": dict(sorted(by_gpu.items())),
+        "by_runtime_base": by_base_serializable,
+        "matched_mali_mesa": matched_mali_mesa,
         "by_tier": dict(sorted(by_tier.items())),
         "by_cluster": dict(sorted(by_cluster.items())),
         "app_index": app_index,
     }
 
 
+def _contract_key(c: dict[str, Any]) -> str:
+    """Key L2 contracts per device + GPU so two phones on the same stack never collapse (V10-11)."""
+    return f"{c['suite']}@{c.get('device', 'unknown')}({c.get('gpu_stack', 'unknown')})"
+
+
 def compute_regressions(
     current: dict[str, Any],
     baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Compare current release scorecard against a baseline scorecard."""
+    """Compare current release scorecard against a baseline and enforce hard security/L1/L2 gates (Review V10-11)."""
+    eng = current.get("engineering_health") or {}
+    l1 = eng.get("l1_static_and_wire") or {}
+    l2 = eng.get("l2_conformance") or {}
+    l2_totals = l2.get("totals") or {}
+
+    blockers: list[str] = []
+    sec_p0 = int(l2_totals.get("security_p0_failed") or 0)
+    sec_c_fail = int(l2_totals.get("security_contracts_failed") or 0)
+    l1_wire_fail = int(l1.get("wire_failed_count") or 0)
+
+    if sec_p0 > 0:
+        blockers.append(f"host security P0 failures: {sec_p0}")
+    if sec_c_fail > 0:
+        blockers.append(f"L2 security-isolation contract failures: {sec_c_fail}")
+    if l1_wire_fail > 0:
+        blockers.append(f"L1 OH host liveness failures: {l1_wire_fail}")
+
     if not baseline:
+        if not blockers:
+            blockers.append("no baseline scorecard supplied")
         return {
             "baseline_present": False,
+            "gate_status": "fail" if (sec_p0 or sec_c_fail or l1_wire_fail) else "no-baseline",
             "journey_regressions": [],
             "journey_improvements": [],
+            "missing_baseline_apps": [],
             "contract_regressions": [],
+            "missing_baseline_contracts": [],
             "works_to_fails_count": 0,
-            "gate_passed": True,
+            "works_downgrade_count": 0,
+            "security_p0_failures": sec_p0,
+            "security_contract_failures": sec_c_fail,
+            "l1_wire_failures": l1_wire_fail,
+            "blockers": blockers,
+            "gate_passed": False,
         }
 
     journey_regressions: list[dict[str, Any]] = []
     journey_improvements: list[dict[str, Any]] = []
-    rank = {"works": 4, "login-gated": 3, "degraded": 2, "fails": 1, "install-failed": 0}
+    missing_baseline_apps: list[dict[str, Any]] = []
+    rank = {"works": 5, "login-gated": 4, "degraded": 3, "fails": 2, "install-failed": 1, "invalid": 0}
 
     for section in ("l3_fast_gate", "l4_journeys"):
         cur_idx = (current.get("product_compatibility", {}).get(section) or {}).get("app_index") or {}
         base_idx = (baseline.get("product_compatibility", {}).get(section) or {}).get("app_index") or {}
-        for key, cur_app in sorted(cur_idx.items()):
-            if key not in base_idx:
+        # Match by exact key first, or fallback to legacy `pkg@gpu` key if baseline used v1 schema.
+        cur_by_pkg_gpu = {
+            f"{v.get('package')}@{v.get('gpu_stack')}": v
+            for v in cur_idx.values()
+        }
+        for key, base_app in sorted(base_idx.items()):
+            cur_app = cur_idx.get(key)
+            if cur_app is None:
+                legacy_key = f"{base_app.get('package')}@{base_app.get('gpu_stack')}"
+                cur_app = cur_by_pkg_gpu.get(legacy_key)
+            if cur_app is None:
+                missing_baseline_apps.append({
+                    "layer": section,
+                    "key": key,
+                    "package": base_app.get("package"),
+                    "device": base_app.get("device"),
+                    "gpu_stack": base_app.get("gpu_stack"),
+                    "from": base_app.get("grade", "fails"),
+                    "to": "missing",
+                })
                 continue
-            prev_grade = base_idx[key].get("grade", "fails")
+            prev_grade = base_app.get("grade", "fails")
             new_grade = cur_app.get("grade", "fails")
             if prev_grade == new_grade:
                 continue
@@ -321,6 +541,7 @@ def compute_regressions(
                 "layer": section,
                 "key": key,
                 "package": cur_app.get("package"),
+                "device": cur_app.get("device"),
                 "gpu_stack": cur_app.get("gpu_stack"),
                 "from": prev_grade,
                 "to": new_grade,
@@ -332,19 +553,30 @@ def compute_regressions(
                 journey_improvements.append(delta)
 
     cur_contracts = {
-        f"{c['suite']}@{c['gpu_stack']}": c
-        for c in (current.get("engineering_health", {}).get("l2_conformance", {}).get("contracts") or [])
+        _contract_key(c): c
+        for c in (l2.get("contracts") or [])
     }
     base_contracts = {
-        f"{c['suite']}@{c['gpu_stack']}": c
+        _contract_key(c): c
         for c in (baseline.get("engineering_health", {}).get("l2_conformance", {}).get("contracts") or [])
     }
     contract_regressions: list[dict[str, Any]] = []
-    for key, cur_c in sorted(cur_contracts.items()):
-        if key in base_contracts and base_contracts[key].get("passed") and not cur_c.get("passed"):
+    missing_baseline_contracts: list[dict[str, Any]] = []
+    for key, base_c in sorted(base_contracts.items()):
+        if not base_c.get("passed"):
+            continue
+        cur_c = cur_contracts.get(key)
+        if cur_c is None:
+            missing_baseline_contracts.append({
+                "key": key,
+                "from": base_c.get("outcome"),
+                "to": "missing",
+            })
+            continue
+        if not cur_c.get("passed"):
             contract_regressions.append({
                 "key": key,
-                "from": base_contracts[key].get("outcome"),
+                "from": base_c.get("outcome"),
                 "to": cur_c.get("outcome"),
                 "detail": cur_c.get("detail", ""),
             })
@@ -353,15 +585,40 @@ def compute_regressions(
         1 for r in journey_regressions
         if r["from"] == "works" and r["to"] in ("fails", "install-failed")
     )
-    gate_passed = (works_to_fails == 0 and len(contract_regressions) == 0)
+    works_downgrades = sum(
+        1 for r in journey_regressions
+        if r["from"] == "works"
+    ) + sum(
+        1 for m in missing_baseline_apps
+        if m["from"] == "works"
+    )
+
+    if works_downgrades > 0:
+        blockers.append(f"works downgrades (including works->degraded/fails/missing): {works_downgrades}")
+    if missing_baseline_apps:
+        blockers.append(f"baseline apps missing from current run: {len(missing_baseline_apps)}")
+    if contract_regressions:
+        blockers.append(f"L2 contract regressions: {len(contract_regressions)}")
+    if missing_baseline_contracts:
+        blockers.append(f"passing baseline L2 contracts missing from current run: {len(missing_baseline_contracts)}")
+
+    gate_passed = len(blockers) == 0
     return {
         "baseline_present": True,
+        "gate_status": "pass" if gate_passed else "fail",
         "baseline_release": baseline.get("metadata", {}).get("release_label", ""),
         "baseline_commit": baseline.get("metadata", {}).get("runtime_commit", ""),
         "journey_regressions": journey_regressions,
         "journey_improvements": journey_improvements,
+        "missing_baseline_apps": missing_baseline_apps,
         "contract_regressions": contract_regressions,
+        "missing_baseline_contracts": missing_baseline_contracts,
         "works_to_fails_count": works_to_fails,
+        "works_downgrade_count": works_downgrades,
+        "security_p0_failures": sec_p0,
+        "security_contract_failures": sec_c_fail,
+        "l1_wire_failures": l1_wire_fail,
+        "blockers": blockers,
         "gate_passed": gate_passed,
     }
 
@@ -378,26 +635,30 @@ def build_release_scorecard(
     l3_scorecards: list[dict[str, Any]] | None = None,
     l4_scorecards: list[dict[str, Any]] | None = None,
     baseline: dict[str, Any] | None = None,
+    device_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    l1 = _summarize_l1(l1_corpus, l1_wire or [])
-    l2 = _summarize_l2(l2_probes or [], l2_deqp or [], l2_security or [])
-    l3 = _summarize_journeys(l3_scorecards or [], "L3 cluster-derived fast-gate")
-    l4 = _summarize_journeys(l4_scorecards or [], "L4 HK1000 matrix-ordered journeys")
+    l1 = _summarize_l1(l1_corpus, l1_wire or [], device_map=device_map)
+    l2 = _summarize_l2(l2_probes or [], l2_deqp or [], l2_security or [], device_map=device_map)
+    l3 = _summarize_journeys(l3_scorecards or [], "L3 cluster-derived fast-gate", device_map=device_map)
+    l4 = _summarize_journeys(l4_scorecards or [], "L4 HK1000 matrix-ordered journeys", device_map=device_map)
 
+    oracle_present = bool(l3["oracle_present"] or l4["oracle_present"])
     claim_scope = (
-        "L4 matrix-ordered HK1000 journeys"
+        "L4 matrix-ordered HK1000 tier journeys"
         if l4["total_journeys"] > 0
-        else "L3 cluster-derived fast-gate (engineering deploy gate; not a full HK1000 claim)"
+        else "L3 cluster-derived sample only (L4 HK1000 tier sweep NOT RUN; not a full-corpus claim)"
     )
 
     doc: dict[str, Any] = {
-        "schema": "westlake.release_scorecard.v1",
+        "schema": "westlake.release_scorecard.v2",
         "metadata": {
             "release_label": release_label,
             "runtime_commit": runtime_commit,
             "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "claim_scope": claim_scope,
+            "oracle_status": "paired" if oracle_present else "no-oracle",
             "gpu_stacks": sorted(set(l3["gpu_stacks"]) | set(l4["gpu_stacks"])),
+            "runtime_bases": sorted(set(l3["by_runtime_base"]) | set(l4["by_runtime_base"])),
             "firmwares": sorted(
                 set(l3["firmwares"])
                 | set(l4["firmwares"])
@@ -424,13 +685,17 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
     eng = scorecard["engineering_health"]
     reg = scorecard["regression_gate"]
 
+    oracle_tag = " [NO ORACLE]" if meta.get("oracle_status") != "paired" else ""
     lines: list[str] = [
-        f"# Westlake Release Scorecard — {meta['release_label']}",
+        f"# Westlake Release Scorecard — {meta['release_label']}{oracle_tag}",
         "",
         f"- **Runtime commit:** `{meta['runtime_commit']}`",
         f"- **Generated:** `{meta['generated_at']}`",
         f"- **Claim scope:** {meta['claim_scope']}",
+        f"- **Android 15 oracle:** `{meta.get('oracle_status', 'no-oracle')}`"
+        + (" (unpaired OH run: failures are NOT attributed as Westlake deltas)" if meta.get("oracle_status") != "paired" else ""),
         f"- **GPU stacks:** {', '.join(f'`{g}`' for g in meta['gpu_stacks']) or 'none'}",
+        f"- **Runtime bases observed:** {', '.join(f'`{b}`' for b in meta.get('runtime_bases') or []) or 'unknown'}",
         f"- **OH firmware(s):** {', '.join(f'`{f}`' for f in meta['firmwares']) or 'unknown'}",
         "",
         "---",
@@ -445,7 +710,10 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         if sec["total_journeys"] == 0:
             lines.append(f"### {heading}")
             lines.append("")
-            lines.append("_No journeys included in this scorecard._")
+            if key == "l4_journeys":
+                lines.append("_Not run (L4 requires a per-tier HK1000 sweep; L3 cluster samples are reported separately below)._")
+            else:
+                lines.append("_No journeys included in this scorecard._")
             lines.append("")
             continue
 
@@ -453,40 +721,68 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         lines.extend([
             f"### {heading}",
             "",
-            f"- **Journeys:** {sec['total_journeys']} · **Clusters covered:** {sec['clusters_covered']} · "
-            f"**`works` rate:** {sec['works_rate_pct']}%",
+            f"- **Journeys:** {sec['total_journeys']} (valid: {sec['valid_journeys']}, invalid/0-frame: {g['invalid']}) · "
+            f"**Referenced-API clusters sampled:** {sec['clusters_referenced']} · "
+            f"**`works` rate (of valid):** {sec['works_rate_pct']}%",
             f"- **Grades:** `works`={g['works']}, `login-gated`={g['login-gated']}, "
-            f"`degraded`={g['degraded']}, `fails`={g['fails']}, `install-failed`={g['install-failed']}",
+            f"`degraded`={g['degraded']}, `fails`={g['fails']}, `install-failed`={g['install-failed']}, `invalid`={g['invalid']}",
             "",
-            "| GPU Stack | works | login-gated | degraded | fails | install-failed |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| GPU Stack | works | login-gated | degraded | fails | install-failed | invalid |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ])
         for gpu, counts in sec["by_gpu_stack"].items():
             lines.append(
                 f"| `{gpu}` | {counts['works']} | {counts['login-gated']} | "
-                f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} |"
+                f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} | {counts['invalid']} |"
             )
         lines.append("")
+        if sec.get("by_runtime_base"):
+            lines.extend([
+                "| Runtime Base | Journeys | OH Firmware(s) | GPU(s) | Install Path(s) | works | degraded | fails | invalid |",
+                "|---|---:|---|---|---|---:|---:|---:|---:|",
+            ])
+            for base, binfo in sec["by_runtime_base"].items():
+                bg = binfo["grades"]
+                lines.append(
+                    f"| `{base}` | {binfo['journeys']} | {', '.join(f'`{f}`' for f in binfo['firmwares']) or '-'} | "
+                    f"{', '.join(f'`{x}`' for x in binfo['gpu_stacks']) or '-'} | "
+                    f"{', '.join(f'`{x}`' for x in binfo['install_paths']) or '-'} | "
+                    f"{bg['works']} | {bg['degraded']} | {bg['fails']} | {bg['invalid']} |"
+                )
+            lines.append("")
+        if sec.get("matched_mali_mesa"):
+            lines.extend([
+                f"**Matched Mali vs. Mesa comparison ({len(sec['matched_mali_mesa'])} shared apps only):**",
+                "",
+                "| App | Mali | Mesa/Adreno |",
+                "|---|---|---|",
+            ])
+            for row in sec["matched_mali_mesa"]:
+                lines.append(f"| `{row['package']}` | `{row['mali']}` | `{row['mesa_adreno']}` |")
+            lines.append("")
+        elif len(sec["by_gpu_stack"]) > 1:
+            lines.append("_Note: Mali and Mesa ran disjoint app sets; do not compare stack rates across unmatched app lists._")
+            lines.append("")
         if sec["by_tier"]:
             lines.extend([
-                "| Tier | works | login-gated | degraded | fails | install-failed |",
-                "|---|---:|---:|---:|---:|---:|",
+                "| Tier | works | login-gated | degraded | fails | install-failed | invalid |",
+                "|---|---:|---:|---:|---:|---:|---:|",
             ])
             for tier, counts in sec["by_tier"].items():
                 lines.append(
                     f"| `{tier}` | {counts['works']} | {counts['login-gated']} | "
-                    f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} |"
+                    f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} | {counts['invalid']} |"
                 )
             lines.append("")
         if sec["by_cluster"]:
             lines.extend([
-                "| Cluster | works | login-gated | degraded | fails | install-failed |",
-                "|---|---:|---:|---:|---:|---:|",
+                "| Journeys of Apps Referencing X (Multi-Label) | works | login-gated | degraded | fails | install-failed | invalid |",
+                "|---|---:|---:|---:|---:|---:|---:|",
             ])
             for cl, counts in sec["by_cluster"].items():
                 lines.append(
                     f"| `{cl}` | {counts['works']} | {counts['login-gated']} | "
-                    f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} |"
+                    f"{counts['degraded']} | {counts['fails']} | {counts['install-failed']} | {counts['invalid']} |"
                 )
             lines.append("")
 
@@ -498,7 +794,7 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         "",
         "## 2. Engineering Health (Beside Journeys — L1 & L2 Contract Gates)",
         "",
-        "### Layer 1 — Static Corpus & OH Host Wire Contracts",
+        "### Layer 1 — Static Corpus & OH Host Liveness Checks",
         "",
     ])
     if l1["corpus"]:
@@ -506,21 +802,22 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         excl = l1["corpus"].get("exclusions") or {}
         if excl:
             parts = [f"`{k}`={v}" for k, v in sorted(excl.items())]
-            lines.append("- **Measured exclusion/capability shares:** " + ", ".join(parts))
+            lines.append("- **Static API/library reference & ABI shares (not runtime requirement proof):** " + ", ".join(parts))
+    lines.append(f"- **OH behavioral host wire gate:** `{l1.get('behavioral_gate_status', 'not_implemented')}`")
     if l1["wire_contracts"]:
         lines.extend([
             "",
-            "| Device | Firmware | GPU | Passed | Failed | Failing Checks |",
-            "|---|---|---|---:|---:|---|",
+            "| Device | Firmware | GPU | Scope | Liveness Passed | Failed | Failing Checks |",
+            "|---|---|---|---|---:|---:|---|",
         ])
         for w in l1["wire_contracts"]:
             fails = ", ".join(w["failing_checks"]) or "-"
             lines.append(
-                f"| `{w['serial']}` | `{w['firmware']}` | `{w['gpu_stack']}` | "
-                f"{w['passed']} | {w['failed']} | {fails} |"
+                f"| `{w['device']}` | `{w['firmware']}` | `{w['gpu_stack']}` | "
+                f"`{w['probe_scope']}` | {w['passed']} | {w['failed']} | {fails} |"
             )
     else:
-        lines.append("_No L1 OH wire-contract snapshots attached._")
+        lines.append("_No L1 OH host liveness snapshots attached._")
 
     lines.extend([
         "",
@@ -528,7 +825,8 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         "",
         f"- **Contract totals:** `PASS`={l2['totals']['contracts_passed']}, "
         f"`ABSENT`={l2['totals']['contracts_absent']}, `FAIL`={l2['totals']['contracts_failed']} · "
-        f"**Host security P0 failures:** {l2['totals']['security_p0_failed']}",
+        f"**Host security P0 failures:** {l2['totals']['security_p0_failed']} · "
+        f"**L2 security-isolation failures:** {l2['totals']['security_contracts_failed']}",
         "",
     ])
     if l2["probe_groups"]:
@@ -563,7 +861,7 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         ])
         for s in l2["security_audits"]:
             lines.append(
-                f"| `{s['serial']}` | `{s['firmware']}` | `{s['selinux']}` | "
+                f"| `{s['device']}` | `{s['firmware']}` | `{s['selinux']}` | "
                 f"{s['passed']} | {s['failed']} | {s['p0_failed']} |"
             )
         lines.append("")
@@ -571,26 +869,36 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
     lines.extend([
         "---",
         "",
-        "## 3. Regression Gate",
+        "## 3. Release & Regression Gate",
         "",
     ])
+    status = reg["gate_status"].upper()
     if not reg["baseline_present"]:
-        lines.append("_No baseline scorecard supplied (initial baseline capture)._")
+        lines.append(f"- **Gate verdict:** **{status}** (no baseline scorecard supplied)")
     else:
-        status = "PASS" if reg["gate_passed"] else "FAIL"
         lines.append(
             f"- **Gate verdict:** **{status}** vs `{reg.get('baseline_release')}` (`{reg.get('baseline_commit')}`)"
         )
         lines.append(
             f"- **Journey regressions:** {len(reg['journey_regressions'])} "
-            f"(`works -> fails`: {reg['works_to_fails_count']}) · "
+            f"(`works` downgrades: {reg['works_downgrade_count']}, `works -> fails`: {reg['works_to_fails_count']}) · "
+            f"**Missing baseline apps:** {len(reg['missing_baseline_apps'])} · "
             f"**Journey improvements:** {len(reg['journey_improvements'])} · "
-            f"**L2 contract regressions:** {len(reg['contract_regressions'])}"
+            f"**L2 contract regressions:** {len(reg['contract_regressions'])} "
+            f"(missing passing contracts: {len(reg['missing_baseline_contracts'])})"
         )
-        for r in reg["journey_regressions"]:
-            lines.append(f"  - REGRESSION `{r['package']}` ({r['gpu_stack']}): `{r['from']}` -> `{r['to']}` ({r['why']})")
-        for c in reg["contract_regressions"]:
-            lines.append(f"  - CONTRACT REGRESSION `{c['key']}`: `{c['from']}` -> `{c['to']}` ({c['detail']})")
+    if reg.get("blockers"):
+        lines.append("- **Gate blockers:**")
+        for b in reg["blockers"]:
+            lines.append(f"  - BLOCKER: {b}")
+    for r in reg["journey_regressions"]:
+        lines.append(f"  - REGRESSION `{r['package']}` ({r.get('device', '?')}/{r['gpu_stack']}): `{r['from']}` -> `{r['to']}` ({r['why']})")
+    for m in reg["missing_baseline_apps"]:
+        lines.append(f"  - MISSING APP `{m['package']}` ({m.get('device', '?')}/{m['gpu_stack']}): `{m['from']}` -> `missing`")
+    for c in reg["contract_regressions"]:
+        lines.append(f"  - CONTRACT REGRESSION `{c['key']}`: `{c['from']}` -> `{c['to']}` ({c['detail']})")
+    for mc in reg["missing_baseline_contracts"]:
+        lines.append(f"  - MISSING CONTRACT `{mc['key']}`: `{mc['from']}` -> `missing`")
 
     lines.append("")
     return "\n".join(lines)
@@ -607,10 +915,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--l2-security", action="append", type=Path, default=[], help="L2 host security_audit JSON (repeatable).")
     ap.add_argument("--l3-scorecard", action="append", type=Path, default=[], help="L3 fleet fast-gate scorecard JSON (repeatable).")
     ap.add_argument("--l4-scorecard", action="append", type=Path, default=[], help="L4 journey scorecard JSON (repeatable).")
+    ap.add_argument("--device-map", action="append", default=[], help="Optional `serial=label` mapping to redact raw serials (repeatable).")
     ap.add_argument("--baseline", type=Path, help="Prior release-scorecard.json for regression gating.")
-    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if baseline regression gate fails.")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if release/regression gate does not pass.")
     ap.add_argument("--out", required=True, type=Path, help="Output directory for release-scorecard.json and RELEASE-SCORECARD.md.")
     args = ap.parse_args(argv)
+
+    dev_map: dict[str, str] = {}
+    for spec in args.device_map:
+        if "=" in spec:
+            k, v = spec.split("=", 1)
+            dev_map[k.strip()] = v.strip()
 
     scorecard = build_release_scorecard(
         release_label=args.release_label,
@@ -623,6 +938,7 @@ def main(argv: list[str] | None = None) -> int:
         l3_scorecards=[_read_json(p) for p in args.l3_scorecard],
         l4_scorecards=[_read_json(p) for p in args.l4_scorecard],
         baseline=_read_json(args.baseline) if args.baseline else None,
+        device_map=dev_map or None,
     )
     args.out.mkdir(parents=True, exist_ok=True)
     json_path = args.out / "release-scorecard.json"

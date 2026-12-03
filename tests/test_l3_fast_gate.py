@@ -15,10 +15,10 @@ _SPEC.loader.exec_module(l3)
 
 class L3FastGateTest(unittest.TestCase):
     def test_parse_device_spec(self) -> None:
-        d = l3.parse_device_spec("e0c007f1:OP8T:mesa-adreno:oh-native")
-        self.assertEqual(d, {"serial": "e0c007f1", "label": "OP8T", "gpu": "mesa-adreno", "mode": "oh-native"})
-        d2 = l3.parse_device_spec("5cdbf6af")
-        self.assertEqual(d2, {"serial": "5cdbf6af", "label": "5cdbf6af", "gpu": "unknown", "mode": "oh-native"})
+        d = l3.parse_device_spec("BOARD_A_SERIAL:OP8T:mesa-adreno:oh-native")
+        self.assertEqual(d, {"serial": "BOARD_A_SERIAL", "label": "OP8T", "gpu": "mesa-adreno", "mode": "oh-native"})
+        d2 = l3.parse_device_spec("BOARD_B_SERIAL")
+        self.assertEqual(d2, {"serial": "BOARD_B_SERIAL", "label": "BOARD_B_SERIAL", "gpu": "unknown", "mode": "oh-native"})
 
     def test_shard_apps_balanced(self) -> None:
         apps = [
@@ -108,6 +108,50 @@ class L3FastGateTest(unittest.TestCase):
         self.assertEqual(l3.compute_delta("fails", "works"), "westlake-gap")
         self.assertEqual(l3.compute_delta("fails", "fails"), "both-fail")
         self.assertEqual(l3.compute_delta("works", None), "no-oracle")
+        self.assertEqual(l3.compute_delta("invalid", "works"), "invalid")
+
+    def test_grade_journey_h3_h6_and_invalid_zero_frames(self) -> None:
+        # V10-7: 0 screenshots (asleep screen) must be `invalid`, not `degraded`
+        g_inv, _ = l3.grade_journey(
+            installed=True, pid=123, first_flat=None, visual_screens=0, view_screens=0,
+            died_at=None, crashes=[], errors=[], login_gate=[], return_ok=True, hilog_faults=[],
+            shots_captured=0,
+        )
+        self.assertEqual(g_inv, "invalid")
+        # V10-8: failed kill/restore degrades `works`
+        g_kr, why_kr = l3.grade_journey(
+            installed=True, pid=123, first_flat=False, visual_screens=3, view_screens=2,
+            died_at=None, crashes=[], errors=[], login_gate=[], return_ok=True, hilog_faults=[],
+            kill_restore_ok=False, shots_captured=3,
+        )
+        self.assertEqual(g_kr, "degraded")
+        self.assertIn("kill/restore", why_kr)
+        # V10-8: high hidden CPU degrades `works`
+        g_cpu, why_cpu = l3.grade_journey(
+            installed=True, pid=123, first_flat=False, visual_screens=3, view_screens=2,
+            died_at=None, crashes=[], errors=[], login_gate=[], return_ok=True, hilog_faults=[],
+            kill_restore_ok=True, hidden_cpu_pct=109.0, shots_captured=3,
+        )
+        self.assertEqual(g_cpu, "degraded")
+        self.assertIn("109.0%", why_cpu)
+
+    def test_parse_android_vt_lines_and_filter_oh_chrome(self) -> None:
+        vt = (
+            'VT ==== root[0] ====\n'
+            'VT android.widget.Button id=btn_ok rect=[100,1800 400x120] c=1 en=1 itm=0 "Continue"\n'
+            'VT ==== end ====\n'
+        )
+        views = l3.parse_android_vt_lines(vt)
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0].text, "Continue")
+        self.assertTrue(views[0].clickable)
+
+        oh_only = [
+            l3.View("root", "-", 0, 0, 1080, 2400, False, ""),
+            l3.View("Text", "-", 20, 10, 120, 40, False, "09:41"),
+            l3.View("Text", "-", 920, 10, 80, 40, False, "5G"),
+        ]
+        self.assertEqual(l3.filter_oh_chrome_views(oh_only, 2400), [])
 
     def test_attribute_failure_buckets(self) -> None:
         self.assertEqual(l3.attribute_failure("works", "")[0], "none")

@@ -298,11 +298,11 @@ def difficulty_tier(signals: dict[str, Any], identity: dict[str, Any]) -> int:
         points += 1
     if "play_billing" in clusters:
         points += 1
-    if walls.get("play_integrity"):
+    if walls.get("references_play_integrity", walls.get("play_integrity")):
         points += 2
-    if walls.get("widevine_drm"):
+    if walls.get("references_widevine_drm", walls.get("widevine_drm")):
         points += 2
-    if walls.get("anti_cheat_or_packer"):
+    if walls.get("references_anti_cheat_or_packer", walls.get("anti_cheat_or_packer")):
         points += 2
     if clusters & {"unity", "unreal", "cocos", "geckoview"}:
         points += 2
@@ -539,11 +539,11 @@ def summarize_corpus(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         tier_counts[f"tier_{rec.get('tier', 0)}"] += 1
 
         walls = sig.get("policy_walls") or {}
-        if walls.get("play_integrity"):
+        if walls.get("references_play_integrity", walls.get("play_integrity")):
             play_integrity_count += 1
-        if walls.get("widevine_drm"):
+        if walls.get("references_widevine_drm", walls.get("widevine_drm")):
             widevine_count += 1
-        packers = walls.get("anti_cheat_or_packer") or []
+        packers = walls.get("references_anti_cheat_or_packer", walls.get("anti_cheat_or_packer")) or []
         if packers:
             packer_any_count += 1
             for packer in packers:
@@ -597,9 +597,9 @@ def summarize_corpus(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
             "max_libc_api_distribution": dict(sorted(max_libc_api_counts.items(), key=lambda kv: int(kv[0]))),
         },
         "policy_walls": {
-            "play_integrity": {"count": play_integrity_count, "pct": pct(play_integrity_count)},
-            "widevine_drm": {"count": widevine_count, "pct": pct(widevine_count)},
-            "anti_cheat_or_packer": {
+            "references_play_integrity": {"count": play_integrity_count, "pct": pct(play_integrity_count)},
+            "references_widevine_drm": {"count": widevine_count, "pct": pct(widevine_count)},
+            "references_anti_cheat_or_packer": {
                 "count": packer_any_count,
                 "pct": pct(packer_any_count),
                 "by_packer": dict(sorted(packer_counts.items())),
@@ -613,9 +613,9 @@ def summarize_corpus(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
 def _candidate_sort_key(rec: dict[str, Any], prefer_max_mb: float = 350.0) -> tuple[Any, ...]:
     sig = rec.get("platform_signals") or {}
     walls = sig.get("policy_walls") or {}
-    has_packer = bool(walls.get("anti_cheat_or_packer"))
-    has_integrity = bool(walls.get("play_integrity"))
-    has_drm = bool(walls.get("widevine_drm"))
+    has_packer = bool(walls.get("references_anti_cheat_or_packer", walls.get("anti_cheat_or_packer")))
+    has_integrity = bool(walls.get("references_play_integrity", walls.get("play_integrity")))
+    has_drm = bool(walls.get("references_widevine_drm", walls.get("widevine_drm")))
     size_bytes = int(rec.get("size_bytes") or 0)
     oversized = size_bytes > int(prefer_max_mb * 1024 * 1024)
     rank = rec.get("rank")
