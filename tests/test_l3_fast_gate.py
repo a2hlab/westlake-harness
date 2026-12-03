@@ -313,6 +313,45 @@ class L3FastGateTest(unittest.TestCase):
         }
         self.assertIn("RC-21:window-id-null", l3.classify_root_causes(r_winid))
 
+        r_view_web = {
+            "grade": "fails",
+            "why": "process died at 11.2s from launch",
+            "crashes": [],
+            "hilog_faults": [
+                "android.content.ActivityNotFoundException: No Activity found to handle Intent { act=android.intent.action.VIEW dat=https://www.amazon.com/ }"
+            ],
+        }
+        self.assertEqual(l3.classify_root_causes(r_view_web), ["RC-25:intent-view-web-missing"])
+
+        r_sqlite = {
+            "grade": "fails",
+            "why": "process died at 9.4s from launch",
+            "crashes": [
+                "stacktrace-1472 | com.zyhwplatform.shortplay | signal 6 (SIGABRT) | scudo::reportMisalignedPointer / sqlite3_free"
+            ],
+            "hilog_faults": [],
+        }
+        self.assertEqual(l3.classify_root_causes(r_sqlite), ["RC-26:libsqlite-scudo-abort"])
+
+        r_ttcrypto = {
+            "grade": "fails",
+            "why": "process died at 8.5s from launch",
+            "crashes": [
+                "cppcrash-23968 | com.zhiliaoapp.musically | signal 11 (SIGSEGV) | libttcrypto.so"
+            ],
+            "hilog_faults": [],
+        }
+        self.assertEqual(l3.classify_root_causes(r_ttcrypto), ["RC-27:mali-libttcrypto-segv"])
+
+        r_pairip = {
+            "grade": "fails",
+            "why": "process died at 4.0s from launch",
+            "crashes": [],
+            "hilog_faults": [],
+            "runtime_policy_hits": {"any_hit": True, "anti_tamper": True},
+        }
+        self.assertEqual(l3.classify_root_causes(r_pairip), ["POLICY:pairip-or-anti-tamper"])
+
         sig35 = l3.parse_faultlog_entry(
             "/data/log/faultlog/temp/stacktrace-123-1",
             "Cmdline: com.foo\npid: 123\nsignal 35 (<debuggerd signal>), code -2 (SI_TIMER)\n",

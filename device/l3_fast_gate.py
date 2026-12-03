@@ -221,6 +221,14 @@ def classify_root_causes(result: dict[str, Any]) -> list[str]:
         add("RC-23:mediadrm-query-throw")
     if re.search(r"Error receiving broadcast", app_blob, re.I) and re.search(r"NullPointerException", app_blob, re.I):
         add("RC-24:broadcast-receiver-npe")
+    if re.search(r"ActivityNotFoundException.*android\.intent\.action\.VIEW.*https?://", app_blob, re.I):
+        add("RC-25:intent-view-web-missing")
+    if re.search(r"scudo::reportMisalignedPointer|sqlite3_free", app_blob, re.I):
+        add("RC-26:libsqlite-scudo-abort")
+    if re.search(r"libttcrypto\.so.*SIGSEGV|SIGSEGV.*libttcrypto\.so", app_blob, re.I):
+        add("RC-27:mali-libttcrypto-segv")
+    if (result.get("runtime_policy_hits") or {}).get("anti_tamper") and grade == "fails" and not crashes and not hilog_faults:
+        add("POLICY:pairip-or-anti-tamper")
     if kr_ok is False or "kill/restore failed" in why:
         add("RC-06:h3-kill-restore")
     if (isinstance(hidden_cpu, (int, float)) and hidden_cpu > 25.0) or "hidden CPU high" in why:
@@ -230,7 +238,7 @@ def classify_root_causes(result: dict[str, Any]) -> list[str]:
     if re.search(r"10106102|device screen is locked", app_blob + "\n" + str(((steps.get("launch") or {}).get("start_out", ""))), re.I):
         add("HARNESS-ENV:screen-locked-after-bms-restart")
     if grade in ("fails", "degraded") and not any(
-        r.startswith(("RC-01", "RC-02", "RC-03:lib", "RC-05", "RC-08", "RC-09", "RC-10", "RC-12", "RC-17", "RC-18", "RC-20", "RC-21", "RC-22", "RC-23", "RC-24", "NEW-RC:", "HARNESS-ENV:"))
+        r.startswith(("RC-01", "RC-02", "RC-03:lib", "RC-05", "RC-08", "RC-09", "RC-10", "RC-12", "RC-17", "RC-18", "RC-20", "RC-21", "RC-22", "RC-23", "RC-24", "RC-25", "RC-26", "RC-27", "POLICY:", "NEW-RC:", "HARNESS-ENV:"))
         for r in rcs
     ):
         caused = re.search(r"Caused by:\s*([a-zA-Z0-9_.$]+(?:Exception|Error))", app_blob)
