@@ -60,6 +60,7 @@ def _summarize_l1(
     corpus_doc: dict[str, Any] | None,
     wire_docs: list[dict[str, Any]],
     *,
+    abi_docs: list[dict[str, Any]] | None = None,
     device_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     corpus_summary: dict[str, Any] = {}
@@ -102,21 +103,44 @@ def _summarize_l1(
             "cluster_counts": corpus_doc.get("cluster_counts") or {},
         }
 
+    abi_evals: list[dict[str, Any]] = []
+    for adoc in abi_docs or []:
+        ev = adoc.get("evaluation") or {}
+        if ev.get("status") == "evaluated":
+            abi_evals.append({
+                "api_level": adoc.get("api_level"),
+                "sources": ev.get("sources") or [],
+                "covered": int(ev.get("total_covered") or 0),
+                "required": int(ev.get("total_required") or 0),
+                "coverage_pct": float(ev.get("coverage_pct") or 0.0),
+                "missing_symbols": int(ev.get("missing_symbols_total") or 0),
+                "core_libs_present": len(ev.get("deployed_core_libraries_present") or []),
+                "core_libs_missing": ev.get("deployed_core_libraries_missing") or [],
+                "gate_passed": bool(ev.get("gate_passed")),
+            })
+
     wire_runs: list[dict[str, Any]] = []
     wire_failed = 0
+    beh_failed_total = 0
     behavioral_statuses: set[str] = set()
     for doc in wire_docs:
         checks = doc.get("checks") or doc.get("results") or []
         fw_info = doc.get("firmware_info") or {}
-        passed = sum(1 for c in checks if c.get("passed") or c.get("status") == "pass")
-        failed = sum(1 for c in checks if not (c.get("passed") or c.get("status") == "pass"))
-        if failed:
-            wire_failed += failed
+        liveness_checks = [c for c in checks if c.get("category") != "behavioral" and not str(c.get("name") or "").startswith("oh:behavior:")]
+        beh_checks = [c for c in checks if c.get("category") == "behavioral" or str(c.get("name") or "").startswith("oh:behavior:")]
+        liveness_passed_cnt = sum(1 for c in liveness_checks if c.get("passed") or c.get("status") == "pass")
+        liveness_failed_cnt = len(liveness_checks) - liveness_passed_cnt
+        beh_passed_cnt = sum(1 for c in beh_checks if c.get("passed") or c.get("status") == "pass")
+        beh_failed_cnt = len(beh_checks) - beh_passed_cnt
+        passed = liveness_passed_cnt + beh_passed_cnt
+        failed = liveness_failed_cnt + beh_failed_cnt
+        if liveness_failed_cnt:
+            wire_failed += liveness_failed_cnt
+        if beh_failed_cnt:
+            beh_failed_total += beh_failed_cnt
         beh_status = doc.get("behavioral_gate_status") or (
-            "not_implemented" if doc.get("probe_scope") == "liveness_only" or all(
-                str(c.get("name") or "").startswith("oh:") and "behavior:" not in str(c.get("name") or "")
-                for c in checks
-            ) else "evaluated"
+            "not_implemented" if doc.get("probe_scope") == "liveness_only" or not beh_checks
+            else "evaluated"
         )
         behavioral_statuses.add(beh_status)
         label = sanitize_device_label(
@@ -129,8 +153,22 @@ def _summarize_l1(
             "device": label,
             "firmware": doc.get("firmware") or doc.get("oh_version") or fw_info.get("fullname") or "unknown",
             "gpu_stack": doc.get("gpu_stack") or fw_info.get("gpu_stack") or "unknown",
-            "probe_scope": doc.get("probe_scope") or "liveness_only",
+            "probe_scope": doc.get("probe_scope") or ("liveness_and_behavioral" if beh_checks else "liveness_only"),
             "behavioral_gate_status": beh_status,
+            "liveness_passed": liveness_passed_cnt,
+            "liveness_failed": liveness_failed_cnt,
+            "behavioral_passed": beh_passed_cnt,
+            "behavioral_total": len(beh_checks),
+            "behavioral_failed": beh_failed_cnt,
+            "behavioral_details": [
+                {
+                    "name": c.get("name"),
+                    "status": c.get("status") or ("pass" if c.get("passed") else "fail"),
+                    "passed": bool(c.get("passed")),
+                    "detail": str(c.get("detail") or "")[:180],
+                }
+                for c in beh_checks
+            ],
             "passed": passed,
             "failed": failed,
             "total": len(checks),
@@ -140,16 +178,22 @@ def _summarize_l1(
                 if not (c.get("passed") or c.get("status") == "pass")
             ],
         })
+    if not behavioral_statuses:
+        overall_beh = "not_implemented"
+    elif behavioral_statuses == {"evaluated"}:
+        overall_beh = "evaluated"
+    elif "evaluated" in behavioral_statuses or "partial" in behavioral_statuses:
+        overall_beh = "partial"
+    else:
+        overall_beh = "not_implemented"
     return {
         "corpus": corpus_summary,
+        "abi_evaluations": abi_evals,
         "wire_contracts": wire_runs,
-        "wire_all_passed": wire_failed == 0 and len(wire_runs) > 0,
+        "wire_all_passed": wire_failed == 0 and beh_failed_total == 0 and len(wire_runs) > 0,
         "wire_failed_count": wire_failed,
-        "behavioral_gate_status": (
-            "not_implemented"
-            if (not behavioral_statuses or "not_implemented" in behavioral_statuses)
-            else "evaluated"
-        ),
+        "behavioral_failed_count": beh_failed_total,
+        "behavioral_gate_status": overall_beh,
     }
 
 
@@ -161,15 +205,17 @@ def _extract_l2_probe_entries(
     """Accept both `probes/run_suite.py` results documents and per-probe contract snapshots."""
     entries: list[dict[str, Any]] = []
     if "results" in doc and isinstance(doc["results"], list):
-        parents_with_children = {
-            r.get("probe", "").split("/", 1)[0]
-            for r in doc["results"]
-            if "/" in str(r.get("probe") or "")
-        }
+        children_by_parent: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in doc["results"]:
+            pname = str(r.get("probe") or "")
+            if "/" in pname:
+                children_by_parent[pname.split("/", 1)[0]].append(r)
         for r in doc["results"]:
             pname = str(r.get("probe") or "unknown")
-            if "/" not in pname and pname in parents_with_children:
-                continue
+            if "/" not in pname and pname in children_by_parent:
+                # Only suppress the parent summary row if its children already reflect any failure.
+                if r.get("passed") or any(not c.get("passed") for c in children_by_parent[pname]):
+                    continue
             dev_label = sanitize_device_label(
                 r.get("device") or doc.get("device"),
                 explicit_label=r.get("device_label") or doc.get("device_label"),
@@ -252,21 +298,31 @@ def _summarize_l2(
 
     deqp_runs: list[dict[str, Any]] = []
     for doc in deqp_docs:
-        counts = doc.get("counts") or doc.get("summary") or {}
+        counts = doc.get("status_counts") or doc.get("counts") or doc.get("summary") or {}
         dev_label = sanitize_device_label(
             doc.get("serial") or doc.get("device"),
             explicit_label=doc.get("device_label"),
             device_map=device_map,
         )
+        passed_d = int(doc.get("passed") if "passed" in doc else counts.get("Pass", counts.get("pass", 0)))
+        failed_d = int(doc.get("failed") if "failed" in doc else counts.get("Fail", counts.get("fail", 0)))
+        ns_d = int(doc.get("not_supported") if "not_supported" in doc else counts.get("NotSupported", counts.get("not_supported", 0)))
+        crash_d = int(counts.get("Crash", counts.get("crash", 0)))
+        total_d = int(
+            doc.get("total")
+            or doc.get("total_cases")
+            or sum(int(v) for v in counts.values() if isinstance(v, (int, float)))
+        )
         deqp_runs.append({
             "suite": doc.get("suite") or doc.get("case_list") or "deqp",
             "device": dev_label,
             "gpu_stack": doc.get("gpu_stack") or "unknown",
-            "passed": int(counts.get("Pass", counts.get("pass", 0))),
-            "failed": int(counts.get("Fail", counts.get("fail", 0))),
-            "not_supported": int(counts.get("NotSupported", counts.get("not_supported", 0))),
-            "crashed": int(counts.get("Crash", counts.get("crash", 0))),
-            "total": int(doc.get("total_cases") or sum(int(v) for v in counts.values() if isinstance(v, (int, float)))),
+            "passed": passed_d,
+            "failed": failed_d,
+            "not_supported": ns_d,
+            "crashed": crash_d,
+            "regressions_vs_baseline": int(doc.get("regressions_vs_baseline_count") or 0),
+            "total": total_d,
         })
 
     sec_runs: list[dict[str, Any]] = []
@@ -435,6 +491,20 @@ def _summarize_journeys(
     total = len(apps)
     valid_total = total - grade_counts.get("invalid", 0)
     works = grade_counts.get("works", 0)
+    delta_counts = Counter(
+        a.get("delta") or ("no-oracle" if not a.get("android_grade") else "unknown")
+        for a in apps
+    )
+    rt_policy: dict[str, dict[str, int]] = {}
+    for k, static_k in (
+        ("widevine_drm", "widevine_drm"),
+        ("play_integrity", "play_integrity"),
+        ("anti_tamper", "anti_cheat_or_packer"),
+    ):
+        s_cnt = sum(1 for a in apps if bool((a.get("static_policy_refs") or {}).get(static_k)))
+        r_cnt = sum(1 for a in apps if bool((a.get("runtime_policy_hits") or {}).get(k)))
+        if s_cnt or r_cnt:
+            rt_policy[k] = {"static_referenced": s_cnt, "runtime_hit": r_cnt}
     return {
         "scope": scope_label,
         "total_journeys": total,
@@ -442,6 +512,8 @@ def _summarize_journeys(
         "oracle_paired_journeys": oracle_paired,
         "oracle_present": oracle_paired > 0,
         "attributed_westlake_gaps": westlake_gaps if oracle_paired > 0 else None,
+        "deltas": dict(sorted(delta_counts.items())),
+        "runtime_policy_summary": rt_policy,
         "works_rate_pct": round((100.0 * works / valid_total), 1) if valid_total else 0.0,
         "grades": {g: grade_counts.get(g, 0) for g in GRADES},
         "gpu_stacks": sorted(gpu_stacks),
@@ -476,6 +548,7 @@ def compute_regressions(
     sec_p0 = int(l2_totals.get("security_p0_failed") or 0)
     sec_c_fail = int(l2_totals.get("security_contracts_failed") or 0)
     l1_wire_fail = int(l1.get("wire_failed_count") or 0)
+    l1_beh_fail = int(l1.get("behavioral_failed_count") or 0)
 
     if sec_p0 > 0:
         blockers.append(f"host security P0 failures: {sec_p0}")
@@ -483,13 +556,15 @@ def compute_regressions(
         blockers.append(f"L2 security-isolation contract failures: {sec_c_fail}")
     if l1_wire_fail > 0:
         blockers.append(f"L1 OH host liveness failures: {l1_wire_fail}")
+    if l1_beh_fail > 0:
+        blockers.append(f"L1 OH behavioral wire-contract failures: {l1_beh_fail}")
 
     if not baseline:
         if not blockers:
             blockers.append("no baseline scorecard supplied")
         return {
             "baseline_present": False,
-            "gate_status": "fail" if (sec_p0 or sec_c_fail or l1_wire_fail) else "no-baseline",
+            "gate_status": "fail" if (sec_p0 or sec_c_fail or l1_wire_fail or l1_beh_fail) else "no-baseline",
             "journey_regressions": [],
             "journey_improvements": [],
             "missing_baseline_apps": [],
@@ -500,6 +575,7 @@ def compute_regressions(
             "security_p0_failures": sec_p0,
             "security_contract_failures": sec_c_fail,
             "l1_wire_failures": l1_wire_fail,
+            "l1_behavioral_failures": l1_beh_fail,
             "blockers": blockers,
             "gate_passed": False,
         }
@@ -628,6 +704,7 @@ def build_release_scorecard(
     release_label: str,
     runtime_commit: str,
     l1_corpus: dict[str, Any] | None = None,
+    l1_abi: list[dict[str, Any]] | None = None,
     l1_wire: list[dict[str, Any]] | None = None,
     l2_probes: list[dict[str, Any]] | None = None,
     l2_deqp: list[dict[str, Any]] | None = None,
@@ -637,7 +714,7 @@ def build_release_scorecard(
     baseline: dict[str, Any] | None = None,
     device_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    l1 = _summarize_l1(l1_corpus, l1_wire or [], device_map=device_map)
+    l1 = _summarize_l1(l1_corpus, l1_wire or [], abi_docs=l1_abi or [], device_map=device_map)
     l2 = _summarize_l2(l2_probes or [], l2_deqp or [], l2_security or [], device_map=device_map)
     l3 = _summarize_journeys(l3_scorecards or [], "L3 cluster-derived fast-gate", device_map=device_map)
     l4 = _summarize_journeys(l4_scorecards or [], "L4 HK1000 matrix-ordered journeys", device_map=device_map)
@@ -718,6 +795,17 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
             continue
 
         g = sec["grades"]
+        delta_line = ""
+        if sec.get("oracle_present") and sec.get("deltas"):
+            dparts = [f"`{dk}`={dv}" for dk, dv in sorted(sec["deltas"].items())]
+            delta_line = f"- **Paired Android Oracle deltas ({sec['oracle_paired_journeys']}/{sec['total_journeys']} paired):** " + ", ".join(dparts)
+        rt_line = ""
+        if sec.get("runtime_policy_summary"):
+            rparts = [
+                f"`{rk}`: {rv['runtime_hit']} runtime hits / {rv['static_referenced']} static refs"
+                for rk, rv in sorted(sec["runtime_policy_summary"].items())
+            ]
+            rt_line = "- **Runtime policy-wall telemetry (V10-4, static ref vs live hit):** " + "; ".join(rparts)
         lines.extend([
             f"### {heading}",
             "",
@@ -726,6 +814,8 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
             f"**`works` rate (of valid):** {sec['works_rate_pct']}%",
             f"- **Grades:** `works`={g['works']}, `login-gated`={g['login-gated']}, "
             f"`degraded`={g['degraded']}, `fails`={g['fails']}, `install-failed`={g['install-failed']}, `invalid`={g['invalid']}",
+            *([delta_line] if delta_line else []),
+            *([rt_line] if rt_line else []),
             "",
             "| GPU Stack | works | login-gated | degraded | fails | install-failed | invalid |",
             "|---|---:|---:|---:|---:|---:|---:|",
@@ -804,17 +894,33 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
             parts = [f"`{k}`={v}" for k, v in sorted(excl.items())]
             lines.append("- **Static API/library reference & ABI shares (not runtime requirement proof):** " + ", ".join(parts))
     lines.append(f"- **OH behavioral host wire gate:** `{l1.get('behavioral_gate_status', 'not_implemented')}`")
+    if l1.get("abi_evaluations"):
+        lines.extend([
+            "",
+            "| Deployed ABI Evaluation | Target API | Covered / Required | Coverage | Missing | Core Libs | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ])
+        for ae in l1["abi_evaluations"]:
+            srcs = ", ".join(ae["sources"]) or "-"
+            verdict = "PASS" if ae["gate_passed"] else "FAIL"
+            lines.append(
+                f"| `{srcs}` | {ae['api_level']} | {ae['covered']}/{ae['required']} | "
+                f"{ae['coverage_pct']}% | {ae['missing_symbols']} | {ae['core_libs_present']}/9 | {verdict} |"
+            )
     if l1["wire_contracts"]:
         lines.extend([
             "",
-            "| Device | Firmware | GPU | Scope | Liveness Passed | Failed | Failing Checks |",
+            "| Device | Firmware | GPU | Scope | Liveness | Behavioral | Failing Checks |",
             "|---|---|---|---|---:|---:|---|",
         ])
         for w in l1["wire_contracts"]:
             fails = ", ".join(w["failing_checks"]) or "-"
+            l_str = f"{w.get('liveness_passed', w['passed'])}/{w.get('liveness_passed', w['passed']) + w.get('liveness_failed', w['failed'])}"
+            b_tot = w.get("behavioral_total", 0)
+            b_str = f"{w.get('behavioral_passed', 0)}/{b_tot}" if b_tot else w.get("behavioral_gate_status", "not_implemented")
             lines.append(
                 f"| `{w['device']}` | `{w['firmware']}` | `{w['gpu_stack']}` | "
-                f"`{w['probe_scope']}` | {w['passed']} | {w['failed']} | {fails} |"
+                f"`{w['probe_scope']}` | {l_str} | {b_str} | {fails} |"
             )
     else:
         lines.append("_No L1 OH host liveness snapshots attached._")
@@ -909,6 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release-label", required=True, help="Release candidate / snapshot label.")
     ap.add_argument("--commit", required=True, help="Runtime commit SHA or ref label.")
     ap.add_argument("--l1-corpus", type=Path, help="L1 corpus summary JSON.")
+    ap.add_argument("--l1-abi", action="append", type=Path, default=[], help="L1 deployed ndk-export-gate.json (repeatable).")
     ap.add_argument("--l1-wire", action="append", type=Path, default=[], help="L1 OH wire-contract JSON (repeatable).")
     ap.add_argument("--l2-probe", action="append", type=Path, default=[], help="L2 probe results JSON (repeatable).")
     ap.add_argument("--l2-deqp", action="append", type=Path, default=[], help="L2 dEQP QPA summary JSON (repeatable).")
@@ -931,6 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
         release_label=args.release_label,
         runtime_commit=args.commit,
         l1_corpus=_read_json(args.l1_corpus) if args.l1_corpus else None,
+        l1_abi=[_read_json(p) for p in args.l1_abi],
         l1_wire=[_read_json(p) for p in args.l1_wire],
         l2_probes=[_read_json(p) for p in args.l2_probe],
         l2_deqp=[_read_json(p) for p in args.l2_deqp],

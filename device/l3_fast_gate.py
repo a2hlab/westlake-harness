@@ -72,6 +72,34 @@ FORENSICS_HILOG_RE = (
     "OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|UnsatisfiedLinkError|"
     "FATAL EXCEPTION|FATAL:|NativeWindowRequestBuffer.*ret:|SIGSEGV|SIGABRT|JNI DETECTED ERROR"
 )
+POLICY_TELEMETRY_RE = (
+    "MediaDrm|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|widevine|DRM_ERROR|CRYPTO_ERROR|"
+    "PlayIntegrity|StandardIntegrity|IntegrityManager|IntegrityService|SafetyNet|"
+    "pairip|LicenseClient|apiguard|RootBeer|anti.?tamper"
+)
+_RT_WIDEVINE_RE = re.compile(r"(MediaDrm|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|widevine|DRM_ERROR|CRYPTO_ERROR)", re.I)
+_RT_INTEGRITY_RE = re.compile(r"(PlayIntegrity|StandardIntegrity|IntegrityManager|IntegrityService|SafetyNet)", re.I)
+_RT_ANTITAMPER_RE = re.compile(r"(pairip|LicenseClient|apiguard|RootBeer|anti.?tamper)", re.I)
+
+
+def detect_runtime_policy_hits(log_lines: list[str], texts: list[str] | None = None) -> dict[str, Any]:
+    """Detect whether an app actually exercised Widevine DRM, Play Integrity, or anti-tamper at runtime (V10-4)."""
+    blob = "\n".join(list(log_lines) + list(texts or []))
+    wv = bool(_RT_WIDEVINE_RE.search(blob))
+    pi = bool(_RT_INTEGRITY_RE.search(blob))
+    at = bool(_RT_ANTITAMPER_RE.search(blob))
+    samples = [
+        ln.strip()[:160]
+        for ln in log_lines
+        if _RT_WIDEVINE_RE.search(ln) or _RT_INTEGRITY_RE.search(ln) or _RT_ANTITAMPER_RE.search(ln)
+    ][:5]
+    return {
+        "widevine_drm": wv,
+        "play_integrity": pi,
+        "anti_tamper": at,
+        "any_hit": wv or pi or at,
+        "samples": samples,
+    }
 
 GRADE_ORDER = ("works", "login-gated", "degraded", "fails", "install-failed", "invalid")
 
@@ -963,6 +991,16 @@ def run_oh_native_journey(
     if forensics_lines or crashes_found:
         (app_out / "forensics.txt").write_text("\n".join(crashes_found + forensics_lines) + "\n", encoding="utf-8")
 
+    policy_log_lines: list[str] = []
+    if pid:
+        _rc_p, plog = board.shell(
+            f"hilog -x -P {pid} 2>/dev/null | grep -iE {shlex.quote(POLICY_TELEMETRY_RE)} | head -n 15",
+            15,
+        )
+        policy_log_lines = [ln.strip()[:220] for ln in plog.splitlines() if ln.strip() and "HDC_LOG:" not in ln]
+    result["runtime_policy_hits"] = detect_runtime_policy_hits(policy_log_lines + forensics_lines, all_texts)
+    result["static_policy_refs"] = app.get("policy_walls") or {}
+
     errors = sorted({t for t in all_texts if ERROR.search(t)})[:6]
     login_gate = sorted({t for t in all_texts if LOGIN.search(t.strip())})[:5]
     result["errors"] = errors
@@ -1056,10 +1094,23 @@ def build_scorecard(
                 "hidden_cpu_pct": (r.get("steps") or {}).get("return", {}).get("hidden_cpu_pct"),
                 "attribution": (r.get("attribution") or {}).get("kind", "none"),
                 "crashes": len(r.get("crashes") or ()),
+                "static_policy_refs": r.get("static_policy_refs") or {},
+                "runtime_policy_hits": r.get("runtime_policy_hits") or {},
             }
         )
 
     attributions = Counter(row["attribution"] for row in rows if row["attribution"] != "none")
+    # V10-4: compare static APK references vs live runtime invocations across the cohort
+    rt_summary: dict[str, dict[str, int]] = {}
+    for key, static_key in (
+        ("widevine_drm", "widevine_drm"),
+        ("play_integrity", "play_integrity"),
+        ("anti_tamper", "anti_cheat_or_packer"),
+    ):
+        static_cnt = sum(1 for row in rows if bool((row.get("static_policy_refs") or {}).get(static_key)))
+        rt_cnt = sum(1 for row in rows if bool((row.get("runtime_policy_hits") or {}).get(key)))
+        rt_summary[key] = {"static_referenced": static_cnt, "runtime_hit": rt_cnt}
+
     return {
         "generated_at": utc_now(),
         "total_apps": len(rows),
@@ -1067,6 +1118,7 @@ def build_scorecard(
         "grades": {g: grades[g] for g in GRADE_ORDER if grades[g]},
         "attributions": dict(sorted(attributions.items())),
         "deltas": dict(sorted(deltas.items())),
+        "runtime_policy_summary": rt_summary,
         "by_gpu": {gpu: dict(sorted(cnt.items())) for gpu, cnt in sorted(by_gpu.items())},
         "by_tier": {t: dict(sorted(cnt.items())) for t, cnt in sorted(by_tier.items())},
         "by_cluster": {c: dict(sorted(cnt.items())) for c, cnt in sorted(by_cluster.items())},

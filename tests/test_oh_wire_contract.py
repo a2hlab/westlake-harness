@@ -76,6 +76,57 @@ Symbol table '.dynsym' contains 4 entries:
             self.assertEqual(c["status"], "not_implemented")
             self.assertTrue(c["name"].startswith("oh:behavior:"))
 
+    def test_parse_aa_wms_and_audio_helpers(self) -> None:
+        aa = "    bundle name [com.example.app]\n    ability name [Main]\n    state #FOREGROUND\n"
+        self.assertEqual(owc.parse_aa_bundle_state(aa, "com.example.app"), "FOREGROUND")
+        self.assertEqual(owc.parse_aa_bundle_state(aa, "com.other"), "absent")
+
+        wms = (
+            "WindowName DisplayId Pid WinId Type Mode Flag ZOrder\n"
+            "com.example.app0 0 1234 42 1 1 0 100 [0 0 1080 2400]\n"
+        )
+        rows = owc.parse_wms_windows(wms)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["window_name"], "com.example.app0")
+        self.assertEqual(rows[0]["z_order"], "100")
+
+        a3009 = "Output devices:\n  SPEAKER id=1 role=output\nInput devices:\n  MIC id=2 role=input\n"
+        devs = owc.parse_oh_audio_devices(a3009)
+        self.assertIn("SPEAKER", devs["outputs"])
+        self.assertIn("MIC", devs["inputs"])
+
+    def test_evaluate_behavioral_from_l2_catches_real_failures(self) -> None:
+        l2 = {
+            "results": [
+                {"probe": "dialog-before-window", "passed": True, "verdict": "2 pass"},
+                {"probe": "wms-contracts", "passed": True, "verdict": "7 pass, 1 absent"},
+                {"probe": "wms-contracts/wms:w4-01-overlay-fail-closed", "passed": True, "verdict": "PASS"},
+                {"probe": "gl-contracts", "passed": False, "verdict": "textureview-frames 0x300b"},
+                {"probe": "framework-contracts/svc:audio", "passed": False, "verdict": "FAIL outputs=0"},
+                {"probe": "media-contracts", "passed": False, "verdict": "2 pass, 7 fail"},
+                {"probe": "media-contracts/media:decode-hw", "passed": False, "verdict": "FAIL"},
+            ]
+        }
+        checks = {
+            c["name"]: c
+            for c in owc.evaluate_behavioral_from_l2(
+                l2,
+                audio_devices={"outputs": ["SPEAKER"], "inputs": ["MIC"]},
+                live_wms_active=1,
+                live_wms_leaked=0,
+                live_wms_sample="win=app0(z=100)",
+            )
+        }
+        self.assertTrue(checks["oh:behavior:window-stacking-order"]["passed"])
+        self.assertTrue(checks["oh:behavior:session-connect-and-teardown"]["passed"])
+        self.assertFalse(checks["oh:behavior:native-window-swapchain-fence"]["passed"])
+        self.assertFalse(checks["oh:behavior:ohaudio-stream-lifecycle"]["passed"])
+        self.assertFalse(checks["oh:behavior:avcodec-surface-decode"]["passed"])
+
+        # Missing L2 results must NEVER produce fake passes
+        empty_checks = owc.evaluate_behavioral_from_l2(None)
+        self.assertTrue(all(not c["passed"] and c["status"] == "not_run" for c in empty_checks))
+
 
 if __name__ == "__main__":
     unittest.main()

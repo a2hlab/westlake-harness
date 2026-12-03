@@ -21,9 +21,11 @@ PYTHONPATH=harness python3 -m westlake_gap.cli abi-gate \
   --musl-root <oh-musl-root> \
   --out <out>/l1-abi
 
-# L1.2: OH host wire-contract behavioral smoke + firmware ABI capture/diff (Mali OH 6.1 & Mesa OH 7.0)
-probes/oh_wire_contract.py probe-device --hdc <hdc> --serial <device> --out <out>/wire.json
-probes/oh_wire_contract.py diff --base oh61-firmware-abi.json --target oh70-firmware-abi.json --out <out>/abi-diff.json
+# L1.2: OH host wire-contract liveness + 7 behavioral contracts (V10-2) & firmware ABI capture/diff (Mali OH 6.1 & Mesa OH 7.0)
+probes/oh_wire_contract.py probe-behavior --hdc <hdc> --serial <device> --device-label OP8T \
+  --l2-results <out>/probe-results.json --out <out>/wire-op8t.json
+probes/oh_wire_contract.py capture --hdc <hdc> --serial <device> --from-manifest oh61-firmware-abi.json --out <out>/oh70-firmware-abi.json
+probes/oh_wire_contract.py diff --base oh61-firmware-abi.json --target <out>/oh70-firmware-abi.json --out <out>/abi-diff.json
 ```
 
 ## Layer 2 — Upstream Conformance & ADR-0012 Security Suite
@@ -36,15 +38,21 @@ probes/security-isolation/build.sh
 probes/wms-contracts/build.sh
 probes/compat-contracts/build.sh
 
-# Run full white-box suite via native OH BMS (nanhaiplus OH 7.0) or Westlake launcher (OH 6.1)
+# Run full white-box suite via native OH BMS (nanhaiplus OH 7.0), Westlake launcher (OH 6.1), or Native Android 17 oracle (--mode android)
+probes/run_suite.py --mode android --adb <adb> --serial <android17-serial> --gpu-stack adreno-native \
+  --work <out>/work-a17 --results <out>/probe-results-a17.json
 probes/run_suite.py --mode bms --hdc <hdc> --serial <device> --gpu-stack mesa-adreno \
-  --work <out>/work --results <out>/probe-results.json
+  --work <out>/work-oh70 --results <out>/probe-results-oh70.json
 
 # Host-side ADR-0012 privilege, ownership, socket-mode, and static reflection-strip audit
-probes/security_audit.py --hdc <hdc> --serial <device> --westlake-source <westlake> --out <out>/security-audit.json
+probes/security_audit.py --hdc <hdc> --serial <device> --device-label OP8T --westlake-source <westlake> --out <out>/security-audit.json
 
-# Khronos dEQP runner & .qpa parser
-probes/run_deqp.py parse --qpa <TestResults.qpa> --out <out>/deqp-summary.json
+# Khronos dEQP runner (paired Android 17 oracle + OH 7.0) & .qpa parser
+probes/run_deqp.py run-android --adb <adb> --serial <android17-serial> --apk <dEQP.apk> \
+  --device-label N30 --gpu-stack adreno-native --case "dEQP-GLES3.functional.fbo.completeness.renderable.renderbuffer.color0.*" --out-dir <out>/deqp-a17
+probes/run_deqp.py run-oh --hdc <hdc> --serial <device> --apk <dEQP.apk> \
+  --device-label OP8T --gpu-stack mesa-adreno --case "dEQP-GLES3.functional.fbo.completeness.renderable.renderbuffer.color0.*" \
+  --baseline <out>/deqp-a17/deqp-report.json --out-dir <out>/deqp-oh70
 ```
 
 ## Layer 3 & Layer 4 — Parallel Fleet Fast-Gate, Tier 1–5 Journeys & H9 Bisection

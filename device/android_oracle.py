@@ -422,6 +422,9 @@ def run_app_oracle(
     crash_log = phone._run(["logcat", "-d", "-b", "crash"], timeout=20).stdout.replace("\r", "")
     (app_out / "crash.log").write_text(crash_log, encoding="utf-8")
     crashes = parse_crash_lines(crash_log, pkg)
+    main_log = phone._run(["logcat", "-d", "-t", "500"], timeout=20).stdout.replace("\r", "")
+    res["runtime_policy_hits"] = l3.detect_runtime_policy_hits(main_log.splitlines(), errors + login_gate)
+    res["static_policy_refs"] = app.get("policy_walls") or {}
 
     res["steps"]["explore"] = {
         "visual_screens": len(visual_hashes),

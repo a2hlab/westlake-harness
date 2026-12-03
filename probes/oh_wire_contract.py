@@ -585,6 +585,486 @@ def probe_device_liveness(runner: HdcRunner, *, device_label: str | None = None)
 probe_device_behavior = probe_device_liveness
 
 
+# ---------------------------------------------------------------------------
+# Behavioral OH Host Wire Contracts (ADR-0010 L1.2 / Review V10-2)
+# ---------------------------------------------------------------------------
+
+def parse_aa_bundle_state(aa_dump_text: str, bundle: str) -> str:
+    """Return the OH AbilityManager state (e.g. FOREGROUND, BACKGROUND, INITIAL) for `bundle`, or 'absent'."""
+    if not bundle:
+        return "absent"
+    needle = f"bundle name [{bundle}]"
+    lines = aa_dump_text.splitlines()
+    for idx, line in enumerate(lines):
+        if needle in line:
+            window = "\n".join(lines[idx : idx + 12])
+            m = re.search(r"state\s+#([A-Z_]+)", window)
+            return m.group(1) if m else "present"
+    return "absent"
+
+
+def parse_wms_windows(wms_dump_text: str) -> list[dict[str, str]]:
+    """Parse `hidumper -s WindowManagerService -a -a` rows into {window_name, display_id, win_id, z_order, raw}."""
+    rows: list[dict[str, str]] = []
+    for line in wms_dump_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("-") or s.startswith("WindowName") or s.startswith("Focus window"):
+            continue
+        parts = s.split()
+        if len(parts) < 4:
+            continue
+        # Typical OH WMS table row: WindowName DisplayId Pid WinId Type Mode Flag ZOrder [Rect]
+        if not parts[1].lstrip("-").isdigit():
+            continue
+        rows.append({
+            "window_name": parts[0],
+            "display_id": parts[1],
+            "pid": parts[2] if len(parts) > 2 else "",
+            "win_id": parts[3] if len(parts) > 3 else "",
+            "z_order": parts[7] if len(parts) > 7 else "",
+            "raw": s[:200],
+        })
+    return rows
+
+
+def parse_oh_audio_devices(hidumper_3009_text: str) -> dict[str, list[str]]:
+    """Parse `hidumper -s 3009 -a -d` output into active output and input device names."""
+    outputs: list[str] = []
+    inputs: list[str] = []
+    section = ""
+    for line in hidumper_3009_text.splitlines():
+        low = line.lower()
+        if "output device" in low:
+            section = "output"
+        elif "input device" in low:
+            section = "input"
+        m_name = re.search(r"\b(SPEAKER|EARPIECE|WIRED_HEADSET|BLUETOOTH_[A-Z0-9_]+|USB_HEADSET|MIC|HDMI)\b", line)
+        if m_name:
+            dev = m_name.group(1)
+            if "role" in low and "input" in low or dev == "MIC" or section == "input":
+                if dev not in inputs:
+                    inputs.append(dev)
+            else:
+                if dev not in outputs:
+                    outputs.append(dev)
+    return {"outputs": outputs, "inputs": inputs}
+
+
+def _index_l2_results(l2_doc: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    idx: dict[str, dict[str, Any]] = {}
+    if not l2_doc:
+        return idx
+    for row in l2_doc.get("results") or []:
+        name = str(row.get("probe") or "")
+        if name:
+            idx[name] = row
+    return idx
+
+
+def _resolve_main_ability(runner: HdcRunner, bundle: str) -> str | None:
+    _rc, out, _ms = runner.shell(f"bm dump -n {shlex.quote(bundle)} 2>/dev/null", timeout=20)
+    for pat in (
+        r'"mainElementName"\s*:\s*"([^"]+)"',
+        r'"mainAbility"\s*:\s*"([^"]+)"',
+        r'"name"\s*:\s*"([^"]*Activity[^"]*)"',
+    ):
+        m = re.search(pat, out)
+        if m and m.group(1):
+            return m.group(1)
+    return None
+
+
+def _detect_screen_size(runner: HdcRunner) -> tuple[int, int]:
+    _rc, out, _ms = runner.shell("hidumper -s RenderService -a screen 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}' | head -n 1", timeout=15)
+    sz = out.strip()
+    if "x" in sz:
+        try:
+            w, h = (int(v) for v in sz.split("x", 1))
+            if w >= 400 and h >= 400:
+                return w, h
+        except ValueError:
+            pass
+    return 1080, 2400
+
+
+def evaluate_behavioral_from_l2(
+    l2_doc: dict[str, Any] | None,
+    *,
+    audio_devices: dict[str, list[str]] | None = None,
+    live_wms_active: int = 0,
+    live_wms_leaked: int = 0,
+    live_wms_sample: str = "",
+) -> list[dict[str, Any]]:
+    """Evaluate the 5 graphics/window/audio/codec behavioral contracts from live WMS/SA3009 + L2 probe evidence.
+
+    Pure/unit-testable helper: any unexercised contract stays `status="not_run"` with `passed=False`
+    (never a fake PASS).
+    """
+    idx = _index_l2_results(l2_doc)
+    checks: list[dict[str, Any]] = []
+
+    # 3. Window stacking order (dialog-before-window + live Rosen WMS rows)
+    dbw = idx.get("dialog-before-window")
+    if dbw is not None:
+        ok = bool(dbw.get("passed")) and live_wms_active >= 1
+        checks.append({
+            "name": "oh:behavior:window-stacking-order",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": (
+                f"dialog-before-window={'PASS' if dbw.get('passed') else 'FAIL'} "
+                f"({str(dbw.get('verdict', ''))[:100]}); live_wms_active={live_wms_active} {live_wms_sample}"
+            ).strip(),
+        })
+    elif live_wms_active >= 1:
+        checks.append({
+            "name": "oh:behavior:window-stacking-order",
+            "category": "behavioral",
+            "status": "partial",
+            "passed": False,
+            "detail": f"live_wms_active={live_wms_active} ({live_wms_sample}), but dialog-before-window L2 probe result not supplied",
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:window-stacking-order",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "neither live WMS window session nor dialog-before-window L2 probe available",
+        })
+
+    # 4. ISession::Connect, avoid-area dispatch & sub-window teardown
+    wms_rows = [v for k, v in idx.items() if k.startswith("wms-contracts/")]
+    wms_parent = idx.get("wms-contracts")
+    if wms_rows or wms_parent is not None:
+        wms_failed = [r["probe"] for r in wms_rows if not r.get("passed")]
+        wms_ok = (wms_parent.get("passed") if wms_parent is not None else not wms_failed) and not wms_failed
+        teardown_ok = live_wms_active >= 1 and live_wms_leaked == 0
+        ok = bool(wms_ok and teardown_ok)
+        checks.append({
+            "name": "oh:behavior:session-connect-and-teardown",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": (
+                f"wms-contracts={'PASS' if wms_ok else 'FAIL'} "
+                f"(sub={len(wms_rows)}, failed={wms_failed}); "
+                f"live_session_connect={live_wms_active} leaked_after_stop={live_wms_leaked}"
+            ),
+        })
+    elif live_wms_active >= 1:
+        ok = live_wms_leaked == 0
+        checks.append({
+            "name": "oh:behavior:session-connect-and-teardown",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": f"live_session_connect={live_wms_active} leaked_after_stop={live_wms_leaked} (wms-contracts L2 not supplied)",
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:session-connect-and-teardown",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "live window connect/teardown not observed and wms-contracts not supplied",
+        })
+
+    # 5. OHNativeWindow swapchain and sync fence lifecycle (gl-contracts)
+    gl = idx.get("gl-contracts")
+    if gl is not None:
+        ok = bool(gl.get("passed"))
+        checks.append({
+            "name": "oh:behavior:native-window-swapchain-fence",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": f"gl-contracts={'PASS' if ok else 'FAIL'}: {str(gl.get('verdict', ''))[:160]}",
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:native-window-swapchain-fence",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "gl-contracts L2 probe result not supplied",
+        })
+
+    # 6. OHAudio stream & device-port lifecycle (SA 3009 + framework-contracts/svc:audio)
+    devs = audio_devices or {"outputs": [], "inputs": []}
+    sa3009_ok = bool(devs.get("outputs"))
+    svc_audio = idx.get("framework-contracts/svc:audio")
+    fw_parent = idx.get("framework-contracts")
+    if svc_audio is not None:
+        ok = sa3009_ok and bool(svc_audio.get("passed"))
+        checks.append({
+            "name": "oh:behavior:ohaudio-stream-lifecycle",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": (
+                f"sa3009_outputs={devs.get('outputs')} inputs={devs.get('inputs')}; "
+                f"svc:audio={'PASS' if svc_audio.get('passed') else 'FAIL'} ({str(svc_audio.get('verdict', ''))[:120]})"
+            ),
+        })
+    elif fw_parent is not None:
+        # framework-contracts ran but aborted before reaching svc:audio (e.g. am:start-unresolved)
+        checks.append({
+            "name": "oh:behavior:ohaudio-stream-lifecycle",
+            "category": "behavioral",
+            "status": "fail",
+            "passed": False,
+            "detail": (
+                f"sa3009_outputs={devs.get('outputs')} inputs={devs.get('inputs')}; "
+                f"framework-contracts aborted before svc:audio ({str(fw_parent.get('verdict', ''))[:120]})"
+            ),
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:ohaudio-stream-lifecycle",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": f"sa3009_outputs={devs.get('outputs')} inputs={devs.get('inputs')}; svc:audio probe result not supplied",
+        })
+
+    # 7. AVCodec hardware/surface decode round-trip (media-contracts)
+    media_sub = [
+        idx[k] for k in (
+            "media-contracts/media:decode-hw",
+            "media-contracts/media:decode-surface",
+            "media-contracts/media:decode-file",
+            "media-contracts/media:decode-audio",
+        )
+        if k in idx
+    ]
+    media_parent = idx.get("media-contracts")
+    if media_sub or media_parent is not None:
+        failed_m = [r["probe"].split("/", 1)[-1] for r in media_sub if not r.get("passed")]
+        ok = bool(media_parent.get("passed") if media_parent is not None else not failed_m) and not failed_m
+        checks.append({
+            "name": "oh:behavior:avcodec-surface-decode",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": (
+                f"media-contracts={'PASS' if ok else 'FAIL'} "
+                f"(sub_checked={len(media_sub)}, failed={failed_m}; "
+                f"{str((media_parent or {}).get('verdict', ''))[:120]})"
+            ),
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:avcodec-surface-decode",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "media-contracts L2 probe result not supplied",
+        })
+
+    return checks
+
+
+def probe_device_behavioral(
+    runner: HdcRunner,
+    *,
+    device_label: str | None = None,
+    sample_package: str | None = None,
+    l2_results: dict[str, Any] | None = None,
+    fg_deadline_ms: float = 5000.0,
+    transition_deadline_ms: float = 6000.0,
+) -> dict[str, Any]:
+    """Run all 8 host liveness checks PLUS all 7 behavioral OH host wire-contract probes (ADR-0010 L1.2 / V10-2)."""
+    report = probe_device_liveness(runner, device_label=device_label)
+    l2_idx = _index_l2_results(l2_results)
+
+    # Pick a real installed bundle for live foreground/lifecycle/WMS behavioral timing.
+    bundle = sample_package
+    if not bundle:
+        for cand in (
+            "com.duolingo",
+            "org.mozilla.firefox",
+            "com.google.android.apps.maps",
+            "org.westlake.probe.compat",
+            "com.ohos.settings",
+        ):
+            if _resolve_main_ability(runner, cand):
+                bundle = cand
+                break
+
+    ability = _resolve_main_ability(runner, bundle) if bundle else None
+    w, h = _detect_screen_size(runner)
+
+    behavioral_checks: list[dict[str, Any]] = []
+    live_wms_active = 0
+    live_wms_leaked = 0
+    live_wms_sample = ""
+
+    if bundle and ability:
+        runner.shell(f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; aa force-stop {shlex.quote(bundle)} >/dev/null 2>&1; hilog -r >/dev/null 2>&1", timeout=20)
+        time.sleep(0.5)
+
+        # 1. Foreground deadline (#204): measure wall-clock latency to state #FOREGROUND + zero half-timeout dump
+        t0 = time.monotonic()
+        rc_start, start_out, _ = runner.shell(f"aa start -b {shlex.quote(bundle)} -a {shlex.quote(ability)} 2>&1", timeout=20)
+        fg_ms: float | None = None
+        state = "absent"
+        while (time.monotonic() - t0) * 1000.0 < max(fg_deadline_ms * 2.0, 10000.0):
+            _rc_aa, aa_out, _ = runner.shell("aa dump -a 2>/dev/null", timeout=15)
+            state = parse_aa_bundle_state(aa_out, bundle)
+            if state == "FOREGROUND":
+                fg_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                break
+            time.sleep(0.25)
+
+        _rc_hl, hl_out, _ = runner.shell(
+            "hilog -x 2>/dev/null | grep -E 'LIFECYCLE_HALF_TIMEOUT|THREAD_BLOCK_3S|APP_INPUT_BLOCK' | tail -n 5",
+            timeout=15,
+        )
+        timeout_faults = [ln.strip() for ln in hl_out.splitlines() if bundle in ln]
+        compat_fg = l2_idx.get("compat-contracts/compat:lifecycle-foreground-deadline")
+        compat_fg_ok = True if compat_fg is None else bool(compat_fg.get("passed"))
+        fg_ok = (
+            rc_start == 0
+            and fg_ms is not None
+            and fg_ms <= fg_deadline_ms
+            and not timeout_faults
+            and compat_fg_ok
+        )
+        behavioral_checks.append({
+            "name": "oh:behavior:foreground-deadline-204",
+            "category": "behavioral",
+            "status": "pass" if fg_ok else "fail",
+            "passed": fg_ok,
+            "latency_ms": fg_ms,
+            "detail": (
+                f"bundle={bundle} state={state} fg_ms={fg_ms} (limit={fg_deadline_ms}ms) "
+                f"half_timeout_faults={len(timeout_faults)}"
+                + (f" l2_fg={'PASS' if compat_fg_ok else 'FAIL'}" if compat_fg is not None else "")
+            ),
+        })
+
+        # Capture live WMS windows while bundle is FOREGROUND (match by PID or 14-char truncated bundle prefix)
+        time.sleep(1.2)
+        _rc_pid, pid_out, _ = runner.shell(f"pidof {shlex.quote(bundle)} 2>/dev/null", timeout=10)
+        bundle_pids = {tok for tok in pid_out.split() if tok.isdigit()}
+        prefix = bundle[:14]
+        _rc_wm, wm_live, _ = runner.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=20)
+        live_rows = [
+            r for r in parse_wms_windows(wm_live)
+            if (r["pid"] in bundle_pids)
+            or (prefix in r["window_name"])
+            or (bundle in r["raw"])
+        ]
+        live_wms_active = len(live_rows)
+        if live_rows:
+            live_wms_sample = f"win={live_rows[0]['window_name']}(pid={live_rows[0]['pid']},z={live_rows[0]['z_order']})"
+
+        # 2. Ability lifecycle transitions: FOREGROUND -> Home(BG) -> relaunch(FG) -> force-stop(absent)
+        t_bg = time.monotonic()
+        runner.shell(f"uinput -T -m {w // 2} {h - 12} {w // 2} {h * 4 // 7} 300 >/dev/null 2>&1", timeout=15)
+        bg_ms: float | None = None
+        bg_state = state
+        while (time.monotonic() - t_bg) * 1000.0 < transition_deadline_ms:
+            _rc_aa, aa_out, _ = runner.shell("aa dump -a 2>/dev/null", timeout=15)
+            bg_state = parse_aa_bundle_state(aa_out, bundle)
+            if bg_state != "FOREGROUND":
+                bg_ms = round((time.monotonic() - t_bg) * 1000.0, 1)
+                break
+            time.sleep(0.3)
+
+        t_rel = time.monotonic()
+        runner.shell(f"aa start -b {shlex.quote(bundle)} -a {shlex.quote(ability)} >/dev/null 2>&1", timeout=20)
+        rel_ms: float | None = None
+        rel_state = "absent"
+        while (time.monotonic() - t_rel) * 1000.0 < transition_deadline_ms:
+            _rc_aa, aa_out, _ = runner.shell("aa dump -a 2>/dev/null", timeout=15)
+            rel_state = parse_aa_bundle_state(aa_out, bundle)
+            if rel_state == "FOREGROUND":
+                rel_ms = round((time.monotonic() - t_rel) * 1000.0, 1)
+                break
+            time.sleep(0.3)
+
+        t_stop = time.monotonic()
+        runner.shell(f"aa force-stop {shlex.quote(bundle)} >/dev/null 2>&1", timeout=20)
+        stop_ms: float | None = None
+        stop_state = "present"
+        while (time.monotonic() - t_stop) * 1000.0 < transition_deadline_ms:
+            _rc_aa, aa_out, _ = runner.shell("aa dump -a 2>/dev/null", timeout=15)
+            stop_state = parse_aa_bundle_state(aa_out, bundle)
+            if stop_state == "absent":
+                stop_ms = round((time.monotonic() - t_stop) * 1000.0, 1)
+                break
+            time.sleep(0.3)
+
+        lc_ok = (fg_ms is not None) and (bg_ms is not None) and (rel_ms is not None) and (stop_ms is not None)
+        behavioral_checks.append({
+            "name": "oh:behavior:ability-lifecycle-timeouts",
+            "category": "behavioral",
+            "status": "pass" if lc_ok else "fail",
+            "passed": lc_ok,
+            "detail": (
+                f"bundle={bundle} fg={fg_ms}ms bg={bg_ms}ms({bg_state}) "
+                f"relaunch={rel_ms}ms({rel_state}) stop={stop_ms}ms({stop_state})"
+            ),
+        })
+
+        # Verify zero leaked WMS windows after force-stop
+        time.sleep(0.5)
+        _rc_wm2, wm_after, _ = runner.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=20)
+        leaked_rows = [
+            r for r in parse_wms_windows(wm_after)
+            if (r["pid"] in bundle_pids)
+            or (prefix in r["window_name"])
+            or (bundle in r["raw"])
+        ]
+        live_wms_leaked = len(leaked_rows)
+    else:
+        for name in ("oh:behavior:foreground-deadline-204", "oh:behavior:ability-lifecycle-timeouts"):
+            behavioral_checks.append({
+                "name": name,
+                "category": "behavioral",
+                "status": "not_run",
+                "passed": False,
+                "detail": "no launchable sample bundle found on device",
+            })
+
+    # Inspect SA 3009 audio endpoints live on device
+    _rc_a, audio_out, _ = runner.shell("hidumper -s 3009 -a -d 2>/dev/null", timeout=20)
+    audio_devs = parse_oh_audio_devices(audio_out)
+
+    behavioral_checks.extend(
+        evaluate_behavioral_from_l2(
+            l2_results,
+            audio_devices=audio_devs,
+            live_wms_active=live_wms_active,
+            live_wms_leaked=live_wms_leaked,
+            live_wms_sample=live_wms_sample,
+        )
+    )
+
+    not_run_cnt = sum(1 for c in behavioral_checks if c["status"] in ("not_run", "partial"))
+    beh_passed_cnt = sum(1 for c in behavioral_checks if c["passed"])
+    beh_failed_cnt = sum(1 for c in behavioral_checks if not c["passed"])
+    beh_status = "evaluated" if not_run_cnt == 0 else "partial"
+
+    all_checks = list(report["checks"]) + behavioral_checks
+    report.update({
+        "probe_scope": "liveness_and_behavioral",
+        "behavioral_gate_status": beh_status,
+        "behavioral_passed": beh_failed_cnt == 0 and len(behavioral_checks) == len(BEHAVIORAL_WIRE_CONTRACTS),
+        "behavioral_passed_count": beh_passed_cnt,
+        "behavioral_total_count": len(behavioral_checks),
+        "behavioral_contracts": behavioral_checks,
+        "passed": report["liveness_passed"] and beh_failed_cnt == 0,
+        "passed_count": sum(1 for c in all_checks if c["passed"]),
+        "total_count": len(all_checks),
+        "checks": all_checks,
+    })
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -602,11 +1082,22 @@ def main(argv: list[str] | None = None) -> int:
     p_cap.add_argument("--staging-dir", type=Path, help="Optional directory for pulling libs (useful under WSL)")
     p_cap.add_argument("--out", type=Path, required=True, help="Output firmware ABI JSON path")
 
-    p_probe = sub.add_parser("probe-device", help="Run host liveness checks on a live OH board (behavioral contracts tracked separately)")
+    p_probe = sub.add_parser("probe-device", help="Run host liveness checks (and optional behavioral wire contracts) on a live OH board")
     p_probe.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
     p_probe.add_argument("--serial", required=True, help="Device serial/target")
     p_probe.add_argument("--device-label", help="Human-readable label for reports (avoids publishing raw serials)")
+    p_probe.add_argument("--include-behavior", action="store_true", help="Also execute the 7 behavioral OH host wire contracts (V10-2)")
+    p_probe.add_argument("--sample-package", help="Installed OH/Android bundle used to exercise foreground/lifecycle/WMS timings")
+    p_probe.add_argument("--l2-results", type=Path, help="Optional L2 probe-results.json from run_suite.py for GL/WMS/Audio/AVCodec behavioral checks")
     p_probe.add_argument("--out", type=Path, help="Optional output JSON report path")
+
+    p_beh = sub.add_parser("probe-behavior", help="Run liveness + all 7 behavioral OH host wire-contract probes (ADR-0010 L1.2)")
+    p_beh.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
+    p_beh.add_argument("--serial", required=True, help="Device serial/target")
+    p_beh.add_argument("--device-label", help="Human-readable label for reports (avoids publishing raw serials)")
+    p_beh.add_argument("--sample-package", help="Installed OH/Android bundle used to exercise foreground/lifecycle/WMS timings")
+    p_beh.add_argument("--l2-results", type=Path, help="Optional L2 probe-results.json from run_suite.py for GL/WMS/Audio/AVCodec behavioral checks")
+    p_beh.add_argument("--out", type=Path, help="Optional output JSON report path")
 
     args = parser.parse_args(argv)
 
@@ -643,15 +1134,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.cmd == "probe-device":
+    if args.cmd in ("probe-device", "probe-behavior"):
         runner = HdcRunner(args.hdc, args.serial)
-        report = probe_device_liveness(runner, device_label=args.device_label)
+        run_beh = args.cmd == "probe-behavior" or getattr(args, "include_behavior", False)
+        if run_beh:
+            l2_doc = json.loads(args.l2_results.read_text(encoding="utf-8")) if args.l2_results else None
+            report = probe_device_behavioral(
+                runner,
+                device_label=args.device_label,
+                sample_package=args.sample_package,
+                l2_results=l2_doc,
+            )
+        else:
+            report = probe_device_liveness(runner, device_label=args.device_label)
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         for chk in report["checks"]:
-            status = "PASS" if chk["passed"] else "FAIL"
+            st = chk.get("status")
+            status = "PASS" if chk["passed"] else (st.upper() if st else "FAIL")
             print(f"[{status}] {chk['name']}: {chk['detail']}")
+        if run_beh:
+            print(
+                f"liveness={report['liveness_passed']} "
+                f"behavioral={report['behavioral_passed_count']}/{report['behavioral_total_count']} "
+                f"({report['behavioral_gate_status']}) overall_passed={report['passed']}"
+            )
+            return 0 if report["passed"] else 1
         print(
             f"liveness={report['passed_count']}/{report['total_count']} passed={report['liveness_passed']} "
             f"behavioral_gate={report['behavioral_gate_status']} ({len(report['behavioral_contracts'])} contracts pending)"

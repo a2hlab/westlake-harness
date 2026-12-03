@@ -224,6 +224,94 @@ class ReleaseScorecardTests(unittest.TestCase):
         self.assertIn("references_widevine_drm", md)
         self.assertNotIn("deadbeef12345678", md)
 
+    def test_l1_behavioral_abi_deqp_and_paired_oracle_rendering(self) -> None:
+        doc = scorecard.build_release_scorecard(
+            release_label="RC-paired",
+            runtime_commit="eee5555",
+            l1_abi=[{
+                "api_level": 37,
+                "evaluation": {
+                    "status": "evaluated",
+                    "sources": ["dir:op8t_android_libs"],
+                    "total_covered": 4382,
+                    "total_required": 4581,
+                    "coverage_pct": 95.7,
+                    "missing_symbols_total": 199,
+                    "deployed_core_libraries_present": ["libc.so", "libm.so"],
+                    "deployed_core_libraries_missing": ["libamidi.so"],
+                    "gate_passed": False,
+                },
+            }],
+            l1_wire=[{
+                "device_label": "OP8T",
+                "firmware_info": {"fullname": "OpenHarmony-7.0.0.38", "gpu_stack": "mesa-adreno"},
+                "probe_scope": "liveness_and_behavioral",
+                "behavioral_gate_status": "evaluated",
+                "checks": [
+                    {"name": "oh:liveness:firmware-identity", "category": "liveness", "passed": True},
+                    {"name": "oh:behavior:foreground-deadline-204", "category": "behavioral", "passed": True, "status": "pass"},
+                    {"name": "oh:behavior:avcodec-surface-decode", "category": "behavioral", "passed": False, "status": "fail"},
+                ],
+            }],
+            l2_deqp=[{
+                "suite": "dEQP-GLES3.info.*",
+                "device_label": "OP8T",
+                "gpu_stack": "mesa-adreno",
+                "total": 6,
+                "passed": 6,
+                "not_supported": 0,
+                "failed": 0,
+                "status_counts": {"Pass": 6},
+            }],
+            l3_scorecards=[{
+                "apps": [{
+                    "package": "org.mozilla.firefox",
+                    "device": "OP6T",
+                    "gpu": "mesa-adreno",
+                    "firmware": "OpenHarmony-7.0.0.38",
+                    "runtime_base": "nanhaiplus",
+                    "install_path": "oh-bms-apk",
+                    "tier": 5,
+                    "primary_cluster": "geckoview",
+                    "clusters": ["geckoview"],
+                    "grade": "works",
+                    "android_grade": "works",
+                    "delta": "parity",
+                    "static_policy_refs": {"widevine_drm": True, "play_integrity": True},
+                    "runtime_policy_hits": {"widevine_drm": False, "play_integrity": False, "anti_tamper": False},
+                }]
+            }],
+        )
+        self.assertEqual(doc["engineering_health"]["l1_static_and_wire"]["behavioral_gate_status"], "evaluated")
+        self.assertEqual(doc["engineering_health"]["l1_static_and_wire"]["behavioral_failed_count"], 1)
+        self.assertEqual(doc["engineering_health"]["l2_conformance"]["deqp"][0]["passed"], 6)
+        self.assertEqual(doc["metadata"]["oracle_status"], "paired")
+        self.assertFalse(doc["regression_gate"]["gate_passed"])
+        self.assertTrue(any("behavioral wire-contract" in b for b in doc["regression_gate"]["blockers"]))
+        md = scorecard.render_markdown(doc)
+        self.assertNotIn("[NO ORACLE]", md)
+        self.assertIn("4382/4581", md)
+        self.assertIn("dEQP-GLES3.info.*", md)
+        self.assertIn("Runtime policy-wall telemetry (V10-4", md)
+
+    def test_failing_parent_preserved_when_mapped_row_child_passes(self) -> None:
+        doc = scorecard.build_release_scorecard(
+            release_label="RC-parent-fail",
+            runtime_commit="fff6666",
+            l2_probes=[{
+                "device_label": "OP8T",
+                "gpu_stack": "mesa-adreno",
+                "firmware": "OpenHarmony-7.0.0.38",
+                "results": [
+                    {"probe": "webview-boundaries", "passed": False, "verdict": "phase=windowcontext FAIL"},
+                    {"probe": "webview-boundaries/wv:renderer-process", "passed": True, "outcome": "pass", "verdict": "PASS"},
+                ],
+            }],
+        )
+        l2 = doc["engineering_health"]["l2_conformance"]
+        self.assertEqual(l2["totals"]["contracts_failed"], 1)
+        self.assertEqual(l2["probe_groups"][0]["failed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
