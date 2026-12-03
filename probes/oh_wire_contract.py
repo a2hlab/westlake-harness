@@ -209,6 +209,7 @@ def diff_firmware_manifests(
 
 class HdcRunner:
     def __init__(self, hdc: str, serial: str):
+        self.serial = serial
         self.base_cmd = shlex.split(hdc) + ["-t", serial]
 
     def _invalidate_wsl_interop_cache(self) -> None:
@@ -387,18 +388,26 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
         "echo FULLNAME=$(param get const.ohos.fullname 2>/dev/null); "
         "echo API=$(param get const.ohos.apiversion 2>/dev/null); "
         "echo MODEL=$(param get const.product.model 2>/dev/null); "
+        "echo HARDWARE=$(param get ohos.boot.hardware 2>/dev/null); "
         "echo ARCH=$(uname -m 2>/dev/null); "
-        "echo GPU_HINT=$(ls -d /dev/mali* /dev/kgsl* /dev/dri/* /sys/class/misc/mali* /sys/class/kgsl* "
+        "for p in /dev/mali* /dev/kgsl* /dev/dri/* /system/lib64/*mesa* /system/lib64/*mali* "
         "/vendor/lib64/*mali* /vendor/lib64/*mesa* /vendor/lib64/*gallium* "
-        "/vendor/lib64/chipsetsdk/*mali* /vendor/lib64/chipsetsdk/*mesa* /vendor/lib64/egl/* 2>/dev/null | tr '\\n' ' ')",
+        "/vendor/lib64/chipsetsdk/*mali* /vendor/lib64/chipsetsdk/*mesa*; do "
+        "[ -e \"$p\" ] && echo GPU_PATH=$p; done",
         timeout=20,
     )
     info: dict[str, str] = {}
+    gpu_paths: list[str] = []
     for line in id_out.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            info[k.strip().lower()] = v.strip()
-    gpu_stack = detect_gpu_stack(info.get("gpu_hint", ""))
+            kl = k.strip().lower()
+            if kl == "gpu_path":
+                gpu_paths.append(v.strip())
+            else:
+                info[kl] = v.strip()
+    info["gpu_hint"] = " ".join(gpu_paths)
+    gpu_stack = detect_gpu_stack(info["gpu_hint"] + " " + info.get("hardware", ""))
     info["gpu_stack"] = gpu_stack
     add_check(
         "oh:firmware-identity",
@@ -432,13 +441,14 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
         ms,
     )
 
-    # 4. WindowManagerService / SceneBoard avoid-area & window listing responsiveness
-    rc, wm_out, ms = runner.shell("hidumper -s WindowManagerService -a -a 2>&1 | head -n 40", timeout=25)
+    # 4. WindowManagerService / SceneBoard avoid-area & window stacking wire contract
+    rc, wm_out, ms = runner.shell("hidumper -s WindowManagerService -a -a 2>&1 | head -n 60", timeout=25)
     wm_ok = rc == 0 and ("WindowName" in wm_out or "DisplayId" in wm_out or "WinId" in wm_out)
+    has_focus_or_z = ("Focus" in wm_out or "ZOrder" in wm_out or "WindowName" in wm_out)
     add_check(
         "oh:window-manager-contract",
-        wm_ok and ms < 5000.0,
-        f"rc={rc} lines={len(wm_out.splitlines())} elapsed_ms={ms}",
+        wm_ok and has_focus_or_z and ms < 5000.0,
+        f"rc={rc} lines={len(wm_out.splitlines())} has_stacking={has_focus_or_z} elapsed_ms={ms}",
         ms,
     )
 
@@ -453,7 +463,29 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
         f"has_apk_installer={'libapk_installer.so' in located}",
     )
 
-    # 6. Split-APK installer library presence & size check (when present on device)
+    # 6. NativeWindow / render_service screen & GPU device node contract
+    rc_rs, rs_out, ms_rs = runner.shell("hidumper -s 10 -a screen 2>&1 | head -n 25", timeout=20)
+    gpu_dev_ok = any(tok in info.get("gpu_hint", "") for tok in ("/dev/mali", "/dev/dri/", "/dev/kgsl"))
+    nw_ok = ("libnative_window.so" in located and "libsurface.z.so" in located and "render_service" in present_req)
+    add_check(
+        "oh:native-window-and-gpu-stack",
+        nw_ok and gpu_dev_ok and rc_rs == 0 and ms_rs < 5000.0,
+        f"gpu={gpu_stack} gpu_dev={gpu_dev_ok} nw_libs={nw_ok} rs_lines={len(rs_out.splitlines())} elapsed_ms={ms_rs}",
+        ms_rs,
+    )
+
+    # 7. OHAudio & AVCodec host service + NDK library wire contract
+    audio_libs_ok = "libohaudio.so" in located
+    codec_libs_ok = ("libnative_media_vdec.so" in located and "libnative_media_codecbase.so" in located)
+    audio_svc = "audio_server" in present_opt
+    codec_svc = "av_codec_service" in present_opt
+    add_check(
+        "oh:audio-and-avcodec-services",
+        audio_libs_ok and codec_libs_ok and audio_svc and codec_svc,
+        f"audio_server={audio_svc} av_codec_service={codec_svc} libohaudio={audio_libs_ok} avcodec_libs={codec_libs_ok}",
+    )
+
+    # 8. Split-APK installer library presence & size check (when present on device)
     installer_path = located.get("libapk_installer.so")
     if installer_path:
         rc, stat_out, ms = runner.shell(
@@ -476,6 +508,7 @@ def probe_device_behavior(runner: HdcRunner) -> dict[str, Any]:
     passed_all = all(c["passed"] for c in checks)
     return {
         "generated_at": utc_now(),
+        "serial": runner.serial,
         "firmware_info": info,
         "passed": passed_all,
         "passed_count": sum(1 for c in checks if c["passed"]),

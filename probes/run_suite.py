@@ -32,6 +32,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -132,6 +133,24 @@ def dump(document: dict[str, Any]) -> str:
     return "\n".join(["{", *head, '  "results": [', rows, "  ]", "}"]) + "\n"
 
 
+def apk_package_name(probe_dir: Path) -> str | None:
+    """Extract package name from a probe's AndroidManifest.xml."""
+    manifest = probe_dir / "AndroidManifest.xml"
+    if not manifest.is_file():
+        return None
+    m = re.search(r'\bpackage\s*=\s*"([^"]+)"', manifest.read_text(encoding="utf-8", errors="ignore"))
+    return m.group(1) if m else None
+
+
+def parse_main_element_name(bm_dump_text: str) -> str | None:
+    """Extract mainElementName (or first ability name) from `bm dump -n <pkg>` output."""
+    for pat in (r'"mainElementName"\s*:\s*"([^"]+)"', r'"abilityName"\s*:\s*"([^"]+)"'):
+        m = re.search(pat, bm_dump_text)
+        if m and m.group(1):
+            return m.group(1)
+    return None
+
+
 def westlake_commit(tree: Path) -> str:
     head = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "--untracked-files=no"],
@@ -142,13 +161,66 @@ def westlake_commit(tree: Path) -> str:
 # ---- device side -------------------------------------------------------------------------------
 
 class Device:
-    def __init__(self, hdc: str, serial: str):
-        self.transport = [hdc, "-t", serial]
+    def __init__(self, hdc: str, serial: str, staging_dir: Path | None = None):
+        self.transport = shlex.split(hdc) + ["-t", serial]
+        self.staging_dir = staging_dir
+
+    def _invalidate_interop(self) -> None:
+        cache = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"wl-wsl-interop-{os.getuid()}"
+        try:
+            cache.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def shell(self, command: str, timeout: int = 60) -> str:
-        done = subprocess.run(self.transport + ["shell", command], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout)
-        return done.stdout.replace("\r", "")
+        for attempt in range(3):
+            try:
+                done = subprocess.run(self.transport + ["shell", command], stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, errors="replace", timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._invalidate_interop()
+                time.sleep(0.5)
+                continue
+            combined = (done.stdout or "") + (done.stderr or "")
+            if "UtilAcceptVsock" in combined and attempt < 2:
+                self._invalidate_interop()
+                time.sleep(0.5)
+                continue
+            return (done.stdout or "").replace("\r", "")
+        return ""
+
+    def send_file(self, local_path: Path, remote_path: str, timeout: int = 120) -> bool:
+        src = local_path
+        cwd: Path | None = None
+        if self.staging_dir is not None:
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            staged = self.staging_dir / local_path.name
+            shutil.copy2(local_path, staged)
+            src = Path(staged.name)
+            cwd = self.staging_dir
+        for attempt in range(3):
+            try:
+                done = subprocess.run(
+                    self.transport + ["file", "send", str(src), remote_path],
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                self._invalidate_interop()
+                time.sleep(0.5)
+                continue
+            combined = (done.stdout or "") + (done.stderr or "")
+            if "UtilAcceptVsock" in combined and attempt < 2:
+                self._invalidate_interop()
+                time.sleep(0.5)
+                continue
+            if done.returncode == 0 and "Fail" not in combined:
+                return True
+        return False
 
     def grep(self, path: str, patterns: list[str]) -> list[str]:
         # One -F -e per marker: this board's toybox grep does not honour \\| alternation reliably.
@@ -230,13 +302,102 @@ def run_probe(probe: dict[str, Any], args: argparse.Namespace, device: Device, l
             "verdict": ("timeout: " if status == "pending" else "") + " | ".join(verdict_lines)[:400]}
 
 
+def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Device) -> dict[str, Any]:
+    """Run a white-box probe via native OH BMS (`bm install -p` + `aa start` + `hilog -x`)."""
+    result = {"probe": probe["name"], "passed": False}
+    apk = HERE / probe["apk"]
+    if not apk.exists():
+        return {**result, "verdict": "not run: APK not built (run its build.sh)"}
+    pkg = probe.get("package") or apk_package_name(HERE / probe["name"])
+    if not pkg:
+        return {**result, "verdict": "not run: could not determine package from AndroidManifest.xml"}
+
+    remote_dir = f"/data/local/tmp/wl_probe_{probe['name']}"
+    remote_apk = f"{remote_dir}/{apk.name}"
+    device.shell(f"rm -rf {remote_dir} && mkdir -p {remote_dir}", timeout=30)
+    if not device.send_file(apk, remote_apk, timeout=120):
+        return {**result, "verdict": "not run: hdc file send failed"}
+
+    inst_out = device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; bm install -p {remote_apk}", timeout=90)
+    if "successfully" not in inst_out.lower():
+        device.shell(f"rm -rf {remote_dir}", timeout=20)
+        return {**result, "verdict": f"not run: bm install failed: {inst_out.strip()[-180:]}"}
+
+    ability = parse_main_element_name(device.shell(f"bm dump -n {pkg}", timeout=30)) or f"{pkg}.MainActivity"
+    device.shell("hilog -r >/dev/null 2>&1 || true", timeout=15)
+    start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
+    if "error:" in start_out.lower() and "successfully" not in start_out.lower():
+        device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; rm -rf {remote_dir}", timeout=30)
+        return {**result, "verdict": f"not run: aa start failed: {start_out.strip()[-180:]}"}
+
+    pats = markers(probe)
+    fail_hilog = probe.get("fail_hilog") or []
+    all_pats = list(dict.fromkeys(pats + fail_hilog + ["FATAL EXCEPTION", "UnsatisfiedLinkError"]))
+    grep_args = " ".join("-e " + json.dumps(p) for p in all_pats)
+
+    status, lines, hilog_hits, tapped = "pending", [], [], False
+    deadline = time.monotonic() + min(args.timeout, 45)
+    run_dir = args.work / ("bms-" + probe["name"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(2.5)
+            raw_lines = [ln for ln in device.shell(f"hilog -x | grep -F {grep_args} 2>/dev/null", timeout=30).splitlines() if ln.strip()]
+            # Drop the shell command echo line from HDC_LOG itself.
+            raw_lines = [ln for ln in raw_lines if "ExecuteCommand cmd:hilog" not in ln and "HDC_LOG:" not in ln]
+            lines = [ln for ln in raw_lines if any(p in ln for p in pats)]
+            hilog_hits = [ln for ln in raw_lines if any(m in ln for m in fail_hilog)]
+            target = tap_target(lines, probe)
+            if target and not tapped:
+                device.shell(f"uinput -T -c {target[0]} {target[1]} >/dev/null 2>&1", timeout=15)
+                tapped = True
+                continue
+            status = evaluate(lines, probe, hilog_hits)
+            if status != "pending":
+                break
+            pid = device.shell(f"pidof {pkg} 2>/dev/null", timeout=10).strip()
+            if not pid and time.monotonic() + 5 < deadline and raw_lines:
+                if any("FATAL EXCEPTION" in ln or "UnsatisfiedLinkError" in ln for ln in raw_lines):
+                    status = "fail"
+                    lines.append("(probe crashed: " + next(ln for ln in raw_lines if "FATAL EXCEPTION" in ln or "UnsatisfiedLinkError" in ln)[-160:] + ")")
+                    break
+        (run_dir / "hilog.txt").write_text("\n".join(lines + ["(hilog) " + h for h in hilog_hits]) + "\n", encoding="utf-8")
+    finally:
+        device.shell(
+            f"aa force-stop {pkg} >/dev/null 2>&1 || true; "
+            f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; "
+            f"rm -rf {remote_dir}",
+            timeout=30,
+        )
+
+    if hilog_hits:
+        lines += ["(hilog) " + h.strip() for h in hilog_hits[:2]]
+    contracts = contract_results(lines, probe)
+    if contracts:
+        failed = [c["row"] for c in contracts if not c["passed"]]
+        absent = sum(1 for c in contracts if c["outcome"] == "absent")
+        summary = (f"{len(contracts) - len(failed) - absent} pass, {absent} truthfully absent, {len(failed)} fail"
+                   + (": " + ", ".join(failed) if failed else ""))
+        return {**result, "passed": status == "pass" and not failed, "contracts": contracts,
+                "verdict": ("timeout: " if status == "pending" else "") + summary}
+    verdict_lines = [line.strip() for line in lines if not (probe.get("tap") and probe["tap"]["after"] in line)]
+    rows = row_results(lines, probe)
+    return {**result, "passed": status == "pass", **({"contracts": rows} if rows else {}),
+            "verdict": ("timeout: " if status == "pending" else "") + " | ".join(verdict_lines)[:400]}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=("westlake", "bms"), default="westlake",
+                        help="Launch mode: 'westlake' (probe_source_app.py) or 'bms' (native OH bm install + aa start).")
     parser.add_argument("--suite", type=Path, default=HERE / "suite.json")
-    parser.add_argument("--manifest", required=True, type=Path, help="launcher repo: tools/, app-inputs.lock.json")
-    parser.add_argument("--workspace", required=True, type=Path, help="source workspace passed to probe_source_app.py")
-    parser.add_argument("--westlake-source", required=True, type=Path)
-    parser.add_argument("--framework-report", required=True, type=Path, help="device-report.json of the build under test")
+    parser.add_argument("--manifest", type=Path, help="launcher repo: tools/, app-inputs.lock.json (westlake mode)")
+    parser.add_argument("--workspace", type=Path, help="source workspace passed to probe_source_app.py (westlake mode)")
+    parser.add_argument("--westlake-source", type=Path, help="westlake source tree (westlake mode)")
+    parser.add_argument("--framework-report", type=Path, help="device-report.json of the build under test (westlake mode)")
+    parser.add_argument("--commit-label", default="", help="commit/build label (used in --mode bms)")
+    parser.add_argument("--gpu-stack", default="", help="optional GPU stack label recorded in results JSON")
+    parser.add_argument("--staging-dir", type=Path, help="optional local staging dir for WSL hdc file send")
     parser.add_argument("--hdc", required=True)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--work", required=True, type=Path, help="scratch directory for staged inputs and launch reports")
@@ -250,23 +411,40 @@ def main() -> int:
     suite = json.loads(args.suite.read_text())["probes"]
     if args.only:
         suite = [p for p in suite if p["name"] in args.only]
-    lock = json.loads((args.manifest / "app-inputs.lock.json").read_text())
-    commit = westlake_commit(args.westlake_source)
     args.work.mkdir(parents=True, exist_ok=True)
-    device = Device(args.hdc, args.serial)
+    device = Device(args.hdc, args.serial, staging_dir=args.staging_dir)
+
+    if args.mode == "westlake":
+        for req in ("manifest", "workspace", "westlake_source", "framework_report"):
+            if getattr(args, req) is None:
+                parser.error(f"--{req.replace('_', '-')} is required in --mode westlake")
+        lock = json.loads((args.manifest / "app-inputs.lock.json").read_text())
+        commit = westlake_commit(args.westlake_source)
+    else:
+        lock = {}
+        commit = args.commit_label or (westlake_commit(args.westlake_source) if args.westlake_source else "bms-live")
+
+    firmware = device.shell("param get const.ohos.fullname 2>/dev/null", timeout=15).strip()
     today = datetime.date.today().isoformat()
     new = []
     for probe in suite:
-        outcome = run_probe(probe, args, device, lock)
+        outcome = run_probe_bms(probe, args, device) if args.mode == "bms" else run_probe(probe, args, device, lock)
+        meta = {"device": args.serial, "firmware": firmware, **({"gpu_stack": args.gpu_stack} if args.gpu_stack else {})}
         new.append({"probe": outcome["probe"], "westlake_commit": commit, "date": today,
-                    "verdict": outcome["verdict"], "passed": outcome["passed"]})
+                    "verdict": outcome["verdict"], "passed": outcome["passed"], **meta})
         new += [{"probe": c["probe"], "row": c["row"], "outcome": c["outcome"], "westlake_commit": commit,
-                 "date": today, "verdict": c["verdict"], "passed": c["passed"]} for c in outcome.get("contracts", [])]
+                 "date": today, "verdict": c["verdict"], "passed": c["passed"], **meta} for c in outcome.get("contracts", [])]
         print(f"{'PASS' if outcome['passed'] else 'FAIL'} {probe['name']}: {outcome['verdict'][:160]}", flush=True)
     document = json.loads(args.results.read_text()) if args.results.exists() else {"results": []}
+    if firmware:
+        document["firmware"] = firmware
+    if args.gpu_stack:
+        document["gpu_stack"] = args.gpu_stack
+    document["device"] = args.serial
+    args.results.parent.mkdir(parents=True, exist_ok=True)
     args.results.write_text(dump(merge_results(document, new)))
     failed = [r["probe"] for r in new if not r["passed"]]
-    print(f"{len(new) - len(failed)}/{len(new)} passed on westlake {commit[:16]}" + (f"; failed: {failed}" if failed else ""))
+    print(f"{len(new) - len(failed)}/{len(new)} passed on {args.mode} {commit[:24]}" + (f"; failed: {failed}" if failed else ""))
     return 1 if failed else 0
 
 

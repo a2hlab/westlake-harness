@@ -98,9 +98,18 @@ def _extract_l2_probe_entries(doc: dict[str, Any]) -> list[dict[str, Any]]:
     """Accept both `probes/run_suite.py` results documents and per-probe contract snapshots."""
     entries: list[dict[str, Any]] = []
     if "results" in doc and isinstance(doc["results"], list):
+        # Deduplicate parent summary rows when granular `probe/contract` child rows exist.
+        parents_with_children = {
+            r.get("probe", "").split("/", 1)[0]
+            for r in doc["results"]
+            if "/" in str(r.get("probe") or "")
+        }
         for r in doc["results"]:
+            pname = str(r.get("probe") or "unknown")
+            if "/" not in pname and pname in parents_with_children:
+                continue
             entries.append({
-                "suite": r.get("probe") or "unknown",
+                "suite": pname,
                 "device": r.get("device") or doc.get("device") or "unknown",
                 "gpu_stack": r.get("gpu_stack") or doc.get("gpu_stack") or "unknown",
                 "firmware": r.get("firmware") or doc.get("firmware") or "unknown",

@@ -57,6 +57,22 @@ CONSENT_BTN = re.compile(
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 CONFLICTING_32BIT_SPLIT_RE = re.compile(r"(^|[._-])(armeabi|armeabi_v7a|armeabi-v7a|x86|mips)([._-]|$)", re.I)
 
+POLICY_PAT = re.compile(
+    r"(play integrity|device is not certified|uncertified|rooted|root detected|widevine|drm|"
+    r"tamper|pairip|secneo|tersafe|dexhelper|integrity verdict|safetynet|security policy|"
+    r"设备未认证|检测到root|安全风险)",
+    re.I,
+)
+REGION_PAT = re.compile(
+    r"(not available in your (country|region)|unavailable in your region|geo.?blocked|"
+    r"region (is )?not supported|service unavailable in your area|当前地区不支持|暂不支持您所在的地区)",
+    re.I,
+)
+FORENSICS_HILOG_RE = (
+    "OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|UnsatisfiedLinkError|"
+    "FATAL EXCEPTION|FATAL:|NativeWindowRequestBuffer.*ret:|SIGSEGV|SIGABRT|JNI DETECTED ERROR"
+)
+
 GRADE_ORDER = ("works", "login-gated", "degraded", "fails", "install-failed")
 
 
@@ -186,6 +202,37 @@ def compute_delta(oh_grade: str, android_grade: str | None) -> str:
     if oh_grade in {"works", "login-gated"} and android_grade in {"degraded", "fails"}:
         return "oh-better"
     return "delta-other"
+
+
+def attribute_failure(
+    grade: str,
+    why: str,
+    *,
+    texts: list[str] | None = None,
+    hilog_faults: list[str] | None = None,
+    crashes: list[str] | None = None,
+    login_gate: list[str] | None = None,
+    app_meta: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """ADR-0010 H5 failure attribution into: none | human_step | policy | region | gap."""
+    if grade == "works":
+        return "none", ""
+    if grade == "login-gated" or (login_gate and not crashes and not hilog_faults and grade == "degraded"):
+        return "human_step", f"login/auth gate ({login_gate[0]})" if login_gate else "human interaction required"
+    joined_text = "\n".join((texts or []) + (hilog_faults or []) + [why or ""])
+    if REGION_PAT.search(joined_text):
+        return "region", "region/geo restriction text observed"
+    if POLICY_PAT.search(joined_text):
+        return "policy", "play integrity / DRM / anti-tamper policy wall"
+    # If app died early with no crash/hilog fault and carries a known anti-tamper packer, note policy suspicion only when confirmed; otherwise default to runtime gap.
+    if crashes:
+        return "gap", f"native crash: {crashes[0]}"
+    if hilog_faults:
+        return "gap", f"runtime fault: {hilog_faults[0]}"
+    meta = app_meta or {}
+    if meta.get("policy_wall") and grade == "fails" and "no process started" not in (why or ""):
+        return "policy", f"known policy wall ({meta['policy_wall']})"
+    return "gap", why or "runtime/harness functional gap"
 
 
 def grade_journey(
@@ -513,6 +560,7 @@ def run_oh_native_journey(
     staging_root: Path,
     seconds: int = 35,
     cleanup: bool = False,
+    lifecycle_kill_restore: bool = False,
 ) -> dict[str, Any]:
     package = app["package"]
     app_out = out_dir / package
@@ -685,7 +733,19 @@ def run_oh_native_journey(
             "died_at": died_at,
         }
 
-        # Background -> Hidden CPU -> Relaunch return check
+        # H3 Lifecycle Step 1: Back key stability check (must stay alive and non-blank)
+        back_ok: bool | None = None
+        if died_at is None and board.pid_of(package) is not None:
+            board.back()
+            time.sleep(2.0)
+            b_pid = board.pid_of(package)
+            b_shot = app_out / "back.jpeg"
+            board.screenshot(b_shot, safe_tag)
+            b_flat = flat(b_shot)
+            back_ok = (b_pid is not None) and (b_flat is not True)
+            result["steps"]["back"] = {"ok": back_ok, "alive": b_pid is not None, "flat": b_flat}
+
+        # H3 Lifecycle Step 2: Home -> Hidden CPU -> Relaunch return check
         if died_at is None and board.pid_of(package) is not None:
             board.home()
             time.sleep(3.0)
@@ -702,10 +762,31 @@ def run_oh_native_journey(
                 "ok": return_ok,
                 "same_pid": ret_pid == pid,
                 "hidden_cpu_pct": hidden_cpu_pct,
+                "hidden_cpu_high": (hidden_cpu_pct is not None and hidden_cpu_pct > 25.0),
                 "rss_kb_after": board.rss_kb(ret_pid) if ret_pid else None,
             }
 
-    # Forensics: cppcrash + hilog tells
+        # H3 Lifecycle Step 3 (optional): Kill / restore check
+        if lifecycle_kill_restore and died_at is None:
+            board.shell(f"aa force-stop {shlex.quote(package)} >/dev/null 2>&1", 15)
+            time.sleep(1.5)
+            board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} >/dev/null 2>&1", 20)
+            restored_pid: int | None = None
+            for _ in range(6):
+                time.sleep(2.0)
+                restored_pid = board.pid_of(package)
+                if restored_pid is not None:
+                    break
+            r_shot = app_out / "restore.jpeg"
+            board.screenshot(r_shot, safe_tag)
+            r_flat = flat(r_shot)
+            result["steps"]["kill_restore"] = {
+                "ok": (restored_pid is not None and r_flat is not True),
+                "pid": restored_pid,
+                "flat": r_flat,
+            }
+
+    # H4 Forensics: cppcrash + hilog tells (both by PID and by package name for early exits)
     _rc, crash_names = board.shell(f"find /data/log/faultlog/temp -newer {marker} -name 'cppcrash-*' 2>/dev/null", 20)
     crashes_found: list[str] = []
     for cname in crash_names.split():
@@ -715,12 +796,27 @@ def run_oh_native_journey(
             crashes_found.append(f"{Path(cname).name}: {m.group(1).strip() if m else '?'}")
 
     hilog_faults: list[str] = []
+    forensics_lines: list[str] = []
     if pid:
         _rc3, hlog = board.shell(
-            f"hilog -x -P {pid} 2>/dev/null | grep -E 'OH_ConnJni.*ret=201|LIFECYCLE_HALF_TIMEOUT|UnsatisfiedLinkError' | head -n 5",
+            f"hilog -x -P {pid} 2>/dev/null | grep -A 4 -E {shlex.quote(FORENSICS_HILOG_RE)} | head -n 20",
             20,
         )
-        hilog_faults = [line.strip()[:160] for line in hlog.splitlines() if line.strip()]
+        forensics_lines = [line.strip()[:220] for line in hlog.splitlines() if line.strip() and line.strip() != "--" and "HDC_LOG:" not in line]
+        hilog_faults = [ln for ln in forensics_lines if re.search(FORENSICS_HILOG_RE, ln)][:5]
+    else:
+        # Early-exit forensics: search recent hilog mentioning this package
+        _rc3, hlog = board.shell(
+            f"hilog -x 2>/dev/null | grep -F {shlex.quote(package)} | tail -n 20",
+            20,
+        )
+        forensics_lines = [line.strip()[:220] for line in hlog.splitlines() if line.strip() and "HDC_LOG:" not in line]
+        hilog_faults = [
+            ln for ln in forensics_lines
+            if re.search(FORENSICS_HILOG_RE, ln)
+        ][:5]
+    if forensics_lines or crashes_found:
+        (app_out / "forensics.txt").write_text("\n".join(crashes_found + forensics_lines) + "\n", encoding="utf-8")
 
     errors = sorted({t for t in all_texts if ERROR.search(t)})[:6]
     login_gate = sorted({t for t in all_texts if LOGIN.search(t.strip())})[:5]
@@ -728,6 +824,7 @@ def run_oh_native_journey(
     result["login_gate"] = login_gate
     result["crashes"] = crashes_found
     result["hilog_faults"] = hilog_faults
+    result["forensics_sample"] = forensics_lines[:6]
     result["grade"], result["why"] = grade_journey(
         installed=installed,
         pid=pid,
@@ -741,6 +838,16 @@ def run_oh_native_journey(
         return_ok=return_ok,
         hilog_faults=hilog_faults,
     )
+    attr_kind, attr_detail = attribute_failure(
+        result["grade"],
+        result["why"],
+        texts=all_texts,
+        hilog_faults=forensics_lines,
+        crashes=crashes_found,
+        login_gate=login_gate,
+        app_meta=app,
+    )
+    result["attribution"] = {"kind": attr_kind, "detail": attr_detail}
 
     board.shell(f"aa force-stop {shlex.quote(package)} >/dev/null 2>&1; rm -f {marker}", 15)
     if cleanup and installed_by_us:
@@ -793,16 +900,21 @@ def build_scorecard(
                 "visual_screens": (r.get("steps") or {}).get("explore", {}).get("visual_screens"),
                 "view_screens": (r.get("steps") or {}).get("explore", {}).get("view_screens"),
                 "return_ok": (r.get("steps") or {}).get("return", {}).get("ok"),
+                "back_ok": (r.get("steps") or {}).get("back", {}).get("ok"),
+                "kill_restore_ok": (r.get("steps") or {}).get("kill_restore", {}).get("ok"),
                 "hidden_cpu_pct": (r.get("steps") or {}).get("return", {}).get("hidden_cpu_pct"),
+                "attribution": (r.get("attribution") or {}).get("kind", "none"),
                 "crashes": len(r.get("crashes") or ()),
             }
         )
 
+    attributions = Counter(row["attribution"] for row in rows if row["attribution"] != "none")
     return {
         "generated_at": utc_now(),
         "total_apps": len(rows),
         "populated_clusters": gate_doc.get("populated_cluster_count", len(by_cluster)),
         "grades": {g: grades[g] for g in GRADE_ORDER if grades[g]},
+        "attributions": dict(sorted(attributions.items())),
         "deltas": dict(sorted(deltas.items())),
         "by_gpu": {gpu: dict(sorted(cnt.items())) for gpu, cnt in sorted(by_gpu.items())},
         "by_tier": {t: dict(sorted(cnt.items())) for t, cnt in sorted(by_tier.items())},
@@ -904,6 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output directory for journeys & scorecard")
     parser.add_argument("--staging-dir", type=Path, help="Optional host staging directory for split extraction (WSL-friendly)")
     parser.add_argument("--seconds", type=int, default=35, help="Interactive explore duration per app in seconds")
+    parser.add_argument("--tiers", help="Optional comma-separated tier numbers to filter (e.g. 1,2)")
+    parser.add_argument("--lifecycle-kill-restore", action="store_true", help="Include H3 kill/restore lifecycle check")
     parser.add_argument("--limit", type=int, help="Optional limit on number of apps from the gate manifest")
     parser.add_argument("--android-oracle", type=Path, help="Optional JSON mapping package -> Android reference grade")
     parser.add_argument("--cleanup", action="store_true", help="Uninstall apps installed by this run afterward")
@@ -911,6 +1025,9 @@ def main(argv: list[str] | None = None) -> int:
 
     gate_doc = json.loads(args.gate.read_text(encoding="utf-8"))
     apps = list(gate_doc.get("apps") or [])
+    if args.tiers:
+        wanted = {int(t.strip()) for t in args.tiers.split(",") if t.strip().isdigit()}
+        apps = [a for a in apps if a.get("tier") in wanted]
     if args.limit is not None:
         apps = apps[: args.limit]
     devices = [parse_device_spec(s) for s in args.devices.split(",") if s.strip()]
@@ -937,6 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
                 staging,
                 seconds=args.seconds,
                 cleanup=args.cleanup,
+                lifecycle_kill_restore=args.lifecycle_kill_restore,
             )
             print(
                 f"[{dev['label']}] {app['package']}: {res['grade']} ({res.get('why', '')}) "

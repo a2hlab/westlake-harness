@@ -109,6 +109,33 @@ class L3FastGateTest(unittest.TestCase):
         self.assertEqual(l3.compute_delta("fails", "fails"), "both-fail")
         self.assertEqual(l3.compute_delta("works", None), "no-oracle")
 
+    def test_attribute_failure_buckets(self) -> None:
+        self.assertEqual(l3.attribute_failure("works", "")[0], "none")
+        self.assertEqual(l3.attribute_failure("login-gated", "stops at Sign in", login_gate=["Sign in"])[0], "human_step")
+        self.assertEqual(
+            l3.attribute_failure("degraded", "error dialog", texts=["This app is not available in your country"])[0],
+            "region",
+        )
+        self.assertEqual(
+            l3.attribute_failure("fails", "Play Integrity verdict failed", texts=["Device is not certified"])[0],
+            "policy",
+        )
+        self.assertEqual(
+            l3.attribute_failure("fails", "native crash", crashes=["cppcrash-1: SIGSEGV"])[0],
+            "gap",
+        )
+
+    def test_bisect_gate_locates_exact_first_bad(self) -> None:
+        import bisect_gate as bg
+
+        commits = [f"c{i}" for i in range(10)]
+        # c0..c5 pass, c6..c9 fail
+        res = bg.bisect_sequence(commits, lambda c: (int(c[1:]) < 6, f"checked {c}"), verify_endpoints=True)
+        self.assertEqual(res["status"], "located")
+        self.assertEqual(res["last_good"], "c5")
+        self.assertEqual(res["first_bad"], "c6")
+        self.assertLessEqual(res["probes_run"], 6)
+
     def test_build_scorecard_and_markdown(self) -> None:
         results = [
             {

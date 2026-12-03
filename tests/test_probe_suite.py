@@ -128,6 +128,13 @@ class ProbeSuite(unittest.TestCase):
             "fail",
         )
 
+    def test_bms_helpers_extract_package_and_main_element(self) -> None:
+        probes_root = Path(__file__).parents[1] / "probes"
+        self.assertEqual(run_suite.apk_package_name(probes_root / "bionic-conformance"), "org.westlake.probe.bionic")
+        self.assertEqual(run_suite.apk_package_name(probes_root / "security-isolation"), "org.westlake.probe.security")
+        sample_dump = '{"hapModuleInfos":[{"mainElementName":"org.westlake.probe.bionic.MainActivity"}]}'
+        self.assertEqual(run_suite.parse_main_element_name(sample_dump), "org.westlake.probe.bionic.MainActivity")
+
 
 if __name__ == "__main__":
     unittest.main()

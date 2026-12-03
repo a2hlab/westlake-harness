@@ -295,6 +295,18 @@ def parser() -> argparse.ArgumentParser:
     sc.add_argument("--baseline", type=Path, help="prior release-scorecard.json for regression gating")
     sc.add_argument("--fail-on-regression", action="store_true", help="exit 1 if regression gate fails")
     sc.add_argument("--out", required=True, type=Path, help="output directory")
+
+    abig = commands.add_parser(
+        "abi-gate",
+        help="ADR-0010 L1.1 NDK .map.txt export gate & Bionic-vs-OH-musl dual-header ABI parity matrix",
+    )
+    abig.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir")
+    abig.add_argument("--map-txt", action="append", default=[], help="libname.so=/path/to/file.map.txt (repeatable)")
+    abig.add_argument("--api-level", type=int, default=33, help="target Android API level")
+    abig.add_argument("--bionic-clang", type=Path, help="aarch64-linux-android*-clang path")
+    abig.add_argument("--musl-root", type=Path, help="OpenHarmony musl source tree")
+    abig.add_argument("--provider-dir", action="append", type=Path, default=[], help="board/runtime .so dir(s)")
+    abig.add_argument("--out", required=True, type=Path, help="output directory")
     return root
 
 
@@ -357,6 +369,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.fail_on_regression:
             cli_args.append("--fail-on-regression")
         return scorecard_main(cli_args)
+    if args.command == "abi-gate":
+        from .abi_gate import main as abi_main
+
+        cli_args = ["--api-level", str(args.api_level), "--out", str(args.out)]
+        if args.ndk_api_dir:
+            cli_args += ["--ndk-api-dir", str(args.ndk_api_dir)]
+        for item in args.map_txt:
+            cli_args += ["--map-txt", item]
+        if args.bionic_clang:
+            cli_args += ["--bionic-clang", str(args.bionic_clang)]
+        if args.musl_root:
+            cli_args += ["--musl-root", str(args.musl_root)]
+        for p in args.provider_dir:
+            cli_args += ["--provider-dir", str(p)]
+        return abi_main(cli_args)
     if args.command == "trace-framework-check":
         import pickle
 
