@@ -1158,9 +1158,24 @@ def run_oh_native_journey(
                 if restored_pid is not None:
                     break
             r_shot = app_out / "restore.jpeg"
-            if board.screenshot(r_shot, safe_tag):
-                shots_captured += 1
-            r_flat = flat(r_shot)
+            r_flat: bool | None = None
+            if restored_pid is not None:
+                # Allow initial frame to render past blank splash (parity with launch settle)
+                time.sleep(4.0)
+                for _attempt in range(3):
+                    if board.screenshot(r_shot, safe_tag):
+                        shots_captured += 1
+                    r_flat = flat(r_shot)
+                    if r_flat is False:
+                        break
+                    if board.pid_of(package) is None:
+                        restored_pid = None
+                        break
+                    time.sleep(2.5)
+            else:
+                if board.screenshot(r_shot, safe_tag):
+                    shots_captured += 1
+                r_flat = flat(r_shot)
             kill_restore_ok = (restored_pid is not None and r_flat is not True)
             result["steps"]["kill_restore"] = {
                 "ok": kill_restore_ok,
