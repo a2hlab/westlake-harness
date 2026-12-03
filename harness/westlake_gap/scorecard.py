@@ -692,7 +692,7 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         f"- **Runtime commit:** `{meta['runtime_commit']}`",
         f"- **Generated:** `{meta['generated_at']}`",
         f"- **Claim scope:** {meta['claim_scope']}",
-        f"- **Android 15 oracle:** `{meta.get('oracle_status', 'no-oracle')}`"
+        f"- **Stock Android oracle:** `{meta.get('oracle_status', 'no-oracle')}`"
         + (" (unpaired OH run: failures are NOT attributed as Westlake deltas)" if meta.get("oracle_status") != "paired" else ""),
         f"- **GPU stacks:** {', '.join(f'`{g}`' for g in meta['gpu_stacks']) or 'none'}",
         f"- **Runtime bases observed:** {', '.join(f'`{b}`' for b in meta.get('runtime_bases') or []) or 'unknown'}",
