@@ -70,6 +70,12 @@ Symbol table '.dynsym' contains 4 entries:
         self.assertEqual(owc.detect_gpu_stack("/dev/kgsl-3d0 /vendor/lib64/egl/libEGL_mesa.so"), "mesa-adreno")
         self.assertEqual(owc.detect_gpu_stack(""), "unknown")
 
+    def test_behavioral_contracts_marked_not_implemented_v10_2(self) -> None:
+        self.assertGreaterEqual(len(owc.BEHAVIORAL_WIRE_CONTRACTS), 7)
+        for c in owc.BEHAVIORAL_WIRE_CONTRACTS:
+            self.assertEqual(c["status"], "not_implemented")
+            self.assertTrue(c["name"].startswith("oh:behavior:"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,6 +145,85 @@ class ReleaseScorecardTests(unittest.TestCase):
             ])
             self.assertEqual(rc2, 1)
 
+    def test_v10_11_gate_blocks_security_p0_missing_apps_works_degraded_and_per_device(self) -> None:
+        base = scorecard.build_release_scorecard(
+            release_label="RC-1",
+            runtime_commit="aaa1111",
+            l2_probes=[
+                {
+                    "probe": "compat-contracts",
+                    "device": "OP8T",
+                    "gpu_stack": "mesa-adreno",
+                    "firmware": "OpenHarmony-7.0.0.38",
+                    "contracts": [{"name": "c1", "outcome": "PASS", "detail": "ok"}],
+                },
+                {
+                    "probe": "compat-contracts",
+                    "device": "N30",
+                    "gpu_stack": "mesa-adreno",
+                    "firmware": "OpenHarmony-7.0.0.38",
+                    "contracts": [{"name": "c1", "outcome": "PASS", "detail": "ok"}],
+                },
+            ],
+            l3_scorecards=[self._sample_l3(grade_a="works", grade_b="degraded")],
+        )
+        # No baseline must NOT report gate_passed=True
+        self.assertFalse(base["regression_gate"]["gate_passed"])
+        self.assertEqual(base["regression_gate"]["gate_status"], "no-baseline")
+
+        # 1. Host security P0 fails gate even when journeys are identical
+        p0_doc = scorecard.build_release_scorecard(
+            release_label="RC-p0",
+            runtime_commit="bbb2222",
+            l2_security=[{"device_label": "D600", "firmware": "OpenHarmony-6.1.0.31", "selinux": "Enforcing",
+                          "checks": [{"id": "adr0012:appspawnx", "passed": False, "severity": "p0", "detail": "0777"}]}],
+            l2_probes=base["engineering_health"]["l2_conformance"]["contracts"] and [
+                {"probe": "compat-contracts", "device": "OP8T", "gpu_stack": "mesa-adreno", "firmware": "OpenHarmony-7.0.0.38",
+                 "contracts": [{"name": "c1", "outcome": "PASS", "detail": "ok"}]},
+                {"probe": "compat-contracts", "device": "N30", "gpu_stack": "mesa-adreno", "firmware": "OpenHarmony-7.0.0.38",
+                 "contracts": [{"name": "c1", "outcome": "PASS", "detail": "ok"}]},
+            ],
+            l3_scorecards=[self._sample_l3(grade_a="works", grade_b="degraded")],
+            baseline=base,
+        )
+        self.assertFalse(p0_doc["regression_gate"]["gate_passed"])
+        self.assertEqual(p0_doc["regression_gate"]["security_p0_failures"], 1)
+
+        # 2. works -> degraded fails gate, missing baseline app fails gate, and per-device contract regression is NOT masked
+        reg_doc = scorecard.build_release_scorecard(
+            release_label="RC-reg",
+            runtime_commit="ccc3333",
+            l2_probes=[
+                {"probe": "compat-contracts", "device": "OP8T", "gpu_stack": "mesa-adreno", "firmware": "OpenHarmony-7.0.0.38",
+                 "contracts": [{"name": "c1", "outcome": "PASS", "detail": "ok"}]},
+                {"probe": "compat-contracts", "device": "N30", "gpu_stack": "mesa-adreno", "firmware": "OpenHarmony-7.0.0.38",
+                 "contracts": [{"name": "c1", "outcome": "FAIL", "detail": "crashed"}]},
+            ],
+            l3_scorecards=[{"apps": [self._sample_l3(grade_a="degraded")["apps"][0]]}],  # second app missing
+            baseline=base,
+        )
+        rg = reg_doc["regression_gate"]
+        self.assertFalse(rg["gate_passed"])
+        self.assertEqual(rg["works_downgrade_count"], 1)
+        self.assertEqual(len(rg["missing_baseline_apps"]), 1)
+        self.assertEqual(len(rg["contract_regressions"]), 1)
+        self.assertIn("N30", rg["contract_regressions"][0]["key"])
+
+    def test_v10_5_v10_6_v10_13_no_oracle_l4_not_run_and_serial_sanitization(self) -> None:
+        doc = scorecard.build_release_scorecard(
+            release_label="RC-honest",
+            runtime_commit="ddd4444",
+            l1_corpus={"total_apps": 100, "policy_walls": {"widevine_drm": {"count": 80, "pct": 80.0}}},
+            l1_wire=[{"serial": "deadbeef12345678", "firmware_info": {"model": "D600", "fullname": "OH-6.1"},
+                      "gpu_stack": "mali", "checks": [{"name": "oh:liveness:firmware-identity", "passed": True}]}],
+            l3_scorecards=[self._sample_l3()],
+        )
+        md = scorecard.render_markdown(doc)
+        self.assertIn("[NO ORACLE]", md)
+        self.assertIn("_Not run (L4 requires a per-tier HK1000 sweep", md)
+        self.assertIn("references_widevine_drm", md)
+        self.assertNotIn("deadbeef12345678", md)
+
 
 if __name__ == "__main__":
     unittest.main()

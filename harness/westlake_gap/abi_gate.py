@@ -171,11 +171,16 @@ def parse_map_txt(
     api_level: int = 35,
     include_platform_only: bool = False,
 ) -> dict[str, Any]:
-    """Parse an AOSP `.map.txt` symbol version script for one architecture & API level."""
+    """Parse an AOSP `.map.txt` symbol version script for one architecture & API level.
+
+    Also records symbols introduced above ``api_level`` (e.g. ``LIBC_36`` /
+    ``LIBC_37``) under ``future_versions`` for ADR-0013 upgrade tracking.
+    """
     current_version: str | None = None
     in_global = False
     versions: dict[str, list[dict[str, Any]]] = defaultdict(list)
     symbol_versions: dict[str, str] = {}
+    future_versions: dict[str, list[str]] = defaultdict(list)
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -232,6 +237,7 @@ def parse_map_txt(
                         intro = int(val)
                     break
         if intro is not None and intro > api_level:
+            future_versions[current_version].append(sym)
             continue
 
         entry = {
@@ -249,16 +255,23 @@ def parse_map_txt(
         "symbol_count": len(symbol_versions),
         "versions": {v: items for v, items in sorted(versions.items())},
         "symbol_versions": symbol_versions,
+        "future_versions": {v: sorted(syms) for v, syms in sorted(future_versions.items())},
     }
 
 
 def generate_ndk_export_gate(
     ndk_api_dir: Path,
     map_files: dict[str, Path] | None = None,
-    api_level: int = 33,
+    api_level: int = 35,
 ) -> dict[str, Any]:
-    """Generate the versioned public NDK export gate from NDK stubs + optional AOSP `.map.txt`."""
+    """Generate the versioned public NDK reference catalog from NDK stubs + optional AOSP `.map.txt`.
+
+    NOTE (ADR-0010 Review V10-3): this builds the *reference* symbol catalog
+    only. Call ``evaluate_export_gate()`` against deployed runtime/shim libraries
+    or ``nm -D`` manifests to evaluate whether a runtime satisfies it.
+    """
     libraries: dict[str, dict[str, Any]] = {}
+    future_version_counts: dict[str, int] = defaultdict(int)
     for so_path in sorted(ndk_api_dir.glob("*.so")):
         data = so_path.read_bytes()
         exports = ndk.elf_exports(data)
@@ -276,6 +289,8 @@ def generate_ndk_export_gate(
     for lib_name, map_path in sorted((map_files or {}).items()):
         parsed = parse_map_txt(map_path.read_text(encoding="utf-8", errors="ignore"),
                                arch="arm64", api_level=api_level)
+        for fver, fsyms in parsed.get("future_versions", {}).items():
+            future_version_counts[fver] += len(fsyms)
         existing = libraries.get(lib_name)
         if existing:
             merged_syms = sorted(set(existing["symbols"]) | set(parsed["symbol_versions"].keys()))
@@ -298,31 +313,81 @@ def generate_ndk_export_gate(
                 "versions": parsed["symbol_versions"],
             }
 
-    core_present = [lib for lib in ADR0010_CORE_NDK_LIBS if lib in libraries]
-    core_missing = [lib for lib in ADR0010_CORE_NDK_LIBS if lib not in libraries]
+    ref_present = [lib for lib in ADR0010_CORE_NDK_LIBS if lib in libraries]
+    ref_missing = [lib for lib in ADR0010_CORE_NDK_LIBS if lib not in libraries]
     return {
-        "schema": "westlake.ndk_export_gate.v1",
+        "schema": "westlake.ndk_export_gate.v2",
         "api_level": api_level,
         "library_count": len(libraries),
         "total_symbols": sum(v["symbol_count"] for v in libraries.values()),
-        "core_libraries_present": core_present,
-        "core_libraries_missing": core_missing,
+        "reference_core_libraries_present": ref_present,
+        "reference_core_libraries_missing": ref_missing,
+        "future_version_counts": dict(sorted(future_version_counts.items())),
         "libraries": libraries,
+        "evaluation": {
+            "status": "not_evaluated",
+            "gate_passed": False,
+            "note": "reference catalog only; pass --provider-dir or --deployed-manifest to evaluate runtime exports",
+        },
     }
 
 
-def evaluate_export_gate(gate: dict[str, Any], provider_dirs: list[Path]) -> dict[str, Any]:
-    """Measure how completely board/runtime `.so` directories satisfy the generated NDK export gate."""
+def _load_deployed_manifest_exports(manifest_path: Path) -> dict[str, set[str]]:
+    """Load exported symbol sets from an OH firmware ABI manifest or nm -D JSON."""
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    out: dict[str, set[str]] = {}
+    if isinstance(raw.get("firmware"), dict):
+        src = raw["firmware"]
+    elif isinstance(raw.get("libraries"), dict):
+        src = raw["libraries"]
+    elif isinstance(raw.get("exports"), dict):
+        src = raw["exports"]
+    else:
+        src = raw
+    for lib_name, entry in src.items():
+        if not isinstance(lib_name, str) or not lib_name.endswith(".so"):
+            continue
+        if isinstance(entry, list):
+            syms = {str(s).split("@", 1)[0] for s in entry if s}
+        elif isinstance(entry, dict):
+            raw_syms = entry.get("exports") or entry.get("symbols") or []
+            syms = {str(s).split("@", 1)[0] for s in raw_syms if s}
+        else:
+            continue
+        if syms:
+            out.setdefault(lib_name, set()).update(syms)
+    return out
+
+
+def evaluate_export_gate(
+    gate: dict[str, Any],
+    provider_dirs: list[Path] | None = None,
+    *,
+    deployed_manifests: list[Path] | None = None,
+    baseline_eval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare the NDK reference catalog against actual deployed runtime/shim libraries or nm -D manifests."""
     available: dict[str, dict[str, Any]] = {}
-    for directory in provider_dirs:
+    sources_used: list[str] = []
+
+    for directory in provider_dirs or []:
         if not directory.is_dir():
             continue
+        sources_used.append(f"dir:{directory.name}")
         for name, info in ndk.library_exports(directory).items():
             if ndk.is_variant(name):
                 continue
             cur = available.setdefault(name, {"exports": set(), "versions": {}})
             cur["exports"] |= info["exports"]
             cur["versions"].update(info["versions"])
+
+    for mpath in deployed_manifests or []:
+        if not mpath.is_file():
+            continue
+        sources_used.append(f"manifest:{mpath.name}")
+        for name, syms in _load_deployed_manifest_exports(mpath).items():
+            cur = available.setdefault(name, {"exports": set(), "versions": {}})
+            cur["exports"] |= syms
 
     all_exports: set[str] = set()
     for info in available.values():
@@ -331,6 +396,7 @@ def evaluate_export_gate(gate: dict[str, Any], provider_dirs: list[Path]) -> dic
     per_lib: dict[str, Any] = {}
     total_req = 0
     total_cov = 0
+    missing_all: dict[str, list[str]] = {}
     for lib_name, spec in sorted(gate["libraries"].items()):
         req_syms = set(spec["symbols"])
         lib_syms = available.get(lib_name, {}).get("exports", set())
@@ -339,6 +405,8 @@ def evaluate_export_gate(gate: dict[str, Any], provider_dirs: list[Path]) -> dic
         missing = sorted(req_syms - global_hit)
         total_req += len(req_syms)
         total_cov += len(global_hit)
+        if missing:
+            missing_all[lib_name] = missing
         per_lib[lib_name] = {
             "required": len(req_syms),
             "direct_covered": len(direct_hit),
@@ -346,11 +414,43 @@ def evaluate_export_gate(gate: dict[str, Any], provider_dirs: list[Path]) -> dic
             "missing_count": len(missing),
             "coverage_pct": round(100.0 * len(global_hit) / len(req_syms), 1) if req_syms else 100.0,
             "sample_missing": missing[:15],
+            "missing_symbols": missing,
         }
+
+    deployed_core_present = [
+        lib for lib in ADR0010_CORE_NDK_LIBS
+        if lib in per_lib and per_lib[lib]["any_lib_covered"] > 0
+    ]
+    deployed_core_missing = [
+        lib for lib in ADR0010_CORE_NDK_LIBS
+        if lib not in deployed_core_present
+    ]
+    missing_total = total_req - total_cov
+
+    new_missing: list[str] = []
+    if baseline_eval and isinstance(baseline_eval.get("per_library"), dict):
+        base_per_lib = baseline_eval["per_library"]
+        for lib_name, cur_missing in missing_all.items():
+            prev_info = base_per_lib.get(lib_name) or {}
+            prev_missing = set(prev_info.get("missing_symbols") or prev_info.get("sample_missing") or [])
+            for sym in cur_missing:
+                if sym not in prev_missing:
+                    new_missing.append(f"{lib_name}:{sym}")
+
+    gate_passed = (len(new_missing) == 0) if baseline_eval else (missing_total == 0 and total_req > 0)
     return {
+        "status": "evaluated",
+        "sources": sources_used,
+        "deployed_library_count": len(available),
+        "deployed_core_libraries_present": deployed_core_present,
+        "deployed_core_libraries_missing": deployed_core_missing,
         "total_required": total_req,
         "total_covered": total_cov,
-        "coverage_pct": round(100.0 * total_cov / total_req, 1) if total_req else 100.0,
+        "missing_symbols_total": missing_total,
+        "coverage_pct": round(100.0 * total_cov / total_req, 1) if total_req else 0.0,
+        "baseline_compared": bool(baseline_eval),
+        "new_missing_symbols": sorted(new_missing),
+        "gate_passed": gate_passed,
         "per_library": per_lib,
     }
 
@@ -523,6 +623,125 @@ def probe_dual_header_parity(
     }
 
 
+def audit_divergence_translations(
+    parity: dict[str, Any],
+    *,
+    shim_sources: list[Path] | None = None,
+    translation_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Audit each Bionic-vs-OH-musl divergence against shim translation sites & tests (ADR-0011 Review V11-4).
+
+    Every divergence row receives a ``translation_site``, ``test``, and
+    ``status`` (``translated`` or ``untranslated``). Any untranslated
+    divergence fails ``gate_passed``.
+    """
+    src_blobs: list[tuple[str, str]] = []
+    for sp in shim_sources or []:
+        if sp.is_file():
+            src_blobs.append((sp.name, sp.read_text(encoding="utf-8", errors="ignore")))
+
+    def find_symbol(pattern: str) -> str | None:
+        rx = re.compile(pattern)
+        for fname, txt in src_blobs:
+            m = rx.search(txt)
+            if m:
+                lineno = txt[: m.start()].count("\n") + 1
+                return f"{fname}:{lineno}"
+        return None
+
+    manual = translation_map or {}
+    rows: list[dict[str, Any]] = []
+    for d in parity.get("divergences") or []:
+        cat = str(d.get("category") or "")
+        name = str(d.get("name") or "")
+        bval = d.get("bionic")
+        mval = d.get("musl")
+
+        override = manual.get(name) or manual.get(f"{cat}:{name}")
+        if override:
+            site = str(override.get("translation_site") or "")
+            test = str(override.get("test") or "")
+            status = str(override.get("status") or ("translated" if site else "untranslated"))
+            note = str(override.get("note") or "")
+        elif not src_blobs:
+            site = ""
+            test = ""
+            status = "untranslated"
+            note = "no --shim-source or --translation-map supplied"
+        elif cat == "sysconf":
+            site = find_symbol(r"\blong\s+sysconf\s*\(") or ""
+            test = "probes/bionic-conformance (bionic:sysconf-and-pathconf)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "sysconf constant translation table" if site else "missing sysconf wrapper"
+        elif cat == "pathconf":
+            site = find_symbol(r"\blong\s+f?pathconf\s*\(") or ""
+            test = "probes/bionic-conformance (bionic:sysconf-and-pathconf)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "pathconf/fpathconf wrapper" if site else "missing pathconf/fpathconf wrapper"
+        elif cat == "confstr":
+            site = find_symbol(r"\bsize_t\s+confstr\s*\(") or ""
+            test = "probes/bionic-conformance (bionic:sysconf-and-pathconf)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "confstr wrapper" if site else "no confstr wrapper in shim"
+        elif cat == "netdb" and name == "AI_NUMERICSERV":
+            ga_site = find_symbol(r"\bint\s+getaddrinfo\s*\(")
+            flag_site = find_symbol(r"AI_NUMERICSERV|0x0*400\b|1024") if ga_site else None
+            site = flag_site or ""
+            test = "probes/bionic-conformance (bionic:addrinfo-and-netdb)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "hints->ai_flags AI_NUMERICSERV translation" if site else "getaddrinfo wrapper does not translate AI_NUMERICSERV (8 vs 1024)"
+        elif cat == "netdb" and name.startswith("EAI_"):
+            gai_str = find_symbol(r"\bconst\s+char\s*\*\s*gai_strerror\s*\(")
+            gni = find_symbol(r"\bint\s+getnameinfo\s*\(")
+            if gai_str and gni:
+                site = f"{gai_str}, {gni}"
+                test = "probes/bionic-conformance (bionic:addrinfo-and-netdb)"
+                status = "translated"
+                note = "gai_strerror + getnameinfo EAI_* translation"
+            else:
+                missing_fns = [fn for fn, hit in (("gai_strerror", gai_str), ("getnameinfo", gni)) if not hit]
+                site = ""
+                test = ""
+                status = "untranslated"
+                note = f"missing wrapper(s): {', '.join(missing_fns)}"
+        elif cat == "layout" and "addrinfo" in name:
+            site = find_symbol(r"\bint\s+getaddrinfo\s*\(|bionic_addrinfo|copy_addrinfo") or ""
+            test = "probes/bionic-conformance (bionic:addrinfo-and-netdb)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "getaddrinfo/freeaddrinfo addrinfo field-swap wrapper" if site else "missing getaddrinfo wrapper"
+        elif cat == "layout" and ("sigset_t" in name or "sigaction" in name):
+            site = find_symbol(r"\bint\s+sigaction\s*\(") or ""
+            test = "probes/bionic-conformance (bionic:sigset-and-sigaction)" if site else ""
+            status = "translated" if site else "untranslated"
+            note = "sigaction/sigset translation wrapper" if site else "missing sigaction wrapper"
+        else:
+            site = ""
+            test = ""
+            status = "untranslated"
+            note = "no shim translation registered"
+
+        rows.append({
+            "category": cat,
+            "name": name,
+            "bionic": bval,
+            "musl": mval,
+            "status": status,
+            "translation_site": site or "-",
+            "test": test or "-",
+            "note": note,
+        })
+
+    untranslated = [r for r in rows if r["status"] != "translated"]
+    return {
+        "total_divergences": len(rows),
+        "translated_count": len(rows) - len(untranslated),
+        "untranslated_count": len(untranslated),
+        "gate_passed": len(untranslated) == 0,
+        "untranslated_names": [r["name"] for r in untranslated],
+        "rows": rows,
+    }
+
+
 def render_parity_markdown(parity: dict[str, Any], gate: dict[str, Any] | None = None) -> str:
     lines = [
         "# ADR-0010 / ADR-0011 Layer 1 Build-Time ABI Gate",
@@ -530,19 +749,43 @@ def render_parity_markdown(parity: dict[str, Any], gate: dict[str, Any] | None =
         f"- **Architecture:** `{parity['arch']}`",
         f"- **Dual-header checks:** **{parity['total_checks']}** "
         f"(**{parity['matched']}** exact matches, **{parity['diverged']}** Bionic-vs-OH-musl divergences requiring shim translation)",
+    ]
+    ta = parity.get("translation_audit")
+    if ta:
+        verdict = "PASS" if ta["gate_passed"] else "FAIL"
+        lines.append(
+            f"- **Shim translation audit (V11-4):** **{verdict}** — "
+            f"**{ta['translated_count']}/{ta['total_divergences']}** translated, "
+            f"**{ta['untranslated_count']}** untranslated"
+        )
+    lines.extend([
         "",
         "## Dual-Header Parity Summary (Bionic vs. OH musl)",
         "",
         "| Category | Matched | Diverged |",
         "|---|---:|---:|",
-    ]
+    ])
     for cat, counts in parity["by_category"].items():
         lines.append(f"| `{cat}` | {counts['matched']} | {counts['diverged']} |")
 
-    if parity["divergences"]:
+    if ta and ta.get("rows"):
         lines.extend([
             "",
-            "## Measured Bionic-vs-OH-musl Divergences (Must Be Translated by Shim)",
+            "## Measured Bionic-vs-OH-musl Divergences & Shim Translation Audit",
+            "",
+            "| Category | Constant / Struct Field | AOSP Bionic | OH musl | Status | Translation Site | Test | Note |",
+            "|---|---|---:|---:|---|---|---|---|",
+        ])
+        for r in ta["rows"]:
+            st = "**UNTRANSLATED**" if r["status"] != "translated" else "translated"
+            lines.append(
+                f"| `{r['category']}` | `{r['name']}` | `{r['bionic']}` | `{r['musl']}` | "
+                f"{st} | `{r['translation_site']}` | `{r['test']}` | {r['note']} |"
+            )
+    elif parity["divergences"]:
+        lines.extend([
+            "",
+            "## Measured Bionic-vs-OH-musl Divergences (Translation Audit Not Run)",
             "",
             "| Category | Constant / Struct Field | AOSP Bionic | OH musl |",
             "|---|---|---:|---:|",
@@ -551,30 +794,74 @@ def render_parity_markdown(parity: dict[str, Any], gate: dict[str, Any] | None =
             lines.append(f"| `{d['category']}` | `{d['name']}` | `{d['bionic']}` | `{d['musl']}` |")
 
     if gate:
+        ref_present = gate.get("reference_core_libraries_present", gate.get("core_libraries_present", []))
+        ref_missing = gate.get("reference_core_libraries_missing", gate.get("core_libraries_missing", []))
         lines.extend([
             "",
             "## Public NDK Export Gate",
             "",
-            f"- **API Level:** {gate['api_level']} · **Libraries:** {gate['library_count']} · **Total public symbols:** {gate['total_symbols']}",
-            f"- **ADR-0010 core libraries present:** {len(gate['core_libraries_present'])}/{len(ADR0010_CORE_NDK_LIBS)} "
-            f"(missing: {', '.join(gate['core_libraries_missing']) or 'none'})",
+            f"- **Target API Level:** {gate['api_level']} · **Reference libraries:** {gate['library_count']} · **Reference public symbols:** {gate['total_symbols']}",
+            f"- **Reference catalog core libraries:** {len(ref_present)}/{len(ADR0010_CORE_NDK_LIBS)} "
+            f"(missing from reference: {', '.join(ref_missing) or 'none'})",
         ])
+        fvers = gate.get("future_version_counts") or {}
+        if fvers:
+            lines.append(
+                "- **Tracked post-API version tags (ADR-0013):** "
+                + ", ".join(f"`{k}`={v}" for k, v in sorted(fvers.items()))
+            )
+        ev = gate.get("evaluation") or {}
+        if ev.get("status") == "evaluated":
+            ev_verdict = "PASS" if ev.get("gate_passed") else "FAIL"
+            lines.extend([
+                f"- **Deployed runtime/shim evaluation:** **{ev_verdict}** "
+                f"(sources: {', '.join(ev.get('sources') or []) or 'none'})",
+                f"- **Deployed symbol coverage:** **{ev['total_covered']}/{ev['total_required']}** "
+                f"({ev['coverage_pct']}%) · **Missing symbols:** {ev['missing_symbols_total']} · "
+                f"**Deployed core libs covered:** {len(ev['deployed_core_libraries_present'])}/{len(ADR0010_CORE_NDK_LIBS)} "
+                f"(missing: {', '.join(ev['deployed_core_libraries_missing']) or 'none'})",
+            ])
+            if ev.get("baseline_compared"):
+                lines.append(f"- **New missing symbols vs baseline:** {len(ev.get('new_missing_symbols') or [])}")
+            lines.extend([
+                "",
+                "| Library | Required | Direct | Any-Lib Covered | Missing | Coverage | Sample Missing |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ])
+            for lib_name, info in sorted((ev.get("per_library") or {}).items()):
+                sample = ", ".join(f"`{s}`" for s in info.get("sample_missing", [])[:5]) or "-"
+                lines.append(
+                    f"| `{lib_name}` | {info['required']} | {info['direct_covered']} | "
+                    f"{info['any_lib_covered']} | {info['missing_count']} | {info['coverage_pct']}% | {sample} |"
+                )
+        else:
+            lines.append(
+                "- **Deployed runtime/shim evaluation:** **NOT EVALUATED** "
+                "(reference catalog only — pass `--provider-dir` or `--deployed-manifest` to diff against deployed libraries)"
+            )
     lines.append("")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ADR-0010 L1.1 NDK export gate & Bionic-vs-musl dual-header ABI parity.")
-    ap.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir (e.g. .../aarch64-linux-android/33).")
+    ap.add_argument("--ndk-api-dir", type=Path, help="NDK sysroot arm64 API dir (e.g. .../aarch64-linux-android/35).")
     ap.add_argument("--map-txt", action="append", default=[], help="Optional `libname.so=/path/to/lib.map.txt` (repeatable).")
-    ap.add_argument("--api-level", type=int, default=33, help="Target Android API level for .map.txt filtering.")
+    ap.add_argument("--api-level", type=int, default=35, help="Target Android API level for .map.txt filtering (default: 35 / AOSP 15).")
     ap.add_argument("--bionic-clang", type=Path, help="Path to aarch64-linux-android*-clang.")
     ap.add_argument("--musl-root", type=Path, help="Path to OpenHarmony musl source tree (with include/ & arch/aarch64/).")
-    ap.add_argument("--provider-dir", action="append", type=Path, default=[], help="Optional board/runtime .so dir(s) to check against gate.")
+    ap.add_argument("--provider-dir", action="append", type=Path, default=[], help="Deployed runtime/shim .so dir(s) to diff against gate.")
+    ap.add_argument("--deployed-manifest", action="append", type=Path, default=[], help="Deployed nm -D / firmware ABI JSON manifest(s) to diff against gate.")
+    ap.add_argument("--baseline-eval", type=Path, help="Optional prior ndk-export-gate.json to fail only on newly missing symbols.")
+    ap.add_argument("--shim-source", action="append", type=Path, default=[], help="Shim C/C++ source file(s) to audit divergence translation coverage (V11-4).")
+    ap.add_argument("--translation-map", type=Path, help="Optional JSON mapping divergent symbol/field -> {translation_site, test, status}.")
+    ap.add_argument("--fail-on-missing-symbols", action="store_true", help="Exit 1 if deployed export evaluation fails.")
+    ap.add_argument("--fail-on-untranslated", action="store_true", help="Exit 1 if any Bionic-vs-musl divergence is untranslated.")
     ap.add_argument("--out", required=True, type=Path, help="Output directory.")
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
+    rc = 0
     gate: dict[str, Any] | None = None
     if args.ndk_api_dir:
         maps: dict[str, Path] = {}
@@ -583,21 +870,49 @@ def main(argv: list[str] | None = None) -> int:
                 k, v = spec.split("=", 1)
                 maps[k.strip()] = Path(v.strip())
         gate = generate_ndk_export_gate(args.ndk_api_dir, map_files=maps, api_level=args.api_level)
-        if args.provider_dir:
-            gate["evaluation"] = evaluate_export_gate(gate, args.provider_dir)
+        if args.provider_dir or args.deployed_manifest:
+            base_eval = None
+            if args.baseline_eval and args.baseline_eval.is_file():
+                raw_base = json.loads(args.baseline_eval.read_text(encoding="utf-8"))
+                base_eval = raw_base.get("evaluation", raw_base)
+            gate["evaluation"] = evaluate_export_gate(
+                gate,
+                args.provider_dir,
+                deployed_manifests=args.deployed_manifest,
+                baseline_eval=base_eval,
+            )
+            if args.fail_on_missing_symbols and not gate["evaluation"]["gate_passed"]:
+                rc = 1
+        elif args.fail_on_missing_symbols:
+            rc = 1
         (args.out / "ndk-export-gate.json").write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
-        print(f"ndk-export-gate: {gate['library_count']} libs, {gate['total_symbols']} symbols -> {args.out / 'ndk-export-gate.json'}")
+        ev = gate["evaluation"]
+        print(
+            f"ndk-export-gate: api={gate['api_level']} ref_libs={gate['library_count']} "
+            f"ref_syms={gate['total_symbols']} eval={ev['status']} -> {args.out / 'ndk-export-gate.json'}"
+        )
 
     parity: dict[str, Any] | None = None
     if args.bionic_clang and args.musl_root:
         parity = probe_dual_header_parity(args.bionic_clang, args.musl_root)
+        tmap = json.loads(args.translation_map.read_text(encoding="utf-8")) if args.translation_map else None
+        if args.shim_source or tmap is not None:
+            parity["translation_audit"] = audit_divergence_translations(
+                parity,
+                shim_sources=args.shim_source,
+                translation_map=tmap,
+            )
+            if args.fail_on_untranslated and not parity["translation_audit"]["gate_passed"]:
+                rc = 1
+        elif args.fail_on_untranslated:
+            rc = 1
         (args.out / "dual-header-parity.json").write_text(json.dumps(parity, indent=2) + "\n", encoding="utf-8")
         (args.out / "ABI-GATE.md").write_text(render_parity_markdown(parity, gate), encoding="utf-8")
         print(
             f"dual-header-parity: {parity['matched']}/{parity['total_checks']} matched, "
             f"{parity['diverged']} divergences -> {args.out / 'ABI-GATE.md'}"
         )
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

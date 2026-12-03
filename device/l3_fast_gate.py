@@ -73,7 +73,13 @@ FORENSICS_HILOG_RE = (
     "FATAL EXCEPTION|FATAL:|NativeWindowRequestBuffer.*ret:|SIGSEGV|SIGABRT|JNI DETECTED ERROR"
 )
 
-GRADE_ORDER = ("works", "login-gated", "degraded", "fails", "install-failed")
+GRADE_ORDER = ("works", "login-gated", "degraded", "fails", "install-failed", "invalid")
+
+ANDROID_VT_RE = re.compile(
+    r'VT\s+(\S+) id=(\S+) rect=\[(-?\d+),(-?\d+) (\d+)x(\d+)\] c=(\d) en=(\d) .*?itm=\d+ (?:"(.*?)"(?=\s|$))?'
+)
+OH_CHROME_TYPES = {"StatusBar", "NavigationBar", "SystemUI"}
+OH_CHROME_TEXT_RE = re.compile(r"^\d{1,2}:\d{2}$|^(5G|4G|LTE|Wi-?Fi|\d{1,3}%)$", re.I)
 
 
 def utc_now() -> str:
@@ -117,6 +123,44 @@ def select_install_splits(apk_names: list[str]) -> list[str]:
             continue
         selected.append(name)
     return selected
+
+
+def parse_android_vt_lines(text: str) -> list[View]:
+    """Parse Westlake runtime Android view-tree dump lines (`VT ...`) matching `device/explore.py`."""
+    blocks = [b for b in text.split("VT ==== root[")[1:]] or [text]
+    roots: list[list[View]] = []
+    for block in blocks:
+        views: list[View] = []
+        for m in ANDROID_VT_RE.finditer(block):
+            cls, vid, x, y, w, h, c, en, txt = m.groups()
+            wi, hi = int(w), int(h)
+            if wi > 4 and hi > 4:
+                views.append(View(cls, vid, int(x), int(y), wi, hi, c == "1" and en == "1", (txt or "").strip()))
+        if views:
+            roots.append(views)
+    tappable = [r for r in roots if any(v.clickable for v in r)]
+    if tappable:
+        return tappable[-1]
+    return roots[-1] if roots else []
+
+
+def filter_oh_chrome_views(views: list[View], screen_h: int = 2400) -> list[View]:
+    """Remove OH system status-bar / empty root-container nodes from `uitest dumpLayout`.
+
+    Prevents an Android-blind `uitest` dump (returning only OH status-bar clock/battery
+    or a single empty root surface) from inflating `view_screens` (ADR-0010 Review V10-7).
+    """
+    kept: list[View] = []
+    status_bar_y = max(90, int(screen_h * 0.055))
+    for v in views:
+        if v.cls in OH_CHROME_TYPES or v.cls.lower() == "root":
+            continue
+        if v.y + v.h <= status_bar_y and (not v.text or OH_CHROME_TEXT_RE.match(v.text)):
+            continue
+        if not v.text and not v.clickable and v.vid in ("", "-"):
+            continue
+        kept.append(v)
+    return kept
 
 
 def parse_uitest_views(tree: dict[str, Any]) -> list[View]:
@@ -189,6 +233,8 @@ def oh_blind_tap_points(w: int, h: int) -> list[tuple[str, int, int]]:
 
 def compute_delta(oh_grade: str, android_grade: str | None) -> str:
     """Attribute OH grade relative to a stock Android reference oracle."""
+    if oh_grade == "invalid" or android_grade == "invalid":
+        return "invalid"
     if not android_grade:
         return "no-oracle"
     if android_grade in {"fails", "install-failed"} and oh_grade in {"fails", "install-failed"}:
@@ -214,9 +260,11 @@ def attribute_failure(
     login_gate: list[str] | None = None,
     app_meta: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """ADR-0010 H5 failure attribution into: none | human_step | policy | region | gap."""
+    """ADR-0010 H5 failure attribution into: none | invalid | human_step | policy | region | gap."""
     if grade == "works":
         return "none", ""
+    if grade == "invalid":
+        return "invalid", why or "invalid measurement (0 screenshots captured)"
     if grade == "login-gated" or (login_gate and not crashes and not hilog_faults and grade == "degraded"):
         return "human_step", f"login/auth gate ({login_gate[0]})" if login_gate else "human interaction required"
     joined_text = "\n".join((texts or []) + (hilog_faults or []) + [why or ""])
@@ -248,27 +296,37 @@ def grade_journey(
     login_gate: list[str],
     return_ok: bool | None,
     hilog_faults: list[str],
+    kill_restore_ok: bool | None = None,
+    hidden_cpu_pct: float | None = None,
+    hidden_cpu_threshold: float = 25.0,
+    shots_captured: int | None = None,
 ) -> tuple[str, str]:
-    """Deterministic L3 functional grading matching ``device/journey.py`` semantics."""
+    """Deterministic L3 functional grading (ADR-0010 Reviews V10-7 & V10-8)."""
     if not installed:
         return "install-failed", "bundle install failed"
     if not pid:
         return "fails", "no process started"
     if died_at is not None:
-        return "fails", f"process died at {died_at}s"
+        return "fails", f"process died at {died_at}s from launch"
     if crashes:
         return "fails", f"native crash ({crashes[0]})"
+    if shots_captured == 0 or (visual_screens == 0 and first_flat is None):
+        return "invalid", "no screenshots captured (display asleep or snapshot_display failed)"
     if first_flat is True:
         return "fails", "blank first screen"
     effective_screens = max(visual_screens, view_screens)
     if hilog_faults:
         return "degraded", f"hilog tell: {hilog_faults[0]}"
-    if effective_screens < 2 and login_gate and not errors and return_ok is not False:
+    if effective_screens < 2 and login_gate and not errors and return_ok is not False and kill_restore_ok is not False:
         return "login-gated", f"stops at: {login_gate[0]}"
     if errors:
         return "degraded", f"error dialog: {errors[0]}"
     if return_ok is False:
         return "degraded", "did not return to foreground after Home"
+    if kill_restore_ok is False:
+        return "degraded", "kill/restore failed"
+    if hidden_cpu_pct is not None and hidden_cpu_pct > hidden_cpu_threshold:
+        return "degraded", f"hidden CPU high ({hidden_cpu_pct:.1f}% > {hidden_cpu_threshold:.0f}%)"
     if effective_screens < 2:
         return "degraded", "fewer than 2 distinct screens reached"
     return "works", ""
@@ -400,7 +458,10 @@ class HdcBoard:
             "echo MODEL=$(param get const.product.model 2>/dev/null); "
             "echo FW=$(param get const.ohos.fullname 2>/dev/null); "
             "echo API=$(param get const.ohos.apiversion 2>/dev/null); "
-            "echo SIZE=$(hidumper -s RenderService -a screen 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}' | head -n 1)",
+            "echo SIZE=$(hidumper -s RenderService -a screen 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}' | head -n 1); "
+            "if [ -e /system/lib64/libapk_installer.so ]; then echo RUNTIME_BASE=nanhaiplus; "
+            "elif [ -d /data/service/el1/public/appspawnx ] || [ -d /data/westlake ]; then echo RUNTIME_BASE=westlake; "
+            "else echo RUNTIME_BASE=unknown; fi",
             timeout=25,
         )
         info: dict[str, str] = {}
@@ -418,24 +479,57 @@ class HdcBoard:
                 pass
         return info
 
+    def keep_awake(self) -> None:
+        self.shell("power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1", 15)
+
     def screenshot(self, local_target: Path, remote_tag: str) -> bool:
         remote = f"/data/local/tmp/l3_shot_{remote_tag}.jpeg"
-        self.shell(f"power-shell wakeup >/dev/null 2>&1; rm -f {remote}; snapshot_display -f {remote} >/dev/null 2>&1", 35)
+        self.shell(
+            f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; "
+            f"rm -f {remote}; snapshot_display -f {remote} >/dev/null 2>&1",
+            35,
+        )
         ok = self.recv_file(remote, local_target, timeout=45)
         self.shell(f"rm -f {remote}", 15)
         return ok
 
-    def dump_views(self, local_json: Path, remote_tag: str) -> list[View]:
+    def dump_android_views(self, pid: int | None, local_json: Path, remote_tag: str) -> tuple[list[View], str]:
+        """Prefer Westlake's Android view-tree dump (`noice_tap` `'v'`), falling back to filtered OH `uitest`.
+
+        Fixes ADR-0010 Review V10-7: `uitest dumpLayout` cannot see Android views
+        rendered inside a Westlake/OH surface, returning only OH status-bar chrome.
+        """
+        if pid is not None:
+            log = f"/data/service/el1/public/appspawnx/adapter_child_{pid}.stderr"
+            rc_sz, sz_out = self.shell(f"[ -f {log} ] && wc -c < {log}", 15)
+            sz_s = sz_out.strip()
+            if rc_sz == 0 and sz_s.isdigit():
+                start = int(sz_s) + 1
+                mailbox = f"/proc/{pid}/root/data/local/tmp/noice_tap.{pid}"
+                self.shell(f"echo 'v' > {mailbox} 2>/dev/null; echo 'v' > /data/local/tmp/noice_tap 2>/dev/null", 15)
+                time.sleep(1.2)
+                _rc_vt, vt_out = self.shell(f"tail -c +{start} {log} 2>/dev/null | grep 'VT '", 30)
+                if vt_out.strip():
+                    vt_views = parse_android_vt_lines(vt_out)
+                    if vt_views:
+                        return vt_views, "westlake-vt"
+
         remote = f"/data/local/tmp/l3_ui_{remote_tag}.json"
         self.shell(f"rm -f {remote}; uitest dumpLayout -p {remote} >/dev/null 2>&1", 25)
         if not self.recv_file(remote, local_json, timeout=30):
-            return []
+            return [], "oh-uitest-empty"
         self.shell(f"rm -f {remote}", 15)
         try:
             tree = json.loads(local_json.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
-            return []
-        return parse_uitest_views(tree)
+            return [], "oh-uitest-empty"
+        raw_views = parse_uitest_views(tree)
+        filtered = filter_oh_chrome_views(raw_views, self.height)
+        return filtered, ("oh-uitest" if filtered else "oh-uitest-blind")
+
+    def dump_views(self, local_json: Path, remote_tag: str) -> list[View]:
+        views, _src = self.dump_android_views(None, local_json, remote_tag)
+        return views
 
     def tap(self, x: int, y: int) -> None:
         self.shell(f"uinput -T -c {x} {y} >/dev/null 2>&1", 15)
@@ -454,7 +548,25 @@ class HdcBoard:
     def pid_of(self, package: str) -> int | None:
         _rc, out = self.shell(f"pidof {shlex.quote(package)} 2>/dev/null", 15)
         toks = out.split()
-        return int(toks[0]) if toks and toks[0].isdigit() else None
+        if toks and toks[0].isdigit():
+            return int(toks[0])
+        # Fallback for renamed processes (Review V10-9): check `aa dump -a` ability block.
+        _rc2, aa = self.shell(
+            f"aa dump -a 2>/dev/null | grep -A 8 -F {shlex.quote('bundle name [' + package + ']')}",
+            20,
+        )
+        m_pid = re.search(r"\bpid\s*\[?(\d+)\]?", aa, re.I)
+        if m_pid:
+            return int(m_pid.group(1))
+        return None
+
+    def ability_state(self, package: str) -> str:
+        _rc, aa = self.shell(
+            f"aa dump -a 2>/dev/null | grep -A 8 -F {shlex.quote('bundle name [' + package + ']')}",
+            20,
+        )
+        m = re.search(r"state\s+#([A-Z_]+)", aa)
+        return m.group(1) if m else "absent"
 
     def foreground_bundle(self) -> str:
         _rc, out = self.shell('aa dump -a 2>/dev/null | grep -B3 "state #FOREGROUND"', 20)
@@ -571,13 +683,17 @@ def run_oh_native_journey(
 
     apk_path = (apk_dir / app["filename"]) if (apk_dir and app.get("filename")) else None
     installed, installed_by_us, install_detail = _ensure_installed(board, package, apk_path, staging_root)
+    public_device = {k: v for k, v in {**device, **profile}.items() if k != "serial"}
+    install_path = "oh-bms-apk" if installed_by_us else ("preinstalled" if installed else "install-failed")
     result: dict[str, Any] = {
         "package": package,
-        "device": {**device, **profile},
+        "device": public_device,
+        "runtime_base": profile.get("runtime_base") or "unknown",
+        "install_path": install_path,
         "primary_cluster": app.get("primary_cluster"),
         "clusters": app.get("clusters") or [],
         "tier": app.get("tier"),
-        "install": {"ok": installed, "installed_by_us": installed_by_us, "detail": install_detail},
+        "install": {"ok": installed, "installed_by_us": installed_by_us, "path": install_path, "detail": install_detail},
         "steps": {},
         "errors": [],
         "login_gate": [],
@@ -596,11 +712,11 @@ def run_oh_native_journey(
     marker = f"/data/local/tmp/l3_mark_{safe_tag}"
     board.shell(
         f"aa force-stop {shlex.quote(package)} >/dev/null 2>&1; "
-        f"power-shell wakeup >/dev/null 2>&1; touch {marker}",
+        f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; touch {marker}",
         20,
     )
 
-    t0 = time.monotonic()
+    launch_t0 = time.monotonic()
     _rc, start_out = board.shell(f"aa start -b {shlex.quote(package)} -a {shlex.quote(ability)} 2>&1", 25)
     pid: int | None = None
     front = ""
@@ -610,12 +726,14 @@ def run_oh_native_journey(
         front = board.foreground_bundle()
         if pid and front == package:
             break
-    cold_start_s = round(time.monotonic() - t0, 1)
+    cold_start_s = round(time.monotonic() - launch_t0, 1)
+    aa_state = board.ability_state(package)
     rss_kb = board.rss_kb(pid) if pid else None
     result["steps"]["launch"] = {
         "ability": ability,
         "pid": pid,
         "in_front": front == package,
+        "aa_state": aa_state,
         "cold_start_s": cold_start_s,
         "rss_kb": rss_kb,
         "start_out": start_out.strip()[:160],
@@ -626,8 +744,12 @@ def run_oh_native_journey(
     all_texts: list[str] = []
     first_flat: bool | None = None
     died_at: float | None = None
+    died_phase: str | None = None
     return_ok: bool | None = None
+    kill_restore_ok: bool | None = None
     hidden_cpu_pct: float | None = None
+    shots_captured = 0
+    view_source = "none"
     steps_log: list[dict[str, Any]] = []
 
     if pid:
@@ -637,10 +759,16 @@ def run_oh_native_journey(
         first_shot = app_out / "first.jpeg"
         first_views: list[View] = []
         while True:
-            board.screenshot(first_shot, safe_tag)
+            if board.screenshot(first_shot, safe_tag):
+                shots_captured += 1
             first_flat = flat(first_shot)
-            first_views = board.dump_views(app_out / "first_ui.json", safe_tag)
-            if first_flat is False or waited >= 18.0 or board.pid_of(package) is None:
+            cur_pid = board.pid_of(package)
+            first_views, view_source = board.dump_android_views(cur_pid or pid, app_out / "first_ui.json", safe_tag)
+            if cur_pid is None:
+                died_at = round(time.monotonic() - launch_t0, 1)
+                died_phase = "first_screen"
+                break
+            if first_flat is False or waited >= 18.0:
                 break
             time.sleep(4.5)
             waited += 4.5
@@ -653,16 +781,18 @@ def run_oh_native_journey(
 
         # Consent auto-accept
         consent_tapped = None
-        for v in first_views:
-            if v.text and CONSENT_BTN.match(v.text.strip()) and not DENY.search(v.text):
-                cx, cy = v.centre()
-                board.tap(cx, cy)
-                consent_tapped = v.text.strip()
-                time.sleep(2.5)
-                break
+        if died_at is None:
+            for v in first_views:
+                if v.text and CONSENT_BTN.match(v.text.strip()) and not DENY.search(v.text):
+                    cx, cy = v.centre()
+                    board.tap(cx, cy)
+                    consent_tapped = v.text.strip()
+                    time.sleep(2.5)
+                    break
         result["steps"]["first"] = {
             "flat": first_flat,
             "views": len(first_views),
+            "view_source": view_source,
             "waited_s": waited,
             "consent_tapped": consent_tapped,
         }
@@ -675,12 +805,18 @@ def run_oh_native_journey(
         gpts = oh_blind_tap_points(board.width, board.height)
         step_n = 0
         empty_uitest_streak = 0 if first_views else 1
-        while time.monotonic() - ex_t0 < seconds:
+        while died_at is None and (time.monotonic() - ex_t0 < seconds):
             cur_pid = board.pid_of(package)
             if cur_pid is None:
-                died_at = round(time.monotonic() - ex_t0, 1)
+                died_at = round(time.monotonic() - launch_t0, 1)
+                died_phase = "explore"
                 break
-            views = [] if empty_uitest_streak >= 2 else board.dump_views(app_out / f"ui_{step_n:02d}.json", safe_tag)
+            if empty_uitest_streak >= 2 and view_source != "westlake-vt":
+                views = []
+            else:
+                views, vsrc = board.dump_android_views(cur_pid, app_out / f"ui_{step_n:02d}.json", safe_tag)
+                if vsrc != "none":
+                    view_source = vsrc
             if views:
                 empty_uitest_streak = 0
                 sc = screen_of(views)
@@ -709,18 +845,20 @@ def run_oh_native_journey(
                 board.back()
                 act = {"back": True}
 
-            steps_log.append({"step": step_n, "t": round(time.monotonic() - ex_t0, 1), "views": len(views), **act})
+            steps_log.append({"step": step_n, "t": round(time.monotonic() - launch_t0, 1), "views": len(views), **act})
             step_n += 1
             time.sleep(2.0)
             if step_n in (2, 4, 7) or (time.monotonic() - ex_t0 >= seconds):
                 shot = app_out / f"step-{step_n:02d}.jpeg"
                 if board.screenshot(shot, safe_tag):
+                    shots_captured += 1
                     sdh = image_dhash(shot)
                     if sdh and all(hamming_hex(sdh, prev) >= 6 for prev in visual_hashes):
                         visual_hashes.append(sdh)
 
         final_shot = app_out / "final.jpeg"
         if board.screenshot(final_shot, safe_tag):
+            shots_captured += 1
             fdh = image_dhash(final_shot)
             if fdh and all(hamming_hex(fdh, prev) >= 6 for prev in visual_hashes):
                 visual_hashes.append(fdh)
@@ -729,8 +867,11 @@ def run_oh_native_journey(
             "seconds": round(time.monotonic() - ex_t0, 1),
             "steps": len(steps_log),
             "view_screens": len(view_screens),
+            "view_source": view_source,
             "visual_screens": len(visual_hashes),
+            "shots_captured": shots_captured,
             "died_at": died_at,
+            "died_phase": died_phase,
         }
 
         # H3 Lifecycle Step 1: Back key stability check (must stay alive and non-blank)
@@ -740,7 +881,8 @@ def run_oh_native_journey(
             time.sleep(2.0)
             b_pid = board.pid_of(package)
             b_shot = app_out / "back.jpeg"
-            board.screenshot(b_shot, safe_tag)
+            if board.screenshot(b_shot, safe_tag):
+                shots_captured += 1
             b_flat = flat(b_shot)
             back_ok = (b_pid is not None) and (b_flat is not True)
             result["steps"]["back"] = {"ok": back_ok, "alive": b_pid is not None, "flat": b_flat}
@@ -757,7 +899,8 @@ def run_oh_native_journey(
             ret_pid = board.pid_of(package)
             ret_front = board.foreground_bundle()
             return_ok = (ret_pid is not None) and (ret_front == package)
-            board.screenshot(app_out / "return.jpeg", safe_tag)
+            if board.screenshot(app_out / "return.jpeg", safe_tag):
+                shots_captured += 1
             result["steps"]["return"] = {
                 "ok": return_ok,
                 "same_pid": ret_pid == pid,
@@ -778,10 +921,12 @@ def run_oh_native_journey(
                 if restored_pid is not None:
                     break
             r_shot = app_out / "restore.jpeg"
-            board.screenshot(r_shot, safe_tag)
+            if board.screenshot(r_shot, safe_tag):
+                shots_captured += 1
             r_flat = flat(r_shot)
+            kill_restore_ok = (restored_pid is not None and r_flat is not True)
             result["steps"]["kill_restore"] = {
-                "ok": (restored_pid is not None and r_flat is not True),
+                "ok": kill_restore_ok,
                 "pid": restored_pid,
                 "flat": r_flat,
             }
@@ -837,6 +982,9 @@ def run_oh_native_journey(
         login_gate=login_gate,
         return_ok=return_ok,
         hilog_faults=hilog_faults,
+        kill_restore_ok=kill_restore_ok,
+        hidden_cpu_pct=hidden_cpu_pct,
+        shots_captured=shots_captured,
     )
     attr_kind, attr_detail = attribute_failure(
         result["grade"],
@@ -885,9 +1033,12 @@ def build_scorecard(
         rows.append(
             {
                 "package": pkg,
-                "device": (r.get("device") or {}).get("label"),
-                "firmware": (r.get("device") or {}).get("fw"),
+                "device": (r.get("device") or {}).get("label") or "unknown",
+                "firmware": (r.get("device") or {}).get("fw") or "unknown",
                 "gpu": gpu,
+                "runtime_base": r.get("runtime_base") or (r.get("device") or {}).get("runtime_base") or "unknown",
+                "install_path": r.get("install_path") or (r.get("install") or {}).get("path") or "unknown",
+                "view_source": (r.get("steps") or {}).get("explore", {}).get("view_source") or "unknown",
                 "tier": r.get("tier"),
                 "primary_cluster": r.get("primary_cluster"),
                 "clusters": r.get("clusters") or [],
@@ -924,11 +1075,13 @@ def build_scorecard(
 
 
 def render_markdown(scorecard: dict[str, Any]) -> str:
+    has_oracle = any(a.get("android_grade") for a in scorecard.get("apps") or [])
+    oracle_banner = "PAIRED ANDROID ORACLE" if has_oracle else "NO ORACLE (unpaired OH run; deltas not attributed)"
     lines = [
-        "# Westlake L3 Cluster-Derived Fast-Gate Scorecard",
+        f"# Westlake L3 Cluster-Derived Fast-Gate Scorecard ({oracle_banner})",
         "",
         f"Generated: `{scorecard['generated_at']}` · Apps: **{scorecard['total_apps']}** · "
-        f"Clusters covered: **{len(scorecard['by_cluster'])}/{scorecard['populated_clusters']}**",
+        f"Referenced-API clusters sampled: **{len(scorecard['by_cluster'])}/{scorecard['populated_clusters']}**",
         "",
         "## Overall Grades",
         "",
@@ -938,11 +1091,17 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
     for g, n in scorecard["grades"].items():
         lines.append(f"| `{g}` | {n} |")
 
-    lines += ["", "## By GPU Stack", "", "| GPU Stack | " + " | ".join(GRADE_ORDER) + " |", "|---|" + "---:|" * len(GRADE_ORDER)]
+    lines += ["", "## By GPU Stack (Note: compare stacks only on matched app sets)", "", "| GPU Stack | " + " | ".join(GRADE_ORDER) + " |", "|---|" + "---:|" * len(GRADE_ORDER)]
     for gpu, cnt in scorecard["by_gpu"].items():
         lines.append(f"| `{gpu}` | " + " | ".join(str(cnt.get(g, 0)) for g in GRADE_ORDER) + " |")
 
-    lines += ["", "## By Technical Cluster", "", "| Cluster | " + " | ".join(GRADE_ORDER) + " |", "|---|" + "---:|" * len(GRADE_ORDER)]
+    lines += [
+        "",
+        "## Journeys of Apps Referencing Technical Clusters (Multi-Label — Reference Only, Not Feature Coverage)",
+        "",
+        "| Referenced Cluster | " + " | ".join(GRADE_ORDER) + " |",
+        "|---|" + "---:|" * len(GRADE_ORDER),
+    ]
     for c, cnt in scorecard["by_cluster"].items():
         lines.append(f"| `{c}` | " + " | ".join(str(cnt.get(g, 0)) for g in GRADE_ORDER) + " |")
 
@@ -950,17 +1109,19 @@ def render_markdown(scorecard: dict[str, Any]) -> str:
         "",
         "## Per-App Journey Results",
         "",
-        "| App | Device / GPU | Primary Cluster | Grade | Why | Start (s) | Screens (vis/ui) | Return | Hidden CPU% | Crashes |",
-        "|---|---|---|---|---|---:|---|---:|---:|---:|",
+        "| App | Device / GPU / Base | Referenced Cluster | Grade | Why | Start (s) | Screens (vis/ui) | Return | Kill/Restore | Hidden CPU% | Crashes |",
+        "|---|---|---|---|---|---:|---|---:|---:|---:|---:|",
     ]
     for a in scorecard["apps"]:
         screens = f"{a['visual_screens'] or 0}/{a['view_screens'] or 0}"
         ret = "yes" if a["return_ok"] is True else ("no" if a["return_ok"] is False else "-")
+        kr = "yes" if a.get("kill_restore_ok") is True else ("no" if a.get("kill_restore_ok") is False else "-")
         cpu = f"{a['hidden_cpu_pct']:.1f}" if isinstance(a["hidden_cpu_pct"], (int, float)) else "-"
         st = f"{a['cold_start_s']:.1f}" if isinstance(a["cold_start_s"], (int, float)) else "-"
+        base = a.get("runtime_base") or "unknown"
         lines.append(
-            f"| `{a['package']}` | {a['device']} (`{a['gpu']}`) | `{a['primary_cluster']}` | "
-            f"**{a['grade']}** | {a['why']} | {st} | {screens} | {ret} | {cpu} | {a['crashes']} |"
+            f"| `{a['package']}` | {a['device']} (`{a['gpu']}`, `{base}`) | `{a['primary_cluster']}` | "
+            f"**{a['grade']}** | {a['why']} | {st} | {screens} | {ret} | {kr} | {cpu} | {a['crashes']} |"
         )
     return "\n".join(lines) + "\n"
 
