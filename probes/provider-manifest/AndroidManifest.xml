@@ -23,6 +23,14 @@
             android:authorities="org.westlake.probe.providers.main"
             android:exported="false" />
 
+        <!-- RC-44 ratchet: duplicate authority already claimed by MainProbeProvider above;
+             AOSP ContentProviderHelper.generateApplicationProvidersLocked skips this provider
+             at bind time so a missing/R8-stripped class must never crash ActivityThread. -->
+        <provider
+            android:name=".NonexistentDuplicateAuthorityProvider"
+            android:authorities="org.westlake.probe.providers.main"
+            android:exported="false" />
+
         <!-- Android starts this only in the named secondary process. -->
         <provider
             android:name=".RemoteProbeProvider"

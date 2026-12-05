@@ -905,18 +905,59 @@ def probe_device_behavioral(
         runner.shell(f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; aa force-stop {shlex.quote(bundle)} >/dev/null 2>&1; hilog -r >/dev/null 2>&1", timeout=20)
         time.sleep(0.5)
 
-        # 1. Foreground deadline (#204): measure wall-clock latency to state #FOREGROUND + zero half-timeout dump
+        # 1. Foreground deadline (#204): measure true device-side wall-clock latency
+        #    (via /proc/uptime in a single shell invocation so multi-second host HDC
+        #    TCP round-trips do not inflate on-device launch latency) to #FOREGROUND
+        #    plus zero half-timeout dumps.
+        b_q = shlex.quote(bundle)
+        a_q = shlex.quote(ability)
+        max_wait_s = max(int(fg_deadline_ms * 2.0 / 1000.0), 10)
+        dev_probe_cmd = (
+            "read U0 _ < /proc/uptime; "
+            f"aa start -b {b_q} -a {a_q} 2>&1; RC=$?; "
+            "echo __AA_START_RC__=$RC; "
+            "STATE=absent; U1=$U0; "
+            f"I=0; MAXI=$(( {max_wait_s} * 4 )); "
+            "while [ $I -lt $MAXI ]; do "
+            "  OUT=$(aa dump -a 2>/dev/null); "
+            f"  if echo \"$OUT\" | grep -A 8 -F {b_q} | grep -q '#FOREGROUND'; then "
+            "    read U1 _ < /proc/uptime; STATE=FOREGROUND; break; "
+            "  fi; "
+            "  I=$((I+1)); sleep 0.25; "
+            "done; "
+            "echo __FG_UP0__=$U0; echo __FG_UP1__=$U1; echo __FG_STATE__=$STATE"
+        )
         t0 = time.monotonic()
-        rc_start, start_out, _ = runner.shell(f"aa start -b {shlex.quote(bundle)} -a {shlex.quote(ability)} 2>&1", timeout=20)
+        _rc_cmd, dev_out, _ = runner.shell(dev_probe_cmd, timeout=max_wait_s + 20)
+        rc_start = 1
         fg_ms: float | None = None
         state = "absent"
-        while (time.monotonic() - t0) * 1000.0 < max(fg_deadline_ms * 2.0, 10000.0):
-            _rc_aa, aa_out, _ = runner.shell("aa dump -a 2>/dev/null", timeout=15)
-            state = parse_aa_bundle_state(aa_out, bundle)
-            if state == "FOREGROUND":
+        u0_val: float | None = None
+        u1_val: float | None = None
+        for ln in dev_out.splitlines():
+            s = ln.strip()
+            if s.startswith("__AA_START_RC__="):
+                try:
+                    rc_start = int(s.split("=", 1)[1])
+                except ValueError:
+                    pass
+            elif s.startswith("__FG_UP0__="):
+                try:
+                    u0_val = float(s.split("=", 1)[1])
+                except ValueError:
+                    pass
+            elif s.startswith("__FG_UP1__="):
+                try:
+                    u1_val = float(s.split("=", 1)[1])
+                except ValueError:
+                    pass
+            elif s.startswith("__FG_STATE__="):
+                state = s.split("=", 1)[1]
+        if state == "FOREGROUND":
+            if u0_val is not None and u1_val is not None and u1_val >= u0_val:
+                fg_ms = round((u1_val - u0_val) * 1000.0, 1)
+            else:
                 fg_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                break
-            time.sleep(0.25)
 
         _rc_hl, hl_out, _ = runner.shell(
             "hilog -x 2>/dev/null | grep -E 'LIFECYCLE_HALF_TIMEOUT|THREAD_BLOCK_3S|APP_INPUT_BLOCK' | tail -n 5",

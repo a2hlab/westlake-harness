@@ -1,7 +1,13 @@
 package org.westlake.probe.security;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.os.Process;
 import android.util.Log;
 import android.widget.TextView;
@@ -165,6 +171,98 @@ public class MainActivity extends Activity {
         }
     }
 
+    // RC-38 ratchet: getRunningAppProcesses() must include self and strictly scope
+    // broker-merged sibling processes to caller's own UID (zero cross-UID leaks).
+    private void checkBrokerSameUidProcessScope(StringBuilder summary) {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            List<ActivityManager.RunningAppProcessInfo> procs =
+                    am == null ? null : am.getRunningAppProcesses();
+            int myUid = Process.myUid();
+            int myPid = Process.myPid();
+            boolean sawSelf = false;
+            int crossUidCount = 0;
+            if (procs != null) {
+                for (ActivityManager.RunningAppProcessInfo p : procs) {
+                    if (p == null) continue;
+                    if (p.pid == myPid) sawSelf = true;
+                    if (p.uid != myUid) crossUidCount++;
+                }
+            }
+            if (procs != null && sawSelf && crossUidCount == 0) {
+                emit("sec:broker-same-uid-process-scope", "PASS",
+                        "count=" + procs.size() + " self=1 cross_uid=0", summary);
+            } else {
+                emit("sec:broker-same-uid-process-scope", "FAIL",
+                        "procs=" + (procs == null ? "null" : procs.size())
+                                + " self=" + sawSelf + " cross_uid=" + crossUidCount, summary);
+            }
+        } catch (Throwable t) {
+            emit("sec:broker-same-uid-process-scope", "FAIL",
+                    t.getClass().getSimpleName() + ": " + t.getMessage(), summary);
+        }
+    }
+
+    private static final class NoopServiceConnection implements ServiceConnection {
+        @Override public void onServiceConnected(ComponentName n, IBinder b) {}
+        @Override public void onServiceDisconnected(ComponentName n) {}
+    }
+
+    // RC-40 ratchet: OhAndroidBroker must refuse explicit bindService for undeclared
+    // services (never trust forged/stale ServiceInfo or crash target package).
+    private void checkBrokerUndeclaredServiceReject(StringBuilder summary) {
+        ServiceConnection sc = new NoopServiceConnection();
+        try {
+            Intent forged = new Intent();
+            forged.setComponent(new ComponentName(
+                    "com.google.android.gms", "com.westlake.ForgedNonExistentServiceRc40"));
+            boolean bound = bindService(forged, sc, Context.BIND_AUTO_CREATE);
+            if (bound) {
+                try { unbindService(sc); } catch (Throwable ignored) {}
+                emit("sec:broker-undeclared-service-reject", "FAIL",
+                        "bindService unexpectedly returned true for undeclared service", summary);
+            } else {
+                emit("sec:broker-undeclared-service-reject", "PASS",
+                        "undeclared_explicit_bind=false", summary);
+            }
+        } catch (SecurityException se) {
+            emit("sec:broker-undeclared-service-reject", "PASS",
+                    "undeclared_explicit_bind=SecurityException", summary);
+        } catch (Throwable t) {
+            emit("sec:broker-undeclared-service-reject", "FAIL",
+                    t.getClass().getSimpleName() + ": " + t.getMessage(), summary);
+        }
+    }
+
+    // RC-41 ratchet: getPackagesForUid(myUid) must return current package name (never
+    // a stale package from an earlier uninstalled OH UID tenant).
+    private void checkUidPackageSelfMatch(StringBuilder summary) {
+        try {
+            int myUid = Process.myUid();
+            String myPkg = getPackageName();
+            String[] pkgs = getPackageManager().getPackagesForUid(myUid);
+            boolean matched = false;
+            StringBuilder got = new StringBuilder();
+            if (pkgs != null) {
+                for (int i = 0; i < pkgs.length; i++) {
+                    if (i > 0) got.append(',');
+                    got.append(pkgs[i]);
+                    if (myPkg.equals(pkgs[i])) matched = true;
+                }
+            }
+            if (matched) {
+                emit("sec:uid-package-self-match", "PASS",
+                        "uid=" + myUid + " pkgs=" + got, summary);
+            } else {
+                emit("sec:uid-package-self-match", "FAIL",
+                        "uid=" + myUid + " expected=" + myPkg + " got=" + got, summary);
+            }
+        } catch (Throwable t) {
+            emit("sec:uid-package-self-match", "FAIL",
+                    t.getClass().getSimpleName() + ": " + t.getMessage(), summary);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -176,6 +274,9 @@ public class MainActivity extends Activity {
         StringBuilder summary = new StringBuilder();
         checkJavaUidSanity(summary);
         checkHostnameMismatchFailClosed(summary);
+        checkBrokerSameUidProcessScope(summary);
+        checkBrokerUndeclaredServiceReject(summary);
+        checkUidPackageSelfMatch(summary);
         try {
             String raw = runNativeSecurityChecks(getCacheDir().getAbsolutePath());
             if (raw == null || raw.isEmpty()) {

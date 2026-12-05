@@ -502,6 +502,38 @@ ContractLine CheckDlopenAndElfSymbols() {
   return {"bionic:dlopen-and-elf-symbols", "PASS", os.str()};
 }
 
+// ---- 9b. RC-39: generic /system/lib64/<ndk>.so -> /system/android/lib64 remap ----
+
+ContractLine CheckSystemLib64NdkRemap() {
+  void* h_android = dlopen("/system/lib64/libandroid.so", RTLD_NOW);
+  if (!h_android) {
+    const char* err = dlerror();
+    return {"bionic:system-lib64-ndk-remap", "FAIL",
+            std::string("dlopen(/system/lib64/libandroid.so) failed: ") + (err ? err : "null")};
+  }
+  void* sym = dlsym(h_android, "AAssetManager_fromJava");
+  dlclose(h_android);
+  if (!sym) {
+    return {"bionic:system-lib64-ndk-remap", "FAIL",
+            "dlsym(libandroid.so, AAssetManager_fromJava) returned null"};
+  }
+  void* h_egl = dlopen("/system/lib64/libEGL.so", RTLD_NOW);
+  if (!h_egl) {
+    const char* err = dlerror();
+    return {"bionic:system-lib64-ndk-remap", "FAIL",
+            std::string("dlopen(/system/lib64/libEGL.so) failed: ") + (err ? err : "null")};
+  }
+  dlclose(h_egl);
+  void* h_missing = dlopen("/system/lib64/libwestlake_nonexistent_rc39.so", RTLD_NOW);
+  if (h_missing != nullptr) {
+    dlclose(h_missing);
+    return {"bionic:system-lib64-ndk-remap", "FAIL", "nonexistent lib unexpectedly opened"};
+  }
+  dlerror();  // clear expected error
+  return {"bionic:system-lib64-ndk-remap", "PASS",
+          "libandroid.so(AAssetManager_fromJava)=OK libEGL.so=OK missing=NULL"};
+}
+
 // ---- 10. epoll / eventfd / pipe2 O_CLOEXEC ---------------------------------
 
 ContractLine CheckEpollEventfdPipe() {
@@ -549,7 +581,91 @@ ContractLine CheckEpollEventfdPipe() {
           "pipe2_cloexec=OK epoll_cloexec=OK eventfd=7"};
 }
 
-// ---- 11. Upstream curated bionic-unit-tests via gtest_mini -----------------
+// ---- 11. RC-55: Concurrent in-process DNS resolver 64B heap integrity -----
+// Regression ratchet for Bionic res_cache.c PendingReqInfo condvar UAF:
+// under ANDROID_DNS_MODE=local, concurrent getaddrinfo() calls for identical
+// hostnames raced pthread_cond_destroy()+free(ri) against waking waiters in
+// pthread_cond_timedwait(), decrementing offset +8 of recycled 64-byte Scudo
+// chunks by -1/-2 (corrupting ICU UVector::elements and BoringSSL bio_bio_st).
+struct Rc55WorkerArgs {
+  int id;
+  std::atomic<int>* corrupt_count;
+  std::atomic<bool>* stop_flag;
+};
+
+void* Rc55DnsWorker(void* arg) {
+  auto* a = reinterpret_cast<Rc55WorkerArgs*>(arg);
+  static const char* kHosts[] = {
+      "rc55-a.invalid", "rc55-b.invalid", "rc55-c.invalid", "rc55-d.invalid",
+  };
+  for (int i = 0; i < 20; ++i) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    // Deliberately collide identical hostnames across threads.
+    int rc = getaddrinfo(kHosts[i % 4], "443", &hints, &res);
+    if (rc == 0 && res != nullptr) freeaddrinfo(res);
+  }
+  return nullptr;
+}
+
+void* Rc55Heap64Checker(void* arg) {
+  auto* a = reinterpret_cast<Rc55WorkerArgs*>(arg);
+  constexpr uint64_t kMagic = 0x0000fffe12345670ULL;
+  while (!a->stop_flag->load(std::memory_order_acquire)) {
+    uint64_t* ptrs[32];
+    for (int i = 0; i < 32; ++i) {
+      ptrs[i] = reinterpret_cast<uint64_t*>(malloc(64));
+      if (ptrs[i]) {
+        ptrs[i][0] = kMagic;
+        ptrs[i][1] = kMagic;  // chunk offset +8: exact PendingReqInfo.cond.waiters slot
+        ptrs[i][2] = kMagic;
+      }
+    }
+    usleep(500);
+    for (int i = 0; i < 32; ++i) {
+      if (ptrs[i]) {
+        if (ptrs[i][1] != kMagic) {
+          a->corrupt_count->fetch_add(1, std::memory_order_relaxed);
+        }
+        free(ptrs[i]);
+      }
+    }
+  }
+  return nullptr;
+}
+
+ContractLine CheckRc55DnsConcurrentHeapIntegrity() {
+  std::atomic<int> corrupt{0};
+  std::atomic<bool> stop{false};
+  constexpr int kDnsThreads = 8;
+  constexpr int kHeapThreads = 2;
+  pthread_t dns_t[kDnsThreads];
+  pthread_t heap_t[kHeapThreads];
+  Rc55WorkerArgs dns_args[kDnsThreads];
+  Rc55WorkerArgs heap_args[kHeapThreads];
+
+  for (int i = 0; i < kHeapThreads; ++i) {
+    heap_args[i] = {i, &corrupt, &stop};
+    pthread_create(&heap_t[i], nullptr, Rc55Heap64Checker, &heap_args[i]);
+  }
+  for (int i = 0; i < kDnsThreads; ++i) {
+    dns_args[i] = {i, &corrupt, &stop};
+    pthread_create(&dns_t[i], nullptr, Rc55DnsWorker, &dns_args[i]);
+  }
+  for (int i = 0; i < kDnsThreads; ++i) pthread_join(dns_t[i], nullptr);
+  stop.store(true, std::memory_order_release);
+  for (int i = 0; i < kHeapThreads; ++i) pthread_join(heap_t[i], nullptr);
+
+  int c = corrupt.load(std::memory_order_relaxed);
+  std::ostringstream os;
+  os << "dns_threads=" << kDnsThreads << " heap64_corrupt=" << c;
+  return {"bionic:rc55-dns-concurrent-heap-integrity", c == 0 ? "PASS" : "FAIL", os.str()};
+}
+
+// ---- 12. Upstream curated bionic-unit-tests via gtest_mini -----------------
 
 std::vector<std::string> SplitPatterns(const std::string& raw) {
   std::vector<std::string> out;
@@ -659,7 +775,9 @@ Java_org_westlake_probe_bionic_MainActivity_runNativeContracts(
   results.push_back(CheckSignalsAndSigset());
   results.push_back(CheckFortifyStringMath());
   results.push_back(CheckDlopenAndElfSymbols());
+  results.push_back(CheckSystemLib64NdkRemap());
   results.push_back(CheckEpollEventfdPipe());
+  results.push_back(CheckRc55DnsConcurrentHeapIntegrity());
   results.push_back(RunUpstreamGtests(exclude_csv));
 
   std::ostringstream out;

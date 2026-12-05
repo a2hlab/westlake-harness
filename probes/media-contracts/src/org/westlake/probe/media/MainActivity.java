@@ -14,6 +14,7 @@ import android.media.MediaCodecList;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -48,6 +49,15 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends Activity {
     private static final String TAG = "WL-CONTRACT";
 
+    static {
+        System.loadLibrary("rc58_surface_helper");
+    }
+
+    private static native long nativeCreateAospImageReader();
+    private static native Surface nativeGetAospSurface(long readerHandle);
+    private static native void nativeDestroyAospImageReader(long readerHandle);
+    private static native String nativeTestRc61AAudioContinuity();
+
     private interface Check {
         String run() throws Throwable;
     }
@@ -78,10 +88,11 @@ public class MainActivity extends Activity {
     }
 
     private void runAll() {
-        File clip, large;
+        File clip, large, ogg;
         try {
             clip = copyAsset("clip.mp4");
             large = copyAsset("clip-320.mp4");
+            ogg = copyAsset("rc64_seek.ogg");
         } catch (Throwable t) {
             line("probe:media-contracts", "FAIL", "could not stage the clips: " + t);
             line("done", "", "");
@@ -143,6 +154,17 @@ public class MainActivity extends Activity {
         check("media:decode-hw", () -> decodeVideo(largePath, null));
         check("media:decode-surface", () -> decodeToSurface(largePath));
         check("jni:android.media.ImageReader", () -> decodeToImageReader(largePath));
+        check("media:imagereader-hardwarebuffer", () -> imageReaderHardwareBuffer());
+        check("media:rc58-configure-aosp-surface-no-segv", () -> rc58ConfigureAospSurface());
+        check("media:rc61-aaudio-zero-xrun", () -> {
+            String res = nativeTestRc61AAudioContinuity();
+            if (res == null) throw new IllegalStateException("nativeTestRc61AAudioContinuity returned null");
+            if (res.startsWith("PASS:")) return res.substring(5);
+            if (res.startsWith("ABSENT:")) return "skip_no_oh_sink(" + res.substring(7) + ")";
+            throw new IllegalStateException("RC-61 audio continuity failed: " + res);
+        });
+        check("media:rc64-mediaplayer-ogg-seek", () -> rc64MediaPlayerOggSeek(ogg));
+        check("media:rc67-mediacodec-async-error-nonnull-exception", () -> rc67MediaCodecAsyncErrorNonNull());
         check("jni:android.media.AudioTrack", () -> {
             int rate = 48000;
             int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
@@ -299,6 +321,205 @@ public class MainActivity extends Activity {
             }
         } finally {
             reader.close();
+            thread.quitSafely();
+        }
+    }
+
+    /**
+     * RC-48 ratchet: verifies ImageReader RGBA/PRIVATE + Image.getHardwareBuffer() returns a valid
+     * non-null HardwareBuffer matching the buffer geometry (required by Flutter ImageReaderSurfaceProducer).
+     */
+    private static String imageReaderHardwareBuffer() throws Throwable {
+        // Verify ImageFormat.PRIVATE GPU-sampled ImageReader creates a valid Surface without failing.
+        ImageReader priv = ImageReader.newInstance(
+                64, 64, ImageFormat.PRIVATE, 2,
+                android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+        try {
+            Surface ps = priv.getSurface();
+            if (ps == null || !ps.isValid()) {
+                throw new IllegalStateException("ImageFormat.PRIVATE ImageReader gave invalid surface");
+            }
+        } finally {
+            priv.close();
+        }
+
+        // Render a real RGBA frame via Surface.lockCanvas and verify Image.getHardwareBuffer() non-null.
+        HandlerThread thread = new HandlerThread("ir-hwbuf");
+        thread.start();
+        ImageReader reader = ImageReader.newInstance(
+                64, 64, android.graphics.PixelFormat.RGBA_8888, 2,
+                android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                        | android.hardware.HardwareBuffer.USAGE_CPU_WRITE_OFTEN);
+        CountDownLatch available = new CountDownLatch(1);
+        try {
+            reader.setOnImageAvailableListener(r -> available.countDown(), new Handler(thread.getLooper()));
+            Surface s = reader.getSurface();
+            if (s == null || !s.isValid()) throw new IllegalStateException("RGBA ImageReader invalid surface");
+            android.graphics.Canvas c = s.lockCanvas(null);
+            c.drawColor(0xFF336699);
+            s.unlockCanvasAndPost(c);
+            if (!available.await(3, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("ImageReader saw no frame after unlockCanvasAndPost");
+            }
+            Image img = reader.acquireLatestImage();
+            if (img == null) throw new IllegalStateException("acquireLatestImage returned null");
+            try {
+                android.hardware.HardwareBuffer hb = img.getHardwareBuffer();
+                if (hb == null) {
+                    throw new IllegalStateException("Image.getHardwareBuffer() returned null (RC-48)");
+                }
+                try {
+                    int w = hb.getWidth();
+                    int h = hb.getHeight();
+                    if (w <= 0 || h <= 0 || hb.isClosed()) {
+                        throw new IllegalStateException("invalid HardwareBuffer " + w + "x" + h + " closed=" + hb.isClosed());
+                    }
+                    return "PRIVATE_surface=OK RGBA_hwbuf=" + w + "x" + h + " fmt=" + hb.getFormat();
+                } finally {
+                    hb.close();
+                }
+            } finally {
+                img.close();
+            }
+        } finally {
+            reader.close();
+            thread.quitSafely();
+        }
+    }
+
+    /**
+     * RC-58 ratchet: creates a real AOSP BufferQueue Surface (via NDK AImageReader ->
+     * ANativeWindow_toSurface, the exact path Chromium WebView video decoding takes) and passes it
+     * to MediaCodec.configure(), MediaCodec.setOutputSurface(), and MediaPlayer.setSurface().
+     * Before RC-58, liboh_media_bridge.so cast raw Surface.mNativeObject (android::Surface*) to
+     * ANativeWindow* without the +16 base-class adjustment from ANativeWindow_fromSurface(),
+     * crashing with SIGSEGV addr=0x4 in RefBase::incStrong inside AMediaCodec_configure.
+     */
+    private static String rc58ConfigureAospSurface() throws Throwable {
+        long reader = nativeCreateAospImageReader();
+        if (reader == 0) {
+            throw new IllegalStateException("AImageReader_new returned null");
+        }
+        Surface aospSurface = null;
+        MediaCodec codec = null;
+        MediaPlayer player = null;
+        try {
+            aospSurface = nativeGetAospSurface(reader);
+            if (aospSurface == null || !aospSurface.isValid()) {
+                throw new IllegalStateException("ANativeWindow_toSurface returned invalid Surface");
+            }
+            // 1) MediaCodec.configure with a real AOSP android::Surface (exact WebView crash path).
+            codec = MediaCodec.createDecoderByType("video/avc");
+            String name = codec.getName();
+            MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", 320, 240);
+            String configureOutcome;
+            try {
+                codec.configure(fmt, aospSurface, null, 0);
+                configureOutcome = "ok";
+                // 2) Exercise MediaCodec.setOutputSurface with the same AOSP Surface (never SIGSEGV).
+                try {
+                    codec.setOutputSurface(aospSurface);
+                } catch (IllegalArgumentException | IllegalStateException ignored) {
+                    // Clean Java exception is acceptable when codec has not started; native crash is not.
+                }
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                configureOutcome = "java_exc:" + e.getClass().getSimpleName();
+            }
+            // 3) Exercise MediaPlayer.setSurface with the same AOSP Surface (never SIGSEGV).
+            player = new MediaPlayer();
+            player.setSurface(aospSurface);
+            player.setSurface(null);
+            return "decoder=" + name + " configure=" + configureOutcome + " mpSetSurface=ok";
+        } finally {
+            if (player != null) {
+                try { player.release(); } catch (Throwable ignored) {}
+            }
+            if (codec != null) {
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
+            if (aospSurface != null) {
+                try { aospSurface.release(); } catch (Throwable ignored) {}
+            }
+            nativeDestroyAospImageReader(reader);
+        }
+    }
+
+    /**
+     * RC-64 ratchet: opens an OGG Vorbis file via MediaPlayer.setDataSource(fd, offset, length)
+     * (the exact Cocos2dxMusic / Hill Climb Racing path), prepares, seeks to 0 and 400 ms, and
+     * plays cleanly. Before RC-64, Clang -O2 miscompiled FFmpeg's ff_seek_frame_binary() due to
+     * av_uninit(pos_min)/av_uninit(pos_max), eliminating the index_entries NULL and index >= 0
+     * guards and causing SIGSEGV when av_index_search_timestamp() returned -1 on OGG streams.
+     */
+    private static String rc64MediaPlayerOggSeek(File oggFile) throws Throwable {
+        MediaPlayer mp = new MediaPlayer();
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(oggFile)) {
+            mp.setDataSource(fis.getFD(), 0, oggFile.length());
+            mp.prepare();
+            int dur = mp.getDuration();
+            mp.seekTo(0);
+            mp.seekTo(400);
+            mp.seekTo(0);
+            mp.start();
+            try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            int pos = mp.getCurrentPosition();
+            mp.stop();
+            return "dur=" + dur + "ms pos=" + pos + "ms seek0_400_0=ok";
+        } finally {
+            try { mp.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * RC-67 ratchet: installs an async MediaCodec.Callback on a hardware video decoder and triggers
+     * an error via unsupported configuration / invalid operation. Verifies that any async onError()
+     * callback receives a non-null MediaCodec.CodecException whose getDiagnosticInfo() does not NPE
+     * (fixes Chromium SystemWebView MediaCodecBridge.onError NPE seen in lequipe.fr).
+     */
+    private static String rc67MediaCodecAsyncErrorNonNull() throws Throwable {
+        HandlerThread thread = new HandlerThread("rc67-mc-err");
+        thread.start();
+        MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+        final CountDownLatch errLatch = new CountDownLatch(1);
+        final String[] errInfo = new String[1];
+        final Throwable[] cbCrash = new Throwable[1];
+        try {
+            codec.setCallback(new MediaCodec.Callback() {
+                @Override public void onInputBufferAvailable(MediaCodec c, int i) {}
+                @Override public void onOutputBufferAvailable(MediaCodec c, int i, MediaCodec.BufferInfo info) {}
+                @Override public void onOutputFormatChanged(MediaCodec c, MediaFormat f) {}
+                @Override public void onError(MediaCodec c, MediaCodec.CodecException e) {
+                    try {
+                        if (e == null) {
+                            cbCrash[0] = new NullPointerException("onError received null CodecException (RC-67)");
+                        } else {
+                            String diag = e.getDiagnosticInfo();
+                            errInfo[0] = "code=" + e.getErrorCode() + " diag=" + diag;
+                        }
+                    } catch (Throwable t) {
+                        cbCrash[0] = t;
+                    } finally {
+                        errLatch.countDown();
+                    }
+                }
+            }, new Handler(thread.getLooper()));
+            // Trigger OhCodec::onConfigure error via impossible 65536x65536 dimension or encoder flag.
+            MediaFormat bad = MediaFormat.createVideoFormat("video/avc", 65536, 65536);
+            String syncOutcome = "configured";
+            try {
+                codec.configure(bad, null, null, 0);
+                codec.start();
+            } catch (Throwable t) {
+                syncOutcome = t.getClass().getSimpleName();
+            }
+            boolean gotAsync = errLatch.await(1500, TimeUnit.MILLISECONDS);
+            if (cbCrash[0] != null) throw cbCrash[0];
+            if (gotAsync) {
+                return "async_onError_nonnull(" + errInfo[0] + ") sync=" + syncOutcome;
+            }
+            return "sync_rejected(" + syncOutcome + ") async_npe=0";
+        } finally {
+            try { codec.release(); } catch (Throwable ignored) {}
             thread.quitSafely();
         }
     }

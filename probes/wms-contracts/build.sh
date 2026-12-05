@@ -19,7 +19,7 @@ mkdir -p "$BUILD_TMP/classes" "$BUILD_TMP/dex" "$OUT"
 
 javac -source 8 -target 8 -Xlint:-options -cp "$ANDROID_JAR" \
     -d "$BUILD_TMP/classes" \
-    "$ROOT/src/org/westlake/probe/wms/MainActivity.java"
+    "$ROOT"/src/org/westlake/probe/wms/*.java
 jar cf "$BUILD_TMP/classes.jar" -C "$BUILD_TMP/classes" .
 "$TOOLS/d8" --min-api 28 --output "$BUILD_TMP/dex" "$BUILD_TMP/classes.jar"
 "$TOOLS/aapt2" link -o "$BUILD_TMP/probe-unsigned.apk" -I "$ANDROID_JAR" \
