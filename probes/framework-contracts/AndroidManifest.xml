@@ -40,11 +40,15 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="locale|layoutDirection"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.searchable"
+                android:resource="@xml/searchable" />
         </activity>
 
         <!-- The answers the package manager's queries must find: one of each kind, by its own action. -->
@@ -58,6 +62,17 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="org.westlake.probe.contracts.OPTION" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- RC-57: custom implicit action on a singleInstance activity (forces OH bridgeStartAbility). -->
+        <activity
+            android:name=".ImplicitActionActivity"
+            android:exported="true"
+            android:launchMode="singleInstance">
+            <intent-filter>
+                <action android:name="org.westlake.probe.contracts.RC57_CUSTOM_ACTION" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
@@ -83,5 +98,14 @@
             android:name=".ProbeJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- RC-65: AOSP 17 pure-native service (no Java class); PackageManager must surface
+             FLAG_NATIVE_SERVICE (0x20) and bindService/startService must return false/null cleanly
+             without spawning a Java HeadlessAppProcess that crashes with ClassNotFoundException. -->
+        <service
+            android:name=".Rc65NativeOnlyService"
+            android:exported="false"
+            android:process=":rc65native"
+            android:nativeService="true" />
     </application>
 </manifest>

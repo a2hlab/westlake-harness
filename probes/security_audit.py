@@ -360,6 +360,40 @@ def collect_device_audit(
     if westlake_source is not None:
         checks.extend(audit_westlake_source(westlake_source))
 
+    # RC-42 ratchet: verify no orphaned broker-spawned Android headless process
+    # lingers under a UID now owned by a different (or uninstalled) package.
+    orphan_script = (
+        "for p in /proc/[0-9]*; do "
+        "  pid=${p#/proc/}; "
+        "  grep -q 'oh-adapter-framework\\.jar' \"$p/maps\" 2>/dev/null || continue; "
+        "  uid=$(awk '/^Uid:/{print $2}' \"$p/status\" 2>/dev/null); "
+        "  case \"$uid\" in 200*) ;; *) continue ;; esac; "
+        "  cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | awk '{print $1}'); "
+        "  [ -n \"$cmd\" ] || continue; "
+        "  pkg=${cmd%%:*}; "
+        "  ok=0; "
+        "  cur=\"$pkg\"; "
+        "  while [ -n \"$cur\" ]; do "
+        "    if [ -d \"/data/app/el2/100/base/$cur\" ]; then "
+        "      duid=$(stat -c '%u' \"/data/app/el2/100/base/$cur\" 2>/dev/null); "
+        "      [ \"$duid\" = \"$uid\" ] && ok=1; "
+        "      break; "
+        "    fi; "
+        "    case \"$cur\" in *.*) cur=${cur%.*} ;; *) break ;; esac; "
+        "  done; "
+        "  [ \"$ok\" = 1 ] || echo \"ORPHAN pid=$pid uid=$uid cmd=$cmd\"; "
+        "done"
+    )
+    orphan_raw = _hdc_shell(hdc, serial, orphan_script, timeout=25)
+    orphans = [ln.strip() for ln in orphan_raw.splitlines() if ln.strip().startswith("ORPHAN ")]
+    checks.append(AuditCheck(
+        id="adr0012:broker-uid-tenant-hygiene",
+        passed=len(orphans) == 0,
+        status="pass" if len(orphans) == 0 else "fail",
+        severity="p0",
+        detail="orphaned_cross_tenant_procs=0" if not orphans else f"orphans={len(orphans)}: " + "; ".join(orphans[:5]),
+    ))
+
     # Record SELinux state as informational telemetry
     checks.append(AuditCheck(
         id="adr0012:selinux-mode",

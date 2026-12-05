@@ -91,6 +91,60 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         verdict("egl-init", chosen, "initialize=" + initialized + " configs=" + count[0]
                 + " error=0x" + Integer.toHexString(EGL14.eglGetError()));
         if (!chosen) return;
+        // RC-53 ratchet: requesting an RGB_565 window config must promote to a compositable
+        // 8-8-8 visual (OH display_buffer_vendor rejects RGB_565=3 and RS Mesa EGL rejects
+        // fallback BGR_565=0xe -> permanently black or blurred SurfaceView frames).
+        int[] attr565 = {EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RED_SIZE, 5, EGL14.EGL_GREEN_SIZE, 6, EGL14.EGL_BLUE_SIZE, 5,
+                EGL14.EGL_NONE};
+        EGLConfig[] cfg565 = new EGLConfig[1];
+        int[] cnt565 = new int[1];
+        boolean ok565 = EGL14.eglChooseConfig(display, attr565, 0, cfg565, 0, 1, cnt565, 0)
+                && cnt565[0] > 0;
+        int[] r565 = new int[1], g565 = new int[1], b565 = new int[1];
+        if (ok565) {
+            EGL14.eglGetConfigAttrib(display, cfg565[0], EGL14.EGL_RED_SIZE, r565, 0);
+            EGL14.eglGetConfigAttrib(display, cfg565[0], EGL14.EGL_GREEN_SIZE, g565, 0);
+            EGL14.eglGetConfigAttrib(display, cfg565[0], EGL14.EGL_BLUE_SIZE, b565, 0);
+        }
+        boolean promoted565 = ok565 && r565[0] >= 8 && g565[0] >= 8 && b565[0] >= 8;
+        verdict("rgb565-promotes-compositable", promoted565,
+                "ok=" + ok565 + " rgb=" + r565[0] + "-" + g565[0] + "-" + b565[0]);
+        // Also verify GLSurfaceView$ComponentSizeChooser(5,6,5,0) compatibility:
+        // scanning all matching configs still finds an exact 5-6-5 config (never throws
+        // "No config chosen"), and creating a context + pbuffer surface with it succeeds
+        // cleanly via transparent promotion to a matching 8-8-8 config.
+        EGLConfig[] all565 = new EGLConfig[64];
+        int[] allCnt = new int[1];
+        EGLConfig exact565 = null;
+        if (EGL14.eglChooseConfig(display, attr565, 0, all565, 0, all565.length, allCnt, 0)) {
+            int[] cr = new int[1], cg = new int[1], cb = new int[1];
+            for (int i = 0; i < Math.min(allCnt[0], all565.length); i++) {
+                EGL14.eglGetConfigAttrib(display, all565[i], EGL14.EGL_RED_SIZE, cr, 0);
+                EGL14.eglGetConfigAttrib(display, all565[i], EGL14.EGL_GREEN_SIZE, cg, 0);
+                EGL14.eglGetConfigAttrib(display, all565[i], EGL14.EGL_BLUE_SIZE, cb, 0);
+                if (cr[0] == 5 && cg[0] == 6 && cb[0] == 5) {
+                    exact565 = all565[i];
+                    break;
+                }
+            }
+        }
+        boolean exactOk = false;
+        if (exact565 != null) {
+            EGLContext c565 = EGL14.eglCreateContext(display, exact565, EGL14.EGL_NO_CONTEXT,
+                    new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+            EGLSurface p565 = EGL14.eglCreatePbufferSurface(display, exact565,
+                    new int[] {EGL14.EGL_WIDTH, 16, EGL14.EGL_HEIGHT, 16, EGL14.EGL_NONE}, 0);
+            if (c565 != EGL14.EGL_NO_CONTEXT && p565 != EGL14.EGL_NO_SURFACE) {
+                exactOk = EGL14.eglMakeCurrent(display, p565, p565, c565);
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+            }
+            if (p565 != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, p565);
+            if (c565 != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, c565);
+        }
+        verdict("rgb565-exact-chooser-promotes", exactOk,
+                "foundExact565=" + (exact565 != null) + " total=" + allCnt[0]);
         EGLContext context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
                 new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
         EGLSurface window = EGL14.eglCreateWindowSurface(display, configs[0], surface,

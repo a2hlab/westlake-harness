@@ -26,9 +26,32 @@ jar cf "$BUILD_TMP/classes.jar" -C "$BUILD_TMP/classes" .
 # aapt1 misclassifies <queries><provider> as an application component and
 # incorrectly requires android:name. aapt2 understands the package-visibility
 # grammar used by the stock X manifest.
-"$TOOLS/aapt2" link -o "$BUILD_TMP/probe-unsigned.apk" -I "$ANDROID_JAR" \
+RES_ARGS=()
+if [[ -d "$ROOT/res" ]]; then
+    mkdir -p "$BUILD_TMP/res_flat"
+    "$TOOLS/aapt2" compile --dir "$ROOT/res" -o "$BUILD_TMP/res_flat.zip"
+    RES_ARGS+=("$BUILD_TMP/res_flat.zip")
+fi
+# RC-65: provide AOSP 17 android:nativeService (0x010106ae) attribute definition so aapt2
+# links it into AndroidManifest.xml even when compiling against android-34 SDK.
+mkdir -p "$BUILD_TMP/api37/res/values"
+cat > "$BUILD_TMP/api37/AndroidManifest.xml" <<'EOF'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="android"/>
+EOF
+cat > "$BUILD_TMP/api37/res/values/attrs.xml" <<'EOF'
+<resources>
+    <attr name="nativeService" format="boolean" />
+    <public type="attr" name="nativeService" id="0x010106ae" />
+</resources>
+EOF
+"$TOOLS/aapt2" compile --dir "$BUILD_TMP/api37/res" -o "$BUILD_TMP/api37.zip"
+"$TOOLS/aapt2" link --allow-reserved-package-id -o "$BUILD_TMP/api37-attr.apk" \
+    --manifest "$BUILD_TMP/api37/AndroidManifest.xml" "$BUILD_TMP/api37.zip"
+
+"$TOOLS/aapt2" link -o "$BUILD_TMP/probe-unsigned.apk" -I "$ANDROID_JAR" -I "$BUILD_TMP/api37-attr.apk" \
     --manifest "$ROOT/AndroidManifest.xml" \
-    --min-sdk-version 28 --target-sdk-version 34
+    --min-sdk-version 28 --target-sdk-version 34 \
+    "${RES_ARGS[@]}"
 (
     cd "$BUILD_TMP/dex"
     "$TOOLS/aapt" add "$BUILD_TMP/probe-unsigned.apk" classes.dex >/dev/null
