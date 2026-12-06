@@ -1,4 +1,5 @@
 #include <aaudio/AAudio.h>
+#include <dlfcn.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <math.h>
@@ -128,4 +129,127 @@ Java_org_westlake_probe_media_MainActivity_nativeTestRc61AAudioContinuity(JNIEnv
                  rate, cbs, static_cast<long long>(frames), ratio, xruns);
     }
     return env->NewStringUTF(msg);
+}
+
+namespace {
+struct StutterGateAAudioCtx {
+    double phase = 0.0;
+    double step = 0.0;
+    std::atomic<int32_t> callbacks{0};
+    std::atomic<int64_t> frames{0};
+    std::atomic<int64_t> lastCbUs{0};
+    std::atomic<int64_t> maxCbGapUs{0};
+};
+
+static aaudio_data_callback_result_t stutterGateAAudioCb(
+        AAudioStream* /*s*/, void* userData, void* audioData, int32_t numFrames) {
+    auto* ctx = static_cast<StutterGateAAudioCtx*>(userData);
+    int64_t now = rc61NowUs();
+    int64_t prev = ctx->lastCbUs.exchange(now);
+    if (prev > 0) {
+        int64_t gap = now - prev;
+        int64_t curMax = ctx->maxCbGapUs.load();
+        while (gap > curMax && !ctx->maxCbGapUs.compare_exchange_weak(curMax, gap)) {}
+    }
+    float* out = static_cast<float*>(audioData);
+    for (int32_t i = 0; i < numFrames; ++i) {
+        float v = 0.02f * sinf(static_cast<float>(ctx->phase));
+        out[2 * i] = v;
+        out[2 * i + 1] = v;
+        ctx->phase += ctx->step;
+        if (ctx->phase > 6.283185307179586) ctx->phase -= 6.283185307179586;
+    }
+    ctx->callbacks.fetch_add(1);
+    ctx->frames.fetch_add(numFrames);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void runSingleAAudioStutterRate(int32_t targetRate, char* out, size_t outCap, bool* passedOut) {
+    *passedOut = false;
+    AAudioStreamBuilder* b = nullptr;
+    AAudioStream* s = nullptr;
+    aaudio_result_t r = AAudio_createStreamBuilder(&b);
+    if (r != AAUDIO_OK || !b) {
+        snprintf(out, outCap, "FAIL(builder=%d)", r);
+        return;
+    }
+    StutterGateAAudioCtx ctx;
+    ctx.step = 2.0 * M_PI * 440.0 / static_cast<double>(targetRate);
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(b, targetRate);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(b, stutterGateAAudioCb, &ctx);
+    r = AAudioStreamBuilder_openStream(b, &s);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK || !s) {
+        snprintf(out, outCap, "FAIL(open=%d)", r);
+        return;
+    }
+    int32_t actualRate = AAudioStream_getSampleRate(s);
+    int32_t burst = AAudioStream_getFramesPerBurst(s);
+    int32_t cap = AAudioStream_getBufferCapacityInFrames(s);
+    int64_t t0 = rc61NowUs();
+    r = AAudioStream_requestStart(s);
+    if (r != AAUDIO_OK) {
+        AAudioStream_close(s);
+        snprintf(out, outCap, "FAIL(start=%d,rate=%d,burst=%d,cap=%d)", r, actualRate, burst, cap);
+        return;
+    }
+    int64_t prevRead = AAudioStream_getFramesRead(s);
+    int64_t lastReadAdvUs = t0;
+    int64_t maxReadStallUs = 0;
+    for (int step = 0; step < 80; ++step) { // 80 * 25 ms = 2000 ms
+        usleep(25000);
+        int64_t now = rc61NowUs();
+        int64_t rd = AAudioStream_getFramesRead(s);
+        if (rd > prevRead) {
+            int64_t gap = now - lastReadAdvUs;
+            if (gap > maxReadStallUs) maxReadStallUs = gap;
+            prevRead = rd;
+            lastReadAdvUs = now;
+        } else {
+            int64_t gap = now - lastReadAdvUs;
+            if (gap > maxReadStallUs) maxReadStallUs = gap;
+        }
+    }
+    int64_t elapsedUs = rc61NowUs() - t0;
+    int32_t xruns = AAudioStream_getXRunCount(s);
+    int64_t cbFrames = ctx.frames.load();
+    int32_t cbs = ctx.callbacks.load();
+    int64_t maxCbGapMs = ctx.maxCbGapUs.load() / 1000;
+    int64_t maxReadStallMs = maxReadStallUs / 1000;
+    AAudioStream_requestStop(s);
+    AAudioStream_close(s);
+
+    double expected = static_cast<double>(actualRate) * static_cast<double>(elapsedUs) / 1000000.0;
+    double ratio = (expected > 0.0) ? (static_cast<double>(cbFrames) / expected) : 0.0;
+    bool ok = (xruns == 0) && (ratio >= 0.90 && ratio <= 1.10) && (maxCbGapMs <= 100) && (cbs > 0);
+    *passedOut = ok;
+    snprintf(out, outCap, "%s(rate=%d,burst=%d,cap=%d,cb=%d,ratio=%.2f,xruns=%d,maxCbGap=%lldms,maxRdStall=%lldms)",
+             ok ? "OK" : "FAIL", actualRate, burst, cap, cbs, ratio, xruns,
+             static_cast<long long>(maxCbGapMs), static_cast<long long>(maxReadStallMs));
+}
+}  // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_westlake_probe_media_MainActivity_nativeTestAudio44100And48000AAudio(JNIEnv* env, jclass /*cls*/) {
+    void* h = dlopen("libaaudio.so", RTLD_NOW);
+    if (!h) {
+        return env->NewStringUTF("ABSENT:libaaudio_not_present");
+    }
+    dlclose(h);
+
+    char r48[256] = {};
+    char r44[256] = {};
+    bool ok48 = false;
+    bool ok44 = false;
+    runSingleAAudioStutterRate(48000, r48, sizeof(r48), &ok48);
+    runSingleAAudioStutterRate(44100, r44, sizeof(r44), &ok44);
+
+    char combined[600];
+    snprintf(combined, sizeof(combined), "%s:48k=%s,44.1k=%s",
+             (ok48 && ok44) ? "PASS" : "FAIL", r48, r44);
+    return env->NewStringUTF(combined);
 }

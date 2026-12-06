@@ -416,6 +416,18 @@ BEHAVIORAL_WIRE_CONTRACTS: tuple[dict[str, str], ...] = (
         "description": "AVCodec hardware surface decode round-trip",
         "status": "not_implemented",
     },
+    {
+        "name": "oh:behavior:audio-44100-48000-stutter-gate",
+        "adr_ref": "ADR-0010 L1.2 / RC-61",
+        "description": "2s 440Hz sine playback at 48kHz + 44.1kHz (AudioTrack + AAudio): Start ok, zero underruns, +-10% wall-clock, <=100ms head stall, zero OH StartAudioStream/HAL faults",
+        "status": "not_implemented",
+    },
+    {
+        "name": "oh:behavior:dmesg-gpu-fault-sentinel",
+        "adr_ref": "ADR-0010 L1.2",
+        "description": "120-frame GLES3 offscreen shader + texSubImage2D + FBO blit/swap stress with zero new dmesg/hilog adreno GPU faults, hangcheck recover, EGL_BAD_SURFACE, or context resets",
+        "status": "not_implemented",
+    },
 )
 
 
@@ -650,6 +662,238 @@ def parse_oh_audio_devices(hidumper_3009_text: str) -> dict[str, list[str]]:
     return {"outputs": outputs, "inputs": inputs}
 
 
+
+DMESG_GPU_FAULT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"adreno.*gpu\s*fault", re.IGNORECASE),
+    re.compile(r"msm.*gpu\s*fault", re.IGNORECASE),
+    re.compile(r"a6xx.*fault", re.IGNORECASE),
+    re.compile(r"kgsl.*gpu\s*fault", re.IGNORECASE),
+    re.compile(r"mali.*gpu\s*fault", re.IGNORECASE),
+    re.compile(r"hangcheck\s+recover", re.IGNORECASE),
+    re.compile(r"gpu\s+hang", re.IGNORECASE),
+    re.compile(r"arm-smmu.*unhandled\s+context\s+fault", re.IGNORECASE),
+    re.compile(r"EGL_BAD_SURFACE", re.IGNORECASE),
+    re.compile(r"GL_(?:INNOCENT|GUILTY|UNKNOWN)_CONTEXT_RESET_KHR", re.IGNORECASE),
+    re.compile(r"resetStatus=0x825[345]", re.IGNORECASE),
+)
+
+AUDIO_HAL_FAULT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"StartAudioStream\]Start call server failed:4231987170"),
+    re.compile(r"Policy start client failed,\s*reason:\s*-62980126"),
+    re.compile(r"RenderGetVolThresholdImpl.*SndElementReadRange fail"),
+    re.compile(r"ProcessOutputPipeNew\]Invalid paIndex:\s*4294967295"),
+    re.compile(r"RenderSinkInit\]audioRendererSink_ init failed"),
+    re.compile(r"OH_AudioTrack:.*OH Start failed"),
+)
+
+_DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
+
+
+def parse_dmesg_timestamp(line: str) -> float | None:
+    """Extract monotonic seconds from a kernel dmesg line `[ 1234.567890] ...`."""
+    m = _DMESG_TS_RE.match(line.strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def diff_new_dmesg_lines(before_text: str, after_text: str) -> list[str]:
+    """Return kernel dmesg lines emitted strictly after `before_text`."""
+    before_lines = [ln for ln in before_text.splitlines() if ln.strip()]
+    after_lines = [ln for ln in after_text.splitlines() if ln.strip()]
+    if not before_lines:
+        return after_lines
+    last_ts: float | None = None
+    for ln in reversed(before_lines):
+        ts = parse_dmesg_timestamp(ln)
+        if ts is not None:
+            last_ts = ts
+            break
+    before_tail = set(before_lines[-64:])
+    out: list[str] = []
+    for ln in after_lines:
+        ts = parse_dmesg_timestamp(ln)
+        if last_ts is not None and ts is not None:
+            if ts < last_ts:
+                continue
+            if ts == last_ts and ln in before_tail:
+                continue
+            out.append(ln)
+        elif ln not in before_tail:
+            out.append(ln)
+    return out
+
+
+def find_gpu_fault_signatures(lines: list[str]) -> list[str]:
+    """Scan dmesg/hilog lines for Adreno/Mesa/EGL/GLES GPU fault or context-reset signatures."""
+    hits: list[str] = []
+    for ln in lines:
+        if "ExecuteCommand cmd:" in ln or "HDC_LOG:" in ln:
+            continue
+        if any(pat.search(ln) for pat in DMESG_GPU_FAULT_PATTERNS):
+            hits.append(ln.strip()[:240])
+    return hits
+
+
+def find_audio_hal_faults(hilog_lines: list[str]) -> list[str]:
+    """Scan hilog lines for OH audio_host / audio_server StartAudioStream or sink-init faults."""
+    hits: list[str] = []
+    for ln in hilog_lines:
+        if "ExecuteCommand cmd:" in ln or "HDC_LOG:" in ln:
+            continue
+        if any(pat.search(ln) for pat in AUDIO_HAL_FAULT_PATTERNS):
+            hits.append(ln.strip()[:240])
+    return hits
+
+
+def run_audio_stutter_and_gpu_fault_probes(
+    runner: HdcRunner,
+    *,
+    media_apk: Path | None = None,
+    gl_apk: Path | None = None,
+    timeout_s: int = 45,
+) -> dict[str, Any]:
+    """Live-execute Probe 1 (media:audio-44100-48000-stutter-gate) and Probe 2 (gl:dmesg-gpu-fault-sentinel)."""
+    checks: list[dict[str, Any]] = []
+
+    def send_apk(local_apk: Path, remote_apk: str) -> bool:
+        proc = subprocess.run(
+            runner.base_cmd + ["file", "send", local_apk.name, remote_apk],
+            cwd=str(local_apk.parent),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+        return proc.returncode == 0 and "Fail" not in (proc.stdout + proc.stderr)
+
+    # ---- Probe 1: media:audio-44100-48000-stutter-gate ----
+    if media_apk is not None and media_apk.is_file():
+        pkg = "org.westlake.probe.media"
+        remote_dir = "/data/local/tmp/wl_l1_audio_gate"
+        remote_apk = f"{remote_dir}/{media_apk.name}"
+        runner.shell(f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; rm -rf {remote_dir} && mkdir -p {remote_dir}", timeout=20)
+        sent = send_apk(media_apk, remote_apk)
+        inst_ok = False
+        if sent:
+            _, inst_out, _ = runner.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; bm install -p {remote_apk}", timeout=90)
+            inst_ok = "successfully" in inst_out.lower()
+        ability = _resolve_main_ability(runner, pkg) or f"{pkg}.MainActivity"
+        contract_line = ""
+        audio_faults: list[str] = []
+        pipe_count = -1
+        if inst_ok:
+            runner.shell("hilog -r >/dev/null 2>&1 || true", timeout=15)
+            runner.shell(f"aa start -b {pkg} -a {shlex.quote(ability)}", timeout=30)
+            deadline = time.monotonic() + timeout_s
+            hilog_text = ""
+            while time.monotonic() < deadline:
+                time.sleep(2.0)
+                _, hilog_text, _ = runner.shell("hilog -x 2>/dev/null", timeout=30)
+                for ln in hilog_text.splitlines():
+                    if "[WL-CONTRACT] media:audio-44100-48000-stutter-gate " in ln and "HDC_LOG" not in ln:
+                        contract_line = ln.strip()
+                if contract_line and ("[WL-CONTRACT] done" in hilog_text):
+                    break
+            audio_faults = find_audio_hal_faults(hilog_text.splitlines())
+            _, ap_out, _ = runner.shell("hidumper -s 3009 -a -ap 2>/dev/null", timeout=15)
+            m_pipe = re.search(r"TotalPipeNums:\s*(\d+)", ap_out)
+            if m_pipe:
+                pipe_count = int(m_pipe.group(1))
+            runner.shell(f"aa force-stop {pkg} >/dev/null 2>&1 || true; bm uninstall -n {pkg} >/dev/null 2>&1 || true; rm -rf {remote_dir}", timeout=30)
+        passed = bool(contract_line) and (" PASS " in contract_line) and (len(audio_faults) == 0)
+        checks.append({
+            "name": "oh:behavior:audio-44100-48000-stutter-gate",
+            "category": "behavioral",
+            "status": "pass" if passed else "fail",
+            "passed": passed,
+            "pipe_count": pipe_count,
+            "audio_hal_fault_count": len(audio_faults),
+            "audio_hal_fault_sample": audio_faults[:6],
+            "contract_line": contract_line[:400],
+            "detail": (
+                f"contract={'PASS' if ' PASS ' in contract_line else 'FAIL'} "
+                f"oh_audio_pipes={pipe_count} hal_faults={len(audio_faults)} "
+                f"line={contract_line[-220:]}"
+            ),
+        })
+
+    # ---- Probe 2: gl:dmesg-gpu-fault-sentinel ----
+    if gl_apk is not None and gl_apk.is_file():
+        pkg = "org.westlake.probe.glcontracts"
+        remote_dir = "/data/local/tmp/wl_l1_gl_sentinel"
+        remote_apk = f"{remote_dir}/{gl_apk.name}"
+        runner.shell(f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; rm -rf {remote_dir} && mkdir -p {remote_dir}", timeout=20)
+        sent = send_apk(gl_apk, remote_apk)
+        inst_ok = False
+        if sent:
+            _, inst_out, _ = runner.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; bm install -p {remote_apk}", timeout=90)
+            inst_ok = "successfully" in inst_out.lower()
+        ability = _resolve_main_ability(runner, pkg) or f"{pkg}.MainActivity"
+        stress_line = ""
+        verdict_line = ""
+        new_dmesg_count = 0
+        dmesg_faults: list[str] = []
+        hilog_faults: list[str] = []
+        if inst_ok:
+            _, dmesg_before, _ = runner.shell("dmesg 2>/dev/null", timeout=20)
+            runner.shell("hilog -r >/dev/null 2>&1 || true", timeout=15)
+            runner.shell(f"aa start -b {pkg} -a {shlex.quote(ability)}", timeout=30)
+            deadline = time.monotonic() + timeout_s
+            hilog_text = ""
+            while time.monotonic() < deadline:
+                time.sleep(2.0)
+                _, hilog_text, _ = runner.shell("hilog -x 2>/dev/null", timeout=30)
+                for ln in hilog_text.splitlines():
+                    if "HDC_LOG" in ln:
+                        continue
+                    if "[WL-GL-PROBE] check=gles3-fbo-stress " in ln:
+                        stress_line = ln.strip()
+                    if "[WL-GL-PROBE] verdict=" in ln:
+                        verdict_line = ln.strip()
+                if stress_line and verdict_line:
+                    break
+            _, dmesg_after, _ = runner.shell("dmesg 2>/dev/null", timeout=20)
+            new_dmesg = diff_new_dmesg_lines(dmesg_before, dmesg_after)
+            new_dmesg_count = len(new_dmesg)
+            dmesg_faults = find_gpu_fault_signatures(new_dmesg)
+            hilog_faults = find_gpu_fault_signatures(hilog_text.splitlines())
+            runner.shell(f"aa force-stop {pkg} >/dev/null 2>&1 || true; bm uninstall -n {pkg} >/dev/null 2>&1 || true; rm -rf {remote_dir}", timeout=30)
+        stress_ok = "verdict=PASS" in stress_line
+        passed = stress_ok and (len(dmesg_faults) == 0) and (len(hilog_faults) == 0)
+        checks.append({
+            "name": "oh:behavior:dmesg-gpu-fault-sentinel",
+            "category": "behavioral",
+            "status": "pass" if passed else "fail",
+            "passed": passed,
+            "new_dmesg_lines": new_dmesg_count,
+            "dmesg_gpu_fault_count": len(dmesg_faults),
+            "hilog_gpu_fault_count": len(hilog_faults),
+            "dmesg_gpu_fault_sample": dmesg_faults[:6],
+            "hilog_gpu_fault_sample": hilog_faults[:6],
+            "stress_line": stress_line[:400],
+            "verdict_line": verdict_line[:240],
+            "detail": (
+                f"gles3_stress={'PASS' if stress_ok else 'FAIL'} "
+                f"new_dmesg_lines={new_dmesg_count} dmesg_gpu_faults={len(dmesg_faults)} "
+                f"hilog_gpu_faults={len(hilog_faults)} {stress_line[-180:]}"
+            ),
+        })
+
+    return {
+        "generated_at": utc_now(),
+        "passed": all(c["passed"] for c in checks) and bool(checks),
+        "passed_count": sum(1 for c in checks if c["passed"]),
+        "total_count": len(checks),
+        "checks": checks,
+    }
+
+
 def _index_l2_results(l2_doc: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     idx: dict[str, dict[str, Any]] = {}
     if not l2_doc:
@@ -861,6 +1105,47 @@ def evaluate_behavioral_from_l2(
             "status": "not_run",
             "passed": False,
             "detail": "media-contracts L2 probe result not supplied",
+        })
+
+    # 8. Audio 44.1kHz + 48kHz stutter & StartAudioStream gate
+    stutter = idx.get("media-contracts/media:audio-44100-48000-stutter-gate")
+    if stutter is not None:
+        ok = bool(stutter.get("passed"))
+        checks.append({
+            "name": "oh:behavior:audio-44100-48000-stutter-gate",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": f"stutter-gate={'PASS' if ok else 'FAIL'}: {str(stutter.get('verdict', ''))[:200]}",
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:audio-44100-48000-stutter-gate",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "media-contracts/media:audio-44100-48000-stutter-gate L2 result not supplied",
+        })
+
+    # 9. GLES3 FBO stress + host dmesg GPU fault sentinel
+    gl_stress = idx.get("gl-contracts")
+    if gl_stress is not None:
+        verdict_txt = str(gl_stress.get("verdict", ""))
+        ok = bool(gl_stress.get("passed")) and not find_gpu_fault_signatures([verdict_txt])
+        checks.append({
+            "name": "oh:behavior:dmesg-gpu-fault-sentinel",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": f"gl-contracts={'PASS' if ok else 'FAIL'} ({verdict_txt[:160]})",
+        })
+    else:
+        checks.append({
+            "name": "oh:behavior:dmesg-gpu-fault-sentinel",
+            "category": "behavioral",
+            "status": "not_run",
+            "passed": False,
+            "detail": "gl-contracts L2 result not supplied",
         })
 
     return checks
@@ -1132,6 +1417,14 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--l2-results", type=Path, help="Optional L2 probe-results.json from run_suite.py for GL/WMS/Audio/AVCodec behavioral checks")
     p_probe.add_argument("--out", type=Path, help="Optional output JSON report path")
 
+    p_ag = sub.add_parser("probe-audio-gpu", help="Run live Probe 1 (media:audio-44100-48000-stutter-gate) and Probe 2 (gl:dmesg-gpu-fault-sentinel)")
+    p_ag.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
+    p_ag.add_argument("--serial", required=True, help="Device serial/target")
+    p_ag.add_argument("--media-apk", type=Path, help="Path to media-contracts-probe.apk with stutter gate")
+    p_ag.add_argument("--gl-apk", type=Path, help="Path to gl-contracts-probe.apk with GLES3 FBO stress")
+    p_ag.add_argument("--timeout", type=int, default=45, help="Per-probe timeout seconds")
+    p_ag.add_argument("--out", type=Path, help="Optional output JSON report path")
+
     p_beh = sub.add_parser("probe-behavior", help="Run liveness + all 7 behavioral OH host wire-contract probes (ADR-0010 L1.2)")
     p_beh.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
     p_beh.add_argument("--serial", required=True, help="Device serial/target")
@@ -1174,6 +1467,23 @@ def main(argv: list[str] | None = None) -> int:
             f"missing={len(manifest['missing_libs'])} device={manifest['device'].get('fullname', '?')}"
         )
         return 0
+
+    if args.cmd == "probe-audio-gpu":
+        runner = HdcRunner(args.hdc, args.serial)
+        report = run_audio_stutter_and_gpu_fault_probes(
+            runner,
+            media_apk=args.media_apk,
+            gl_apk=args.gl_apk,
+            timeout_s=args.timeout,
+        )
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        for chk in report["checks"]:
+            status = "PASS" if chk["passed"] else "FAIL"
+            print(f"[{status}] {chk['name']}: {chk['detail']}")
+        print(f"audio_gpu_probes={report['passed_count']}/{report['total_count']} passed={report['passed']}")
+        return 0 if report["passed"] else 1
 
     if args.cmd in ("probe-device", "probe-behavior"):
         runner = HdcRunner(args.hdc, args.serial)

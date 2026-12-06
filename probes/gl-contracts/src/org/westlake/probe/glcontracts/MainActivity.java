@@ -10,6 +10,11 @@ import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
+import android.opengl.GLES30;
+import android.opengl.GLES32;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -195,10 +200,262 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         main.postDelayed(() -> {
             verdict("terminate-keeps-display", drawn >= drawnBefore + 30 && consumed >= consumedBefore + 10,
                     "drawn " + drawnBefore + "->" + drawn + " consumed " + consumedBefore + "->" + consumed);
+            runGles3FboStressPass();
             answerCompiledCode();
             System.err.println(TAG + "verdict=" + (allPass ? "ALL_PASS" : "SOME_FAIL"));
             producing = false;
         }, 2000);
+    }
+
+
+    /**
+     * Permanent L2 GPU fault sentinel companion (gl:dmesg-gpu-fault-sentinel):
+     * Runs a 120-frame GLES3 offscreen shader + glTexSubImage2D texture upload + FBO render
+     * + glBlitFramebuffer + eglSwapBuffers stress pass and verifies:
+     *   - zero EGL_BAD_SURFACE (0x300D) / EGL_CONTEXT_LOST (0x300E),
+     *   - zero GL_GUILTY/INNOCENT/UNKNOWN_CONTEXT_RESET_KHR (glGetGraphicsResetStatus == 0),
+     *   - zero GL errors and non-zero glReadPixels command-stream retirement.
+     * Paired with host dmesg before/after diff in oh_wire_contract.py.
+     */
+    private void runGles3FboStressPass() {
+        final String[] detailHolder = new String[1];
+        final boolean[] passHolder = new boolean[1];
+        Thread stressThread = new Thread(() -> {
+            final int W = 256, H = 256, FRAMES = 120;
+            EGLDisplay dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            int[] ver = new int[2];
+            if (!EGL14.eglInitialize(dpy, ver, 0, ver, 1)) {
+                detailHolder[0] = "eglInitialize_failed=0x" + Integer.toHexString(EGL14.eglGetError());
+                return;
+            }
+            int[] cfgAttr = {
+                    EGL14.EGL_RENDERABLE_TYPE, 0x0040 /* EGL_OPENGL_ES3_BIT_KHR */,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_NONE
+            };
+            EGLConfig[] cfgs = new EGLConfig[1];
+            int[] num = new int[1];
+            if (!EGL14.eglChooseConfig(dpy, cfgAttr, 0, cfgs, 0, 1, num, 0) || num[0] <= 0) {
+                detailHolder[0] = "eglChooseConfig_es3_failed=0x" + Integer.toHexString(EGL14.eglGetError());
+                return;
+            }
+            EGLContext ctx = EGL14.eglCreateContext(dpy, cfgs[0], EGL14.EGL_NO_CONTEXT,
+                    new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
+            EGLSurface pbuf = EGL14.eglCreatePbufferSurface(dpy, cfgs[0],
+                    new int[]{EGL14.EGL_WIDTH, W, EGL14.EGL_HEIGHT, H, EGL14.EGL_NONE}, 0);
+            if (ctx == EGL14.EGL_NO_CONTEXT || pbuf == EGL14.EGL_NO_SURFACE) {
+                detailHolder[0] = "create_es3_ctx_or_pbuf_failed=0x" + Integer.toHexString(EGL14.eglGetError());
+                if (pbuf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, pbuf);
+                if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
+                return;
+            }
+            if (!EGL14.eglMakeCurrent(dpy, pbuf, pbuf, ctx)) {
+                detailHolder[0] = "eglMakeCurrent_failed=0x" + Integer.toHexString(EGL14.eglGetError());
+                EGL14.eglDestroySurface(dpy, pbuf);
+                EGL14.eglDestroyContext(dpy, ctx);
+                return;
+            }
+
+            int prog = 0;
+            int[] tex = new int[2];
+            int[] fbo = new int[1];
+            try {
+                final String vsSrc =
+                        "#version 300 es\n"
+                        + "layout(location=0) in vec2 aPos;\n"
+                        + "out vec2 vUv;\n"
+                        + "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+                final String fsSrc =
+                        "#version 300 es\n"
+                        + "precision mediump float;\n"
+                        + "uniform sampler2D uTex;\n"
+                        + "uniform float uPhase;\n"
+                        + "in vec2 vUv;\n"
+                        + "out vec4 oColor;\n"
+                        + "void main() {\n"
+                        + "  vec2 d = vec2(1.0 / 256.0, 1.0 / 256.0);\n"
+                        + "  vec4 c = (texture(uTex, vUv) + texture(uTex, vUv + d) + texture(uTex, vUv - d)) / 3.0;\n"
+                        + "  float w = 0.25 + 0.25 * sin(uPhase + vUv.x * 6.2831);\n"
+                        + "  oColor = vec4(clamp(c.r + w, 0.05, 1.0), clamp(c.g + 0.2, 0.05, 1.0), clamp(c.b + 0.1, 0.05, 1.0), 1.0);\n"
+                        + "}\n";
+
+                int vs = compileEs3Shader(GLES30.GL_VERTEX_SHADER, vsSrc);
+                int fs = compileEs3Shader(GLES30.GL_FRAGMENT_SHADER, fsSrc);
+                prog = GLES30.glCreateProgram();
+                GLES30.glAttachShader(prog, vs);
+                GLES30.glAttachShader(prog, fs);
+                GLES30.glLinkProgram(prog);
+                GLES30.glDeleteShader(vs);
+                GLES30.glDeleteShader(fs);
+                int[] linked = new int[1];
+                GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, linked, 0);
+                if (linked[0] == 0) {
+                    detailHolder[0] = "glLinkProgram_failed:" + GLES30.glGetProgramInfoLog(prog);
+                    return;
+                }
+
+                GLES30.glGenTextures(2, tex, 0);
+                // Source upload texture
+                ByteBuffer initPx = ByteBuffer.allocateDirect(W * H * 4);
+                for (int i = 0; i < W * H; i++) {
+                    initPx.put((byte) (i & 0xFF));
+                    initPx.put((byte) ((i >> 3) & 0xFF));
+                    initPx.put((byte) 0x60);
+                    initPx.put((byte) 0xFF);
+                }
+                initPx.flip();
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0]);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, W, H, 0,
+                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, initPx);
+
+                // FBO target texture
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[1]);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST);
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, W, H, 0,
+                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null);
+
+                GLES30.glGenFramebuffers(1, fbo, 0);
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[0]);
+                GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                        GLES30.GL_TEXTURE_2D, tex[1], 0);
+                int fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER);
+                if (fboStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    detailHolder[0] = "fbo_incomplete=0x" + Integer.toHexString(fboStatus);
+                    return;
+                }
+
+                float[] quad = {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f};
+                FloatBuffer quadBuf = ByteBuffer.allocateDirect(quad.length * 4)
+                        .order(ByteOrder.nativeOrder()).asFloatBuffer();
+                quadBuf.put(quad).position(0);
+
+                final int stripH = 32;
+                ByteBuffer stripPx = ByteBuffer.allocateDirect(W * stripH * 4);
+                ByteBuffer readPx = ByteBuffer.allocateDirect(4);
+                int uPhaseLoc = GLES30.glGetUniformLocation(prog, "uPhase");
+                int uTexLoc = GLES30.glGetUniformLocation(prog, "uTex");
+                String renderer = GLES30.glGetString(GLES30.GL_RENDERER);
+                String glVer = GLES30.glGetString(GLES30.GL_VERSION);
+
+                int completed = 0;
+                int lastPixel = 0;
+                int lastEglErr = EGL14.EGL_SUCCESS;
+                int lastGlErr = GLES30.GL_NO_ERROR;
+                int resetStatus = GLES30.GL_NO_ERROR;
+
+                for (int f = 0; f < FRAMES; f++) {
+                    stripPx.clear();
+                    byte rByte = (byte) ((f * 7 + 40) & 0xFF);
+                    byte gByte = (byte) ((f * 11 + 80) & 0xFF);
+                    for (int i = 0; i < W * stripH; i++) {
+                        stripPx.put(rByte);
+                        stripPx.put(gByte);
+                        stripPx.put((byte) 0x90);
+                        stripPx.put((byte) 0xFF);
+                    }
+                    stripPx.flip();
+
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0]);
+                    int yOff = (f * stripH) % H;
+                    GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, yOff, W, stripH,
+                            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, stripPx);
+
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[0]);
+                    GLES30.glViewport(0, 0, W, H);
+                    GLES30.glUseProgram(prog);
+                    GLES30.glUniform1i(uTexLoc, 0);
+                    GLES30.glUniform1f(uPhaseLoc, f * 0.1f);
+                    GLES30.glEnableVertexAttribArray(0);
+                    GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadBuf);
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+
+                    // Blit offscreen FBO -> Pbuffer default framebuffer & swap
+                    GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, fbo[0]);
+                    GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0);
+                    GLES30.glBlitFramebuffer(0, 0, W, H, 0, 0, W, H,
+                            GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST);
+
+                    if ((f % 30) == 29) {
+                        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0);
+                        readPx.clear();
+                        GLES30.glReadPixels(W / 2, H / 2, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readPx);
+                        lastPixel = ((readPx.get(0) & 0xFF) << 24)
+                                | ((readPx.get(1) & 0xFF) << 16)
+                                | ((readPx.get(2) & 0xFF) << 8)
+                                | (readPx.get(3) & 0xFF);
+                    }
+
+                    if (!EGL14.eglSwapBuffers(dpy, pbuf)) {
+                        lastEglErr = EGL14.eglGetError();
+                        detailHolder[0] = "eglSwapBuffers_fail_frame=" + f + " eglErr=0x" + Integer.toHexString(lastEglErr);
+                        return;
+                    }
+                    lastGlErr = GLES30.glGetError();
+                    if (lastGlErr != GLES30.GL_NO_ERROR) {
+                        detailHolder[0] = "glGetError_frame=" + f + " glErr=0x" + Integer.toHexString(lastGlErr);
+                        return;
+                    }
+                    try {
+                        resetStatus = GLES32.glGetGraphicsResetStatus();
+                    } catch (Throwable ignored) {
+                        resetStatus = GLES30.GL_NO_ERROR;
+                    }
+                    if (resetStatus != GLES30.GL_NO_ERROR) {
+                        detailHolder[0] = "context_reset_frame=" + f + " resetStatus=0x" + Integer.toHexString(resetStatus);
+                        return;
+                    }
+                    completed++;
+                }
+
+                boolean nonZeroPixel = (lastPixel & 0xFFFFFF00) != 0;
+                passHolder[0] = (completed == FRAMES) && nonZeroPixel
+                        && (lastEglErr == EGL14.EGL_SUCCESS) && (lastGlErr == GLES30.GL_NO_ERROR)
+                        && (resetStatus == GLES30.GL_NO_ERROR);
+                detailHolder[0] = "frames=" + completed + "/" + FRAMES
+                        + " texUploads=" + completed + " fboBlits=" + completed
+                        + " resetStatus=0x" + Integer.toHexString(resetStatus)
+                        + " eglErr=0x" + Integer.toHexString(lastEglErr)
+                        + " glErr=0x" + Integer.toHexString(lastGlErr)
+                        + " pixel=0x" + Integer.toHexString(lastPixel)
+                        + " renderer=" + (renderer != null ? renderer.replace(' ', '_') : "?")
+                        + " gl=" + (glVer != null ? glVer.replace(' ', '_') : "?");
+            } catch (Throwable t) {
+                detailHolder[0] = "exc=" + t.getClass().getSimpleName() + ":" + t.getMessage();
+            } finally {
+                if (fbo[0] != 0) GLES30.glDeleteFramebuffers(1, fbo, 0);
+                if (tex[0] != 0 || tex[1] != 0) GLES30.glDeleteTextures(2, tex, 0);
+                if (prog != 0) GLES30.glDeleteProgram(prog);
+                EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                EGL14.eglDestroySurface(dpy, pbuf);
+                EGL14.eglDestroyContext(dpy, ctx);
+            }
+        }, "GlGles3Stress");
+        stressThread.start();
+        try {
+            stressThread.join(15000);
+        } catch (InterruptedException ignored) {}
+        verdict("gles3-fbo-stress", passHolder[0],
+                detailHolder[0] != null ? detailHolder[0] : "timeout_or_no_detail");
+    }
+
+    private static int compileEs3Shader(int type, String src) {
+        int s = GLES30.glCreateShader(type);
+        GLES30.glShaderSource(s, src);
+        GLES30.glCompileShader(s);
+        int[] ok = new int[1];
+        GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            String log = GLES30.glGetShaderInfoLog(s);
+            GLES30.glDeleteShader(s);
+            throw new IllegalStateException("shader compile failed (" + type + "): " + log);
+        }
+        return s;
     }
 
     /** Whether this app's own code runs compiled: ART's view of the APK's compiled state. */
