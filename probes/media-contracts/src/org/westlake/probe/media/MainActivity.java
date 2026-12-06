@@ -18,6 +18,7 @@ import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import android.widget.TextView;
@@ -57,6 +58,7 @@ public class MainActivity extends Activity {
     private static native Surface nativeGetAospSurface(long readerHandle);
     private static native void nativeDestroyAospImageReader(long readerHandle);
     private static native String nativeTestRc61AAudioContinuity();
+    private static native String nativeTestAudio44100And48000AAudio();
 
     private interface Check {
         String run() throws Throwable;
@@ -156,6 +158,7 @@ public class MainActivity extends Activity {
         check("jni:android.media.ImageReader", () -> decodeToImageReader(largePath));
         check("media:imagereader-hardwarebuffer", () -> imageReaderHardwareBuffer());
         check("media:rc58-configure-aosp-surface-no-segv", () -> rc58ConfigureAospSurface());
+        check("media:audio-44100-48000-stutter-gate", () -> audio44100And48000StutterGate());
         check("media:rc61-aaudio-zero-xrun", () -> {
             String res = nativeTestRc61AAudioContinuity();
             if (res == null) throw new IllegalStateException("nativeTestRc61AAudioContinuity returned null");
@@ -189,6 +192,186 @@ public class MainActivity extends Activity {
         // Last, so that a decoder that takes the process down cannot cost the other rows a result.
         check("media:decode-audio", () -> decodeAudio(path));
         line("done", "", "");
+    }
+
+
+    /**
+     * Permanent L2 audio gate (media:audio-44100-48000-stutter-gate):
+     * Plays 2.0 s of 440 Hz stereo sine wave at BOTH 48000 Hz and 44100 Hz via AudioTrack
+     * (and exercises AAudio via JNI when libaaudio.so is present). Asserts:
+     *   1. Stream start succeeds and playback head advances (catches OH StartAudioStream failures
+     *      such as OP6T -62980126 / 4231987170 that silent short AudioTrack writes otherwise mask),
+     *   2. getUnderrunCount() == 0 (bounded threshold 0),
+     *   3. Wall-clock elapsed duration matches nominal 2000 ms PCM duration within +-10%
+     *      ([1800, 2200] ms), catching clock stalls and silent-discard sinks,
+     *   4. Playback head advances continuously with max stall interval <= 100 ms.
+     */
+    private static String audio44100And48000StutterGate() throws Throwable {
+        StringBuilder summary = new StringBuilder();
+        StringBuilder failures = new StringBuilder();
+
+        for (int rate : new int[]{48000, 44100}) {
+            String r = runSingleAudioTrackStutterGate(rate);
+            if (summary.length() > 0) summary.append("; ");
+            summary.append("AT").append(rate).append("=").append(r);
+            if (!r.startsWith("OK(")) {
+                if (failures.length() > 0) failures.append("; ");
+                failures.append("AT").append(rate).append(":").append(r);
+            }
+        }
+
+        String aaudio = nativeTestAudio44100And48000AAudio();
+        if (aaudio == null) aaudio = "FAIL:null_jni_return";
+        summary.append("; AA=").append(aaudio);
+        if (!aaudio.startsWith("PASS:") && !aaudio.startsWith("ABSENT:")) {
+            if (failures.length() > 0) failures.append("; ");
+            failures.append("AA:").append(aaudio);
+        }
+
+        if (failures.length() > 0) {
+            throw new IllegalStateException(failures.toString() + " | all=[" + summary + "]");
+        }
+        return summary.toString();
+    }
+
+    private static String runSingleAudioTrackStutterGate(int rate) {
+        final int durationSec = 2;
+        final long totalFrames = (long) rate * durationSec;
+        final int channels = 2;
+        final int bytesPerFrame = channels * 2;
+        int minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) {
+            return "FAIL(minBuf=" + minBuf + ")";
+        }
+        int bufBytes = Math.max(minBuf * 2, (rate / 10) * bytesPerFrame); // >= 100 ms ring
+        AudioTrack track = null;
+        try {
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build())
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                return "FAIL(init_state=" + track.getState() + ")";
+            }
+
+            final int chunkFrames = rate / 50; // 20 ms chunks (960 @ 48k, 882 @ 44.1k)
+            short[] pcm = new short[chunkFrames * channels];
+            double phase = 0.0;
+            final double step = 2.0 * Math.PI * 440.0 / rate;
+
+            long tStart = SystemClock.elapsedRealtime();
+            track.play();
+            int playState = track.getPlayState();
+            if (playState != AudioTrack.PLAYSTATE_PLAYING) {
+                return "FAIL(playState=" + playState + ")";
+            }
+
+            long framesWritten = 0;
+            long lastHead = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+            long lastHeadAdvanceMs = tStart;
+            long firstHeadAdvanceMs = -1;
+            long maxHeadStallMs = 0;
+            long lastWriteProgressMs = tStart;
+
+            while (framesWritten < totalFrames) {
+                int nFrames = (int) Math.min(chunkFrames, totalFrames - framesWritten);
+                for (int i = 0; i < nFrames; i++) {
+                    short v = (short) (1200.0 * Math.sin(phase));
+                    pcm[2 * i] = v;
+                    pcm[2 * i + 1] = v;
+                    phase += step;
+                    if (phase > 2.0 * Math.PI) phase -= 2.0 * Math.PI;
+                }
+                int sampleOff = 0;
+                int sampleRem = nFrames * channels;
+                while (sampleRem > 0) {
+                    int w = track.write(pcm, sampleOff, sampleRem, AudioTrack.WRITE_NON_BLOCKING);
+                    long now = SystemClock.elapsedRealtime();
+                    long head = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+                    if (head > lastHead) {
+                        if (firstHeadAdvanceMs < 0) firstHeadAdvanceMs = now;
+                        long stall = now - lastHeadAdvanceMs;
+                        if (firstHeadAdvanceMs > 0 && stall > maxHeadStallMs) {
+                            maxHeadStallMs = stall;
+                        }
+                        lastHead = head;
+                        lastHeadAdvanceMs = now;
+                    } else if (firstHeadAdvanceMs > 0) {
+                        long stall = now - lastHeadAdvanceMs;
+                        if (stall > maxHeadStallMs) maxHeadStallMs = stall;
+                    }
+
+                    if (w < 0) {
+                        return "FAIL(write_err=" + w + ",head=" + lastHead + ",written=" + framesWritten + ")";
+                    }
+                    if (w > 0) {
+                        sampleOff += w;
+                        sampleRem -= w;
+                        framesWritten += w / channels;
+                        lastWriteProgressMs = now;
+                    } else {
+                        if (now - lastWriteProgressMs > 500) {
+                            int ur = track.getUnderrunCount();
+                            return "FAIL(drain_stall_500ms,playState=" + track.getPlayState()
+                                    + ",head=" + lastHead + ",written=" + framesWritten + "/" + totalFrames
+                                    + ",underruns=" + ur + ",wall=" + (now - tStart) + "ms)";
+                        }
+                        try { Thread.sleep(2); } catch (InterruptedException ignored) {}
+                    }
+                }
+            }
+
+            // Wait briefly for buffered tail to play out (up to 500 ms).
+            long drainDeadline = SystemClock.elapsedRealtime() + 500;
+            long targetHead = (long) (totalFrames * 0.90);
+            while (SystemClock.elapsedRealtime() < drainDeadline) {
+                long now = SystemClock.elapsedRealtime();
+                long head = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+                if (head > lastHead) {
+                    if (firstHeadAdvanceMs < 0) firstHeadAdvanceMs = now;
+                    long stall = now - lastHeadAdvanceMs;
+                    if (firstHeadAdvanceMs > 0 && stall > maxHeadStallMs) maxHeadStallMs = stall;
+                    lastHead = head;
+                    lastHeadAdvanceMs = now;
+                }
+                if (lastHead >= targetHead) break;
+                try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+            }
+
+            long wallMs = SystemClock.elapsedRealtime() - tStart;
+            int underruns = track.getUnderrunCount();
+            track.stop();
+
+            final long nominalMs = durationSec * 1000L;
+            final boolean headOk = lastHead >= targetHead;
+            final boolean wallOk = wallMs >= (long) (nominalMs * 0.90) && wallMs <= (long) (nominalMs * 1.10);
+            final boolean underrunOk = underruns == 0;
+            final boolean stallOk = firstHeadAdvanceMs > 0 && maxHeadStallMs <= 100;
+
+            String metrics = "wall=" + wallMs + "ms,head=" + lastHead + "/" + totalFrames
+                    + ",underruns=" + underruns + ",maxStall=" + maxHeadStallMs + "ms";
+            if (!headOk || !wallOk || !underrunOk || !stallOk) {
+                return "FAIL(" + metrics + ",headOk=" + headOk + ",wallOk=" + wallOk
+                        + ",urOk=" + underrunOk + ",stallOk=" + stallOk + ")";
+            }
+            return "OK(" + metrics + ")";
+        } catch (Throwable t) {
+            return "FAIL(exc=" + t.getClass().getSimpleName() + ":" + t.getMessage() + ")";
+        } finally {
+            if (track != null) {
+                try { track.release(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     /**
