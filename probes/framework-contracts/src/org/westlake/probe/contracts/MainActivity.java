@@ -858,6 +858,70 @@ public class MainActivity extends Activity {
             }
             return "ScriptIntrinsicBlur r=10 verified: left=" + leftR + " mid=" + midR + " right=" + rightR;
         });
+        // RC-70: Device-encrypted (DE, el1) and credential-encrypted (CE, el2) data dirs must be
+        // distinct paths; deleting a legacy CE file after writing its DE counterpart (Official GMS
+        // Chimera current_config.fb migration pattern) must leave the DE file intact.
+        check("storage:rc70-de-ce-data-dir-distinct", () -> {
+            android.content.pm.ApplicationInfo ai = getPackageManager().getApplicationInfo(getPackageName(), 0);
+            String de = ai.deviceProtectedDataDir;
+            String ce = ai.dataDir;
+            if (de == null || ce == null || de.isEmpty() || ce.isEmpty()) {
+                throw fail("missing DE/CE dir: de=" + de + " ce=" + ce);
+            }
+            if (de.equals(ce)) {
+                throw fail("DE and CE data dirs are aliased to the same path: " + de);
+            }
+            android.content.Context deCtx = createDeviceProtectedStorageContext();
+            java.io.File deDir = deCtx.getDir("rc70_chimera", MODE_PRIVATE);
+            java.io.File ceDir = getDir("rc70_chimera", MODE_PRIVATE);
+            if (deDir.getAbsolutePath().equals(ceDir.getAbsolutePath())) {
+                throw fail("DE and CE getDir resolved to identical path: " + deDir);
+            }
+            java.io.File deFile = new java.io.File(deDir, "current_config.fb");
+            java.io.File ceFile = new java.io.File(ceDir, "current_config.fb");
+            byte[] payload = "rc70-chimera-de-ok".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(deFile)) {
+                    fos.write(payload);
+                }
+                // Simulate CE legacy cleanup immediately after DE write.
+                //noinspection ResultOfMethodCallIgnored
+                ceFile.delete();
+                if (!deFile.exists() || deFile.length() != payload.length) {
+                    throw fail("CE delete destroyed DE file! exists=" + deFile.exists()
+                            + " len=" + deFile.length());
+                }
+                byte[] readBack = java.nio.file.Files.readAllBytes(deFile.toPath());
+                if (!java.util.Arrays.equals(payload, readBack)) {
+                    throw fail("DE file contents corrupted after CE cleanup");
+                }
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                deFile.delete();
+                //noinspection ResultOfMethodCallIgnored
+                ceFile.delete();
+            }
+            return "de=" + de + " ce=" + ce + " deFilePreservedAfterCeDelete=true";
+        });
+        // RC-71: SafetyCenterManager (framework-permission-s.jar) must be non-null via
+        // getSystemService(SafetyCenterManager.class) and honestly report disabled on OH,
+        // preventing null-manager NPEs in Official GMS credential ModuleInitializer.
+        check("svc:rc71-safety-center-manager-nonnull", () -> {
+            Class<?> scmClass = Class.forName("android.safetycenter.SafetyCenterManager");
+            Object scm = getSystemService(scmClass);
+            if (scm == null) {
+                throw fail("getSystemService(SafetyCenterManager.class) returned null");
+            }
+            Object enabled = scmClass.getMethod("isSafetyCenterEnabled").invoke(scm);
+            if (!(enabled instanceof Boolean) || ((Boolean) enabled)) {
+                throw fail("expected isSafetyCenterEnabled()==false on OH, got " + enabled);
+            }
+            Object data = scmClass.getMethod("getSafetyCenterData").invoke(scm);
+            if (data == null) {
+                throw fail("getSafetyCenterData() returned null");
+            }
+            return "SafetyCenterManager non-null, isSafetyCenterEnabled=false, data=" + data.getClass().getSimpleName();
+        });
         // An activity that calls recreate() is destroyed and a new instance brought up with the
         // state it saved, as when an app applies a new theme or language.
         check("am:recreate", () -> {
