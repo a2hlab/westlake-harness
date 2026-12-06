@@ -448,16 +448,49 @@ public class MainActivity extends Activity {
                 final String detail = "removedAndReadded=true drawn=" + drawn + " sameActivityToken=true";
                 mMainHandler.post(() -> {
                     emit("wms:rc56-relaunch-preserve-window-false", ok ? "PASS" : "FAIL", detail, sb);
-                    finishProbe(sb, replacement);
+                    runRc72SingleTopInitNewIntent(sb, replacement);
                 });
             } catch (Throwable t) {
                 mMainHandler.post(() -> {
                     emit("wms:rc56-relaunch-preserve-window-false", "FAIL",
                             t.getClass().getSimpleName() + ": " + t.getMessage(), sb);
-                    finishProbe(sb, replacement);
+                    runRc72SingleTopInitNewIntent(sb, replacement);
                 });
             }
         }, "rc56-watch").start();
+    }
+
+    private void runRc72SingleTopInitNewIntent(StringBuilder sb, TextView view) {
+        SingleTopInitActivity.sNewIntentLatch = new java.util.concurrent.CountDownLatch(1);
+        SingleTopInitActivity.sReceivedTag = null;
+        try {
+            android.content.Intent i = new android.content.Intent(this, SingleTopInitActivity.class);
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            emit("wms:rc72-singletop-newintent-during-init", "FAIL",
+                    "startActivity threw " + t.getClass().getSimpleName() + ": " + t.getMessage(), sb);
+            finishProbe(sb, view);
+            return;
+        }
+        new Thread(() -> {
+            try {
+                boolean got = SingleTopInitActivity.sNewIntentLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                String tag = SingleTopInitActivity.sReceivedTag;
+                final boolean ok = got && "delivered".equals(tag);
+                final String detail = "delivered=" + got + " tag=" + tag;
+                mMainHandler.post(() -> {
+                    emit("wms:rc72-singletop-newintent-during-init", ok ? "PASS" : "FAIL", detail, sb);
+                    finishProbe(sb, view);
+                });
+            } catch (Throwable t) {
+                mMainHandler.post(() -> {
+                    emit("wms:rc72-singletop-newintent-during-init", "FAIL",
+                            t.getClass().getSimpleName() + ": " + t.getMessage(), sb);
+                    finishProbe(sb, view);
+                });
+            }
+        }, "rc72-watch").start();
     }
 
     private void finishProbe(StringBuilder sb, TextView view) {
