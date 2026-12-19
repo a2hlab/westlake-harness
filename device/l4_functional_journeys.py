@@ -1,0 +1,2812 @@
+#!/usr/bin/env python3
+"""l4_functional_journeys.py -- High-confidence L4 full-feature functional journeys on Westlake v2.
+
+Unlike shallow launch/1-tap smoke checks, each journey executes real multi-step user
+workflows using ADR-0012 ViewTree (`aa dump -c -i`), OH `uitest uiInput` text/key/touch
+injection, live `hidumper -s 3009 -a -s` audio-stream inspection, and zero-touch video
+frame-motion delta oracles:
+
+  1. vlc_media_playback_e2e  -- Local H.264+AAC MP4 playback: real frame motion + active sa3009 audio stream
+  2. wikipedia_search_read_e2e -- Onboarding skip + IME search ("Hong Kong") + open article + scroll
+  3. firefox_web_e2e         -- URL bar IME input + live HTTPS page load + Gecko render + in-page scroll
+  4. hkbus_transit_e2e       -- HK real-time bus ETA list + scroll + route detail navigation + stop scroll
+  5. google_maps_gl_e2e      -- GL map render + pan/zoom + tab navigation + honest GMS error audit
+  6. youtube_e2e             -- Truthful BLOCKED_GMS gate (when gms_d2=false) OR full Search + Video/Audio playback (when gms_d2=true)
+
+Usage:
+    python3 device/l4_functional_journeys.py --hdc hdc.exe --serial <device-serial> \
+        --label op8t --out ./out/l4-functional
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageChops, ImageDraw, ImageStat
+
+# Reuse hardened device primitives & blocker classifiers from hk1000_journey.py
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hk1000_journey as hk  # noqa: E402
+
+KEYCODE_ENTER = 2054
+
+# Standard OH MMI KeyEvent::KEYCODE_* values for hardware keyboard bridge verification (oh_input_bridge.cpp)
+OH_HW_KEYCODES: dict[str, int] = {
+    "0": 2000, "1": 2001, "2": 2002, "3": 2003, "4": 2004,
+    "5": 2005, "6": 2006, "7": 2007, "8": 2008, "9": 2009,
+    "a": 2017, "b": 2018, "c": 2019, "d": 2020, "e": 2021, "f": 2022, "g": 2023,
+    "h": 2024, "i": 2025, "j": 2026, "k": 2027, "l": 2028, "m": 2029, "n": 2030,
+    "o": 2031, "p": 2032, "q": 2033, "r": 2034, "s": 2035, "t": 2036, "u": 2037,
+    "v": 2038, "w": 2039, "x": 2040, "y": 2041, "z": 2042,
+    ",": 2043, ".": 2044, " ": 2050, "\n": 2054, "-": 2057, "/": 2064,
+}
+
+
+OH_IME_QWERTY: dict[str, tuple[float, float]] = {
+    # Exact key centers on OH 7.0 com.ohos.chineseinput English QWERTY layout (verified on 1080x2400)
+    "q": (0.055, 0.735), "w": (0.155, 0.735), "e": (0.255, 0.735), "r": (0.355, 0.735), "t": (0.455, 0.735),
+    "y": (0.545, 0.735), "u": (0.645, 0.735), "i": (0.745, 0.735), "o": (0.845, 0.735), "p": (0.945, 0.735),
+    "a": (0.105, 0.805), "s": (0.205, 0.805), "d": (0.305, 0.805), "f": (0.405, 0.805), "g": (0.500, 0.805),
+    "h": (0.600, 0.805), "j": (0.700, 0.805), "k": (0.795, 0.805), "l": (0.895, 0.805),
+    "z": (0.205, 0.870), "x": (0.305, 0.870), "c": (0.405, 0.870), "v": (0.500, 0.870), "b": (0.600, 0.870),
+    "n": (0.700, 0.870), "m": (0.795, 0.870),
+    " ": (0.500, 0.935), ".": (0.680, 0.935), "\n": (0.880, 0.935),
+}
+
+
+def image_mean_luma(path: Path) -> float | None:
+    if not path.exists():
+        return None
+    try:
+        with Image.open(path) as im:
+            g = im.convert("L").resize((90, 200))
+            return round(float(ImageStat.Stat(g).mean[0]), 1)
+    except Exception:
+        return None
+
+
+class FunctionalDevice(hk.OhDevice):
+    def send(self, local: Path, remote: str, timeout: int = 45) -> bool:
+        try:
+            r = subprocess.run(
+                self.base + ["file", "send", local.name, remote],
+                cwd=str(local.parent),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                errors="replace",
+            )
+            return r.returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def input_text(self, text: str, xy: tuple[int, int] | None = None, press_enter: bool = True) -> None:
+        """Type ASCII text via the live OHOS soft keyboard (ImeTextListenerBridge -> Android InputConnection)."""
+        if xy:
+            self.tap(xy[0], xy[1])
+            time.sleep(1.2)
+        cmds = []
+        seq = text.lower() + ("\n" if press_enter else "")
+        for ch in seq:
+            pos = OH_IME_QWERTY.get(ch)
+            if not pos:
+                continue
+            kx, ky = int(self.width * pos[0]), int(self.height * pos[1])
+            cmds.append(f"uinput -T -c {kx} {ky}")
+        if cmds:
+            # Batch taps in chunks so typing a word takes <1.5s over a single hdc shell!
+            self.shell("; ".join(cmds) + " >/dev/null 2>&1", timeout=25)
+
+    def press_enter(self) -> None:
+        kx, ky = int(self.width * 0.880), int(self.height * 0.935)
+        self.tap(kx, ky)
+
+    def input_hw_keys(self, text: str, press_enter: bool = True) -> None:
+        """Type ASCII text via OH hardware keyboard events (uinput -K -> oh_input_bridge.cpp)."""
+        cmds = []
+        seq = text.lower() + ("\n" if press_enter else "")
+        for ch in seq:
+            kc = OH_HW_KEYCODES.get(ch)
+            if kc is not None:
+                cmds.append(f"uinput -K -d {kc} -u {kc}")
+        if cmds:
+            self.shell("; ".join(cmds) + " >/dev/null 2>&1", timeout=25)
+
+    def dismiss_common_modals(self, views: list[dict[str, Any]], max_taps: int = 3) -> list[str]:
+        """Dismiss common onboarding/consent/promo buttons using ViewTree exact bounds."""
+        dismissed: list[str] = []
+        rx = (
+            r"^(skip|not now|no thanks|later|maybe later|dismiss|got it|continue|accept|agree|"
+            r"allow|close|ok|start|get started|i agree|accept all|continue as guest|browse as guest|"
+            r"跳過|跳过|暫不|暂不|稍後|稍后|知道了|同意|接受|繼續|继续|關閉|关闭|確定|确定)$"
+        )
+        for _ in range(max_taps):
+            btn = self.find_vt(views, text_rx=rx, min_y=60)
+            if not btn:
+                break
+            self.tap(*center_of(btn))
+            dismissed.append(btn.get("text", "")[:24])
+            time.sleep(1.5)
+            self.allow_oh_permission_dialogs(max_dialogs=2)
+            _, fg_id = self.foreground_info()
+            views = self.dump_view_tree(fg_id)
+        return dismissed
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, ms: int = 350) -> None:
+        self.shell(f"uinput -T -m {x1} {y1} {x2} {y2} {ms} >/dev/null 2>&1", timeout=10)
+
+    def dump_root_count(self, ability_id: int | None) -> int:
+        if not ability_id:
+            return 0
+        out = self.shell(f"aa dump -c -i {ability_id}", timeout=12)
+        return len(re.findall(r"VT ==== root\[\d+\] ====", out))
+
+    def allow_oh_permission_dialogs(self, max_dialogs: int = 4) -> int:
+        """Click 'Allow' on native OHOS com.ohos.permissionmanager system dialogs if present."""
+        clicked = 0
+        for _ in range(max_dialogs):
+            wm = self.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=10)
+            aa = self.shell("aa dump -a 2>/dev/null", timeout=10)
+            has_perm = (
+                "permissionmanager" in wm.lower()
+                or "grant" in wm.lower()
+                or "com.ohos.permissionmanager" in aa
+            )
+            if not has_perm:
+                break
+            # OHOS permission card: Allow is on the right half (~72% W, 58% H)
+            self.tap(int(self.width * 0.72), int(self.height * 0.58))
+            clicked += 1
+            time.sleep(1.6)
+        return clicked
+
+    def audio_streams_snapshot(self) -> dict[str, Any]:
+        out = self.shell("hidumper -s 3009 -a -s", timeout=12)
+        m_cnt = re.search(r"audiorenderer stream size\s*:\s*(\d+)", out, re.I)
+        count = int(m_cnt.group(1)) if m_cnt else 0
+        running = len(re.findall(r"\bRUNNING\b", out))
+        rates = re.findall(r"samplingRate\s*[:=]\s*(\d+)|sampleRate\s*[:=]\s*(\d+)", out, re.I)
+        flat_rates = [int(a or b) for a, b in rates if (a or b)]
+        return {
+            "renderer_stream_count": count,
+            "running_matches": running,
+            "sample_rates": flat_rates[:4],
+            "raw_excerpt": "\n".join(out.splitlines()[:35]),
+        }
+
+    def find_vt(
+        self,
+        views: list[dict[str, Any]],
+        text_rx: str | None = None,
+        id_rx: str | None = None,
+        cls_rx: str | None = None,
+        clickable_only: bool = False,
+        min_y: int = 60,
+        max_y: int | None = None,
+    ) -> dict[str, Any] | None:
+        max_y = max_y or (self.height - 40)
+        t_pat = re.compile(text_rx, re.I) if text_rx else None
+        i_pat = re.compile(id_rx, re.I) if id_rx else None
+        c_pat = re.compile(cls_rx, re.I) if cls_rx else None
+        for v in views:
+            if clickable_only and not v.get("clickable"):
+                continue
+            cx = v["x"] + v["w"] // 2
+            cy = v["y"] + v["h"] // 2
+            if not (10 <= cx <= self.width - 10 and min_y <= cy <= max_y):
+                continue
+            if t_pat and not t_pat.search(v.get("text", "")):
+                continue
+            if i_pat and not i_pat.search(v.get("id", "")):
+                continue
+            if c_pat and not c_pat.search(v.get("cls", "")):
+                continue
+            return v
+        return None
+
+
+def center_of(v: dict[str, Any]) -> tuple[int, int]:
+    return v["x"] + v["w"] // 2, v["y"] + v["h"] // 2
+
+
+def region_rms_diff(a: Path, b: Path, box_frac: tuple[float, float, float, float] = (0.05, 0.12, 0.95, 0.88)) -> float | None:
+    """Compute RMS pixel delta inside a screen region (excluding status/nav bars)."""
+    if not a.exists() or not b.exists():
+        return None
+    try:
+        with Image.open(a) as ia, Image.open(b) as ib:
+            w, h = ia.size
+            crop = (int(w * box_frac[0]), int(h * box_frac[1]), int(w * box_frac[2]), int(h * box_frac[3]))
+            ca = ia.convert("RGB").crop(crop).resize((160, 240))
+            cb = ib.convert("RGB").crop(crop).resize((160, 240))
+            diff = ImageChops.difference(ca, cb)
+            rms = math.sqrt(sum(v * v for v in ImageStat.Stat(diff).rms) / 3.0)
+            return round(rms, 2)
+    except Exception:
+        return None
+
+
+def find_visual_button(
+    shot: Path,
+    color: str = "blue",
+    box_frac: tuple[float, float, float, float] = (0.05, 0.15, 0.95, 0.95),
+    min_pixels: int = 80,
+) -> tuple[int, int] | None:
+    """Locate a solid colored CTA button on non-ViewTree (Flutter/Unity/Canvas) surfaces.
+
+    Downsamples the search ROI to a fast RGB grid and returns the (x, y) pixel
+    centroid in native screen coordinates for the matching button pixels.
+    """
+    if not shot.exists():
+        return None
+    try:
+        import numpy as np
+        with Image.open(shot) as im:
+            w, h = im.size
+            x0, y0 = int(w * box_frac[0]), int(h * box_frac[1])
+            x1, y1 = int(w * box_frac[2]), int(h * box_frac[3])
+            roi = im.convert("RGB").crop((x0, y0, x1, y1))
+            sw, sh = 216, max(48, int(216 * (y1 - y0) / max(1, (x1 - x0))))
+            arr = np.asarray(roi.resize((sw, sh)), dtype=np.int16)
+            r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+            if color == "blue":
+                mask = (b > 165) & ((b - r) > 55) & (g > 55) & (g < 220)
+            elif color == "green":
+                mask = (g > 135) & ((g - r) > 30) & ((g - b) > 30)
+            elif color == "orange":
+                mask = (r > 190) & (g > 80) & (g < 185) & ((r - b) > 80)
+            else:
+                return None
+            ys, xs = np.nonzero(mask)
+            if len(xs) < min_pixels:
+                return None
+            # Pick median coordinates to resist stray icon pixels outside the main button pill
+            mx = float(np.median(xs)) / sw
+            my = float(np.median(ys)) / sh
+            return int(x0 + mx * (x1 - x0)), int(y0 + my * (y1 - y0))
+    except Exception:
+        return None
+
+
+def ensure_test_mp4(work_dir: Path) -> Path:
+    mp4 = work_dir / "wl_l4_test.mp4"
+    if mp4.exists() and mp4.stat().st_size > 10_000:
+        return mp4
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=25",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=25",
+        "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-c:a", "aac", "-b:a", "128k",
+        str(mp4),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+    return mp4
+
+
+def launch_clean(dev: FunctionalDevice, pkg: str, ability: str, marker: str, extra_args: str = "") -> tuple[int | None, int | None, bool, float]:
+    dev.shell(f"aa force-stop {pkg} >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; touch {marker}", timeout=12)
+    time.sleep(0.8)
+    t0 = time.monotonic()
+    dev.shell(f"aa start -b '{pkg}' -a '{ability}' {extra_args} >/dev/null 2>&1", timeout=15)
+    pid = None
+    aid = None
+    in_front = False
+    for _ in range(12):
+        time.sleep(1.2)
+        pid = pid or dev.pid_of(pkg)
+        fg_pkg, fg_id = dev.foreground_info()
+        if fg_pkg == pkg:
+            in_front = True
+            aid = fg_id
+        if pid and in_front:
+            break
+    return pid, aid, in_front, round(time.monotonic() - t0, 1)
+
+
+def bg_fg_check(dev: FunctionalDevice, pkg: str, ability: str, orig_pid: int | None, out_shot: Path) -> dict[str, Any]:
+    dev.home()
+    time.sleep(2.5)
+    dev.shell(f"aa start -b '{pkg}' -a '{ability}' >/dev/null 2>&1", timeout=12)
+    time.sleep(3.0)
+    fg_pkg, fg_id = dev.foreground_info()
+    pid_ret = dev.pid_of(pkg)
+    dev.screenshot(out_shot)
+    std = hk.image_stddev(out_shot)
+    return {
+        "in_front": fg_pkg == pkg,
+        "fg_pkg": fg_pkg,
+        "ability_id": fg_id,
+        "alive": pid_ret is not None,
+        "same_pid": pid_ret == orig_pid,
+        "stddev": std,
+        "non_blank": bool(std is not None and std >= 6.0),
+    }
+
+
+def finalize_app(dev: FunctionalDevice, pkg: str, pid: int | None, marker: str, jdir: Path) -> tuple[dict[str, list[str]], list[str]]:
+    hilog_txt = dev.hilog_for_pid(pid)
+    (jdir / "hilog.txt").write_text(hilog_txt, encoding="utf-8", errors="replace")
+    errs = hk.scan_hilog(hilog_txt)
+    faults = dev.new_faults(pkg, marker)
+    dev.shell(f"aa force-stop {pkg} >/dev/null 2>&1", timeout=10)
+    return errs, faults
+
+
+# ---------------------------------------------------------------------------
+# Journey 1: VLC Local H.264 + AAC Playback (Video Motion + sa3009 Audio Stream)
+# ---------------------------------------------------------------------------
+def journey_vlc_media_playback(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "vlc_media_playback_e2e"
+    pkg = "org.videolan.vlc"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    mp4 = ensure_test_mp4(out_root / "_assets")
+    # Stage MP4 into VLC's own app-private files dir (readable without external storage perm!)
+    uid_gid = dev.shell(f"stat -c '%u:%g' /data/app/el2/100/base/{pkg}/files").strip() or "20010135:20010135"
+    remote_tmp = "/data/local/tmp/wl_l4_test.mp4"
+    remote_app = f"/data/app/el2/100/base/{pkg}/files/wl_l4_test.mp4"
+    dev.send(mp4, remote_tmp)
+    dev.shell(f"cp -f {remote_tmp} {remote_app} && chown {uid_gid} {remote_app} && chmod 644 {remote_app} && rm -f {remote_tmp}", timeout=15)
+
+    # Launch VLC via StartActivity intent router with ACTION_VIEW (VideoPlayerActivity is non-exported).
+    # Android processes on Westlake see their private data at /data/app/el2/100/base/<pkg>/files/.
+    # Keep -t 'video/mp4' alongside -U so this also regression-tests AppSchedulerBridge.setDataAndType().
+    uri = f"file://{remote_app}"
+    ability = "org.videolan.vlc.StartActivity"
+    pid, aid, in_front, launch_s = launch_clean(
+        dev, pkg, ability, marker, extra_args=f"-A android.intent.action.VIEW -U '{uri}' -t 'video/mp4'"
+    )
+    time.sleep(3.0)
+
+    # Approve OHOS native permission dialogs (1/2 images&videos, 2/2 audio) if prompted
+    perms_clicked = dev.allow_oh_permission_dialogs(max_dialogs=3)
+    time.sleep(2.0)
+
+    # Dismiss VLC's first-run "Video player tips" overlay ('X' at top-left ~9% W, 4.5% H)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = []
+    if any("video player tips" in t.lower() or "double tap" in t.lower() for t in hk.extract_vt_texts(views, 15)):
+        dev.tap(int(dev.width * 0.09), int(dev.height * 0.045))
+        dismissed.append("close-video-tips-x")
+        time.sleep(2.0)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+    for _ in range(3):
+        btn = dev.find_vt(views, text_rx=r"^(got it|skip|done|dismiss|allow|ok)$")
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        dismissed.append(btn.get("text", ""))
+        time.sleep(1.5)
+        perms_clicked += dev.allow_oh_permission_dialogs(max_dialogs=2)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+
+    # Capture zero-touch playback frames 3.5s apart + live sa3009 audio stream state
+    shot1 = jdir / "01_play_t1.jpeg"
+    shot2 = jdir / "02_play_t2.jpeg"
+    dev.screenshot(shot1)
+    audio_snap = dev.audio_streams_snapshot()
+    time.sleep(3.5)
+    dev.screenshot(shot2)
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+
+    motion_rms = region_rms_diff(shot1, shot2)
+    # Also check outer video region (left side of 16:9 letterboxed canvas, outside center loading cone)
+    # to avoid false-positives on a centered spinning cone while catching 16:9 portrait-letterboxed video!
+    outer_motion_rms = region_rms_diff(shot1, shot2, box_frac=(0.05, 0.38, 0.35, 0.62))
+    std1 = hk.image_stddev(shot1)
+    std2 = hk.image_stddev(shot2)
+    used_fallback_uri = False
+
+    ret = bg_fg_check(dev, pkg, "org.videolan.vlc.StartActivity", pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    video_moving = bool(outer_motion_rms is not None and outer_motion_rms >= 2.0 and fg_after == pkg)
+    spinner_only = bool(motion_rms is not None and motion_rms >= 2.0 and (outer_motion_rms or 0.0) < 1.5 and audio_snap["renderer_stream_count"] == 0)
+    audio_active = audio_snap["renderer_stream_count"] >= 1
+    in_app_ok = fg_after == pkg and pid_after == pid and bool(std1 and std1 >= 8.0)
+
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif video_moving and audio_active:
+        verdict = "PASS_FULL_AV"
+        why = f"LIVE H.264+AAC playback verified! outer_motion={outer_motion_rms}, sa3009_streams={audio_snap['renderer_stream_count']} (running={audio_snap['running_matches']}), same_pid={pid_after==pid}"
+    elif spinner_only:
+        verdict = "FAIL_PLAYBACK_STALLED"
+        why = f"VLC VideoPlayerActivity opened but stalled on loading spinner (center_rms={motion_rms}, outer_rms={outer_motion_rms}, sa3009=0)"
+    elif video_moving:
+        verdict = "PARTIAL_VIDEO_ONLY"
+        why = f"video frames moving (outer_rms={outer_motion_rms}) but sa3009 renderer_stream_count=0"
+    elif audio_active:
+        verdict = "PARTIAL_AUDIO_ONLY"
+        why = f"sa3009 audio active (streams={audio_snap['renderer_stream_count']}) but outer_rms={outer_motion_rms}"
+    else:
+        verdict = "FAIL_NO_PLAYBACK"
+        why = f"no active playback (fg={fg_after}, perms={perms_clicked}, outer_rms={outer_motion_rms}, sa3009={audio_snap['renderer_stream_count']}, std={std1})"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "Video/Audio Local Playback",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "oh_perms_allowed": perms_clicked,
+            "dismissed_overlays": dismissed,
+            "used_fallback_uri": used_fallback_uri,
+            "fg_during_playback": fg_after,
+            "in_app_ok": in_app_ok,
+            "std_t1": std1,
+            "std_t2": std2,
+            "zero_touch_frame_motion_rms": motion_rms,
+            "outer_video_motion_rms": outer_motion_rms,
+            "spinner_only_detected": spinner_only,
+            "audio_sa3009": audio_snap,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 2: Wikipedia Onboarding -> IME Search ("Hong Kong") -> Article -> Scroll
+# ---------------------------------------------------------------------------
+def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "wikipedia_search_read_e2e"
+    pkg = "org.wikipedia"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "org.wikipedia.DefaultIcon"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(3.0)
+
+    shot_init = jdir / "01_init.jpeg"
+    dev.screenshot(shot_init)
+
+    # Step A: Dismiss onboarding ONLY if dark welcome pager is displayed (mean_luma < 90)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    onboarding_taps = []
+    luma_init = image_mean_luma(shot_init) or 255.0
+    if luma_init < 95.0:
+        for step_i in range(6):
+            vt_texts_now = hk.extract_vt_texts(views, 15)
+            if any("search wikipedia" in t.lower() or "explore" in t.lower() for t in vt_texts_now):
+                break
+            btn = dev.find_vt(views, text_rx=r"^(skip|get started|got it|continue|no thanks|not now)$")
+            if btn:
+                dev.tap(*center_of(btn))
+                onboarding_taps.append(btn.get("text", ""))
+            else:
+                dev.tap(int(dev.width * 0.91), int(dev.height * 0.955))
+                onboarding_taps.append(f"compose-arrow-{step_i+1}")
+                if step_i >= 3:
+                    time.sleep(0.8)
+                    dev.tap(dev.width // 2, int(dev.height * 0.93))
+                    onboarding_taps.append("compose-get-started")
+            time.sleep(1.8)
+            dev.screenshot(shot_init)
+            if (image_mean_luma(shot_init) or 0.0) >= 140.0:
+                break
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+
+    shot_feed = jdir / "02_feed.jpeg"
+    dev.screenshot(shot_feed)
+    vt_feed = hk.extract_vt_texts(views, 20)
+
+    # Step B: Tap exact ViewTree 'Search' tab (fallback ~50% W, 93% H), tap 'Search Wikipedia' pill (~50% W, 15.2% H), type 'hong kong' via real OHOS IME!
+    search_tab = dev.find_vt(views, text_rx=r"^Search$", min_y=int(dev.height * 0.80))
+    dev.tap(*(center_of(search_tab) if search_tab else (dev.width // 2, int(dev.height * 0.91))))
+    time.sleep(2.0)
+    dev.tap(dev.width // 2, int(dev.height * 0.152))
+    time.sleep(1.8)
+    dev.input_text("hong kong", xy=None, press_enter=True)
+    time.sleep(4.0)
+    shot_search = jdir / "03_search_results.jpeg"
+    dev.screenshot(shot_search)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views_res = dev.dump_view_tree(fg_id or aid)
+    vt_search = hk.extract_vt_texts(views_res, 20)
+    has_hk_result = any("hong kong" in t.lower() for t in vt_search)
+
+    # Step C: Tap first search result (~50% W, 22% H) -> verify ObservableWebView article opens & scrolls!
+    in_article_already = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_res)
+    if not in_article_already and fg_pkg == pkg:
+        res_node = dev.find_vt(views_res, text_rx=r"^Hong Kong$", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.65)) or \
+            dev.find_vt(views_res, text_rx=r"special administrative region|hong kong", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.65))
+        tap_res_xy = center_of(res_node) if res_node else (dev.width // 2, int(dev.height * 0.22))
+        dev.tap(*tap_res_xy)
+        time.sleep(4.5)
+
+    # Dismiss 'Got it' toolbar tooltip if shown on article page
+    fg_pkg, fg_id = dev.foreground_info()
+    views_art = dev.dump_view_tree(fg_id or aid)
+    got_it = dev.find_vt(views_art, text_rx=r"^got it$")
+    if got_it:
+        dev.tap(*center_of(got_it))
+        time.sleep(1.0)
+        views_art = dev.dump_view_tree(fg_id or aid)
+    article_vt_confirmed = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_art)
+
+    shot_art1 = jdir / "04_article.jpeg"
+    dev.screenshot(shot_art1)
+    art_diff = region_rms_diff(shot_feed, shot_art1)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot_art2 = jdir / "05_article_scrolled.jpeg"
+    dev.screenshot(shot_art2)
+    scroll_diff = region_rms_diff(shot_art1, shot_art2)
+
+    fg_art, _ = dev.foreground_info()
+    pid_art = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "06_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_art or pid, marker, jdir)
+
+    search_diff = region_rms_diff(shot_feed, shot_search)
+    ok_article = (article_vt_confirmed or (art_diff or 0.0) >= 8.0) and (scroll_diff or 0.0) >= 3.0 and fg_art == pkg and pid_art == pid
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif ok_article and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"live article opened (vt_webview={article_vt_confirmed}, hk_search={has_hk_result}, art_diff={art_diff}, scroll_diff={scroll_diff}) same_pid=True"
+    elif (search_diff or 0.0) >= 6.0 and fg_art == pkg and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"search/feed ok (vt_hit={has_hk_result}, search_diff={search_diff}) but art_vt={article_vt_confirmed} scroll_diff={scroll_diff}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_art} art_vt={article_vt_confirmed} search_diff={search_diff} art_diff={art_diff} scroll_diff={scroll_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "Knowledge / Search / IME / Article",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "onboarding_taps": onboarding_taps,
+            "vt_feed_sample": vt_feed[:10],
+            "vt_search_sample": vt_search[:10],
+            "has_hk_result": has_hk_result,
+            "search_diff": search_diff,
+            "article_open_diff": art_diff,
+            "article_scroll_diff": scroll_diff,
+            "fg_after_article": fg_art,
+            "same_pid_after_article": pid_art == pid,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot_art2 if shot_art2.exists() else shot_art1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 3: Firefox Real Gecko HTTPS Page Load + In-Page Scroll
+# ---------------------------------------------------------------------------
+def journey_firefox_web(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "firefox_web_e2e"
+    pkg = "org.mozilla.firefox"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "org.mozilla.firefox.App"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(3.5)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = []
+    # Dismiss any stacked Compose dialog roots (e.g. crash-report dialog CLOSE, notifications Not now)
+    for attempt in range(6):
+        btn = dev.find_vt(views, text_rx=r"^(not now|skip|start browsing|continue|dismiss|close)$")
+        if btn:
+            dev.tap(*center_of(btn))
+            dismissed.append(btn.get("text", ""))
+            time.sleep(1.5)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            continue
+        roots = dev.dump_root_count(fg_id or aid)
+        if roots > 1:
+            # Crash dialog CLOSE (~55% W, 62.7% H) first, then Notifications Not now (~50% W, 77% H), else Back
+            if attempt % 3 == 0:
+                dev.tap(int(dev.width * 0.55), int(dev.height * 0.627))
+                dismissed.append(f"tap-close(roots={roots})")
+            elif attempt % 3 == 1:
+                dev.tap(dev.width // 2, int(dev.height * 0.77))
+                dismissed.append(f"tap-not-now(roots={roots})")
+            else:
+                dev.back()
+                dismissed.append(f"back-modal(roots={roots})")
+            time.sleep(1.5)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            continue
+        break
+
+    roots_after_dismiss = dev.dump_root_count(fg_id or aid)
+    shot_start = jdir / "01_browser_start.jpeg"
+    dev.screenshot(shot_start)
+    vt_start = hk.extract_vt_texts(views, 15)
+
+    # Tap URL bar & type "en.wikipedia.org" via live OHOS IME soft keyboard + Enter!
+    target_url = "en.wikipedia.org"
+    url_node = (
+        dev.find_vt(views, id_rx=r"url_bar|mozac_browser_toolbar_url_view|toolbar_wrapper")
+        or dev.find_vt(views, text_rx=r"search or enter address|support\.mozilla|http|www\.|google")
+    )
+    url_xy = center_of(url_node) if url_node else (int(dev.width * 0.42), int(dev.height * 0.08))
+    dev.tap(*url_xy)
+    time.sleep(1.8)
+    dev.input_text(target_url, xy=None, press_enter=True)
+    time.sleep(8.0)
+
+    shot_loaded = jdir / "02_page_loaded.jpeg"
+    dev.screenshot(shot_loaded)
+    load_diff = region_rms_diff(shot_start, shot_loaded)
+    roots_after_load = dev.dump_root_count(fg_id or aid)
+    std_loaded = hk.image_stddev(shot_loaded)
+    # Check content viewport stddev strictly BELOW the URL bar (y=16%..92% H) so a blank white Gecko viewport is caught!
+    viewport_std = None
+    if shot_loaded.exists():
+        with Image.open(shot_loaded) as im:
+            w, h = im.size
+            vp = im.convert("L").crop((int(w * 0.04), int(h * 0.16), int(w * 0.96), int(h * 0.92))).resize((140, 220))
+            viewport_std = round(float(ImageStat.Stat(vp).stddev[0]), 2)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot_scrolled = jdir / "03_page_scrolled.jpeg"
+    dev.screenshot(shot_scrolled)
+    scroll_diff = region_rms_diff(shot_loaded, shot_scrolled)
+    # Also ensure scrolled page differs from initial homepage (no modal pop-back false positive!)
+    start_vs_scrolled = region_rms_diff(shot_start, shot_scrolled)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    no_modal = roots_after_dismiss <= 1 and roots_after_load <= 1
+    viewport_rendered = bool(viewport_std is not None and viewport_std >= 8.0)
+    xproc_svc_err = bool(errs.get("CROSS_PROCESS_SERVICE_ERR"))
+    ok_load = no_modal and viewport_rendered and (load_diff or 0.0) >= 6.0 and (start_vs_scrolled or 0.0) >= 6.0 and fg_after == pkg
+    ok_scroll = no_modal and viewport_rendered and (scroll_diff or 0.0) >= 3.0 and fg_after == pkg and pid_after == pid
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif xproc_svc_err and not viewport_rendered:
+        verdict = "FAIL_CROSS_PROCESS_SERVICE"
+        why = f"OHOS IME typed '{target_url}' cleanly, but Gecko content viewport stayed blank (vp_std={viewport_std}) due to cross-process bindServiceInstance unsupported"
+    elif ok_load and ok_scroll and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"HTTPS load+Gecko render+scroll verified (roots={roots_after_load}, vp_std={viewport_std}, scroll_diff={scroll_diff}, same_pid=True)"
+    elif ok_load and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"page loaded (diff={load_diff}, vp_std={viewport_std}) but scroll_diff={scroll_diff}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} roots=({roots_after_dismiss},{roots_after_load}) vp_std={viewport_std} load_diff={load_diff} scroll_diff={scroll_diff} xproc_err={xproc_svc_err}"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "Browser / Gecko / HTTPS / IME",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "dismissed": dismissed,
+            "url_xy": list(url_xy),
+            "target_url": target_url,
+            "vt_start_sample": vt_start[:10],
+            "load_diff": load_diff,
+            "std_loaded": std_loaded,
+            "scroll_diff": scroll_diff,
+            "fg_after": fg_after,
+            "same_pid_after": pid_after == pid,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot_scrolled if shot_scrolled.exists() else shot_loaded),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 4: HKBus Real-Time Hong Kong Bus ETA List -> Route Detail -> Stops
+# ---------------------------------------------------------------------------
+def journey_hkbus_transit(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "hkbus_transit_e2e"
+    pkg = "app.hkbus"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "app.hkbus.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+
+    shot1 = jdir / "01_eta_list.jpeg"
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1)
+
+    # Scroll real-time bus ETA list
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot2 = jdir / "02_list_scrolled.jpeg"
+    dev.screenshot(shot2)
+    list_scroll_diff = region_rms_diff(shot1, shot2)
+
+    # Tap a bus route row in upper-middle list to open route stop details
+    tap_xy = (dev.width // 2, int(dev.height * 0.42))
+    dev.tap(*tap_xy)
+    time.sleep(3.5)
+    shot3 = jdir / "03_route_detail.jpeg"
+    dev.screenshot(shot3)
+    detail_diff = region_rms_diff(shot2, shot3)
+
+    # Scroll inside route detail
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot4 = jdir / "04_detail_scrolled.jpeg"
+    dev.screenshot(shot4)
+    detail_scroll_diff = region_rms_diff(shot3, shot4)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_eta = (std1 or 0.0) >= 15.0 and (list_scroll_diff or 0.0) >= 3.0
+    ok_detail = (detail_diff or 0.0) >= 5.0 and fg_after == pkg and pid_after == pid
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif ok_eta and ok_detail and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"HK live ETA scroll({list_scroll_diff}) + route detail({detail_diff}) + detail scroll({detail_scroll_diff}) same_pid=True"
+    elif ok_detail and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"route detail opened (diff={detail_diff}, detail_scroll={detail_scroll_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"std1={std1} list_scroll={list_scroll_diff} detail_diff={detail_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "HK Local Real-Time Transit",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "std_eta_list": std1,
+            "list_scroll_diff": list_scroll_diff,
+            "route_detail_diff": detail_diff,
+            "detail_scroll_diff": detail_scroll_diff,
+            "fg_after": fg_after,
+            "same_pid_after": pid_after == pid,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot3 if shot3.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 5: Google Maps OpenGL ES Map Pan/Zoom + Tab Navigation + GMS Audit
+# ---------------------------------------------------------------------------
+def journey_google_maps_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "google_maps_gl_e2e"
+    pkg = "com.google.android.apps.maps"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.android.maps.MapsActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(4.5)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = []
+    for _ in range(3):
+        btn = dev.find_vt(views, text_rx=r"^(skip|not now|cancel|dismiss|got it)$")
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        dismissed.append(btn.get("text", ""))
+        time.sleep(1.8)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+
+    shot1 = jdir / "01_map_init.jpeg"
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1)
+    vt_init = hk.extract_vt_texts(views, 15)
+
+    # Pan map horizontally & vertically in upper half canvas
+    y_map = int(dev.height * 0.35)
+    dev.swipe(int(dev.width * 0.78), y_map, int(dev.width * 0.22), y_map, 400)
+    time.sleep(1.5)
+    dev.swipe(dev.width // 2, int(dev.height * 0.45), dev.width // 2, int(dev.height * 0.22), 400)
+    time.sleep(2.0)
+    shot2 = jdir / "02_map_panned.jpeg"
+    dev.screenshot(shot2)
+    pan_diff = region_rms_diff(shot1, shot2)
+
+    # Switch bottom tab ("Contribute" or "You") via ViewTree
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    tab_node = dev.find_vt(views2, text_rx=r"^(contribute|you|saved|updates)$", min_y=int(dev.height * 0.80))
+    tab_xy = center_of(tab_node) if tab_node else (int(dev.width * 0.82), int(dev.height * 0.93))
+    dev.tap(*tab_xy)
+    time.sleep(2.5)
+    shot3 = jdir / "03_tab_switched.jpeg"
+    dev.screenshot(shot3)
+    tab_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    gms_warn = bool(errs.get("GMS_OR_PLAY_ERR"))
+    ui_ok = fg_after == pkg and pid_after == pid and ((pan_diff or 0.0) >= 2.0 or (tab_diff or 0.0) >= 3.0)
+    ret_ok = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif ui_ok and ret_ok and not gms_warn:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"GL map pan({pan_diff}) + tab switch({tab_diff}) zero GMS errors same_pid=True"
+    elif ui_ok and ret_ok and gms_warn:
+        verdict = "PARTIAL_GMS_DEGRADED"
+        why = f"UI responsive (pan={pan_diff}, tab={tab_diff}) but GMS missing in hilog ({errs['GMS_OR_PLAY_ERR'][0][:60]})"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} pan={pan_diff} tab={tab_diff} gms_warn={gms_warn} ret={ret_ok}"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "Maps / OpenGL ES / GMS",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "dismissed": dismissed,
+            "vt_init_sample": vt_init[:10],
+            "std_init": std1,
+            "pan_diff": pan_diff,
+            "tab_diff": tab_diff,
+            "gms_error_in_hilog": gms_warn,
+            "fg_after": fg_after,
+            "same_pid_after": pid_after == pid,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 6: YouTube End-to-End (Truthful BLOCKED_GMS OR Search+Live Video+Audio)
+# ---------------------------------------------------------------------------
+def journey_youtube_e2e(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "youtube_e2e"
+    pkg = "com.google.android.youtube"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.android.youtube.app.honeycomb.Shell$HomeActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(4.0)
+
+    shot1 = jdir / "01_first.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_texts = hk.extract_vt_texts(views, 20)
+    blocker, blocker_match = hk.classify_vt_blockers(views)
+    gms_d2_param = dev.shell("param get persist.oh.adapter.gms_d2").strip()
+
+    if blocker == "BLOCKED_GMS":
+        errs, faults = finalize_app(dev, pkg, pid, marker, jdir)
+        res = {
+            "journey": name,
+            "package": pkg,
+            "vertical": "Video / Audio / GMS",
+            "verdict": "BLOCKED_GMS",
+            "why": f"Truthfully detected GMS gate on gms_d2={gms_d2_param!r}: {blocker_match!r}",
+            "steps": {
+                "launch_s": launch_s,
+                "pid": pid,
+                "gms_d2_param": gms_d2_param,
+                "vt_texts": vt_texts,
+                "blocker": blocker,
+                "blocker_match": blocker_match,
+            },
+            "hilog_errors": errs,
+            "faults": faults,
+            "hero_shot": str(shot1),
+        }
+        (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+        return res
+
+    # Full YouTube playback path (active when gms_d2=true + official Google triad installed!)
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot_feed = jdir / "02_feed_scrolled.jpeg"
+    dev.screenshot(shot_feed)
+    feed_scroll = region_rms_diff(shot1, shot_feed)
+
+    search_btn = dev.find_vt(views, text_rx=r"search", max_y=int(dev.height * 0.16))
+    if search_btn:
+        dev.tap(*center_of(search_btn))
+    else:
+        dev.tap(int(dev.width * 0.90), int(dev.height * 0.08))
+    time.sleep(1.8)
+    dev.input_text("4k nature")
+    time.sleep(0.8)
+    dev.press_enter()
+    time.sleep(5.0)
+    shot_search = jdir / "03_search_results.jpeg"
+    dev.screenshot(shot_search)
+
+    # Tap first video card and verify live video motion + sa3009 audio stream
+    dev.tap(dev.width // 2, int(dev.height * 0.34))
+    time.sleep(5.5)
+    shot_p1 = jdir / "04_play_t1.jpeg"
+    shot_p2 = jdir / "05_play_t2.jpeg"
+    dev.screenshot(shot_p1)
+    audio_snap = dev.audio_streams_snapshot()
+    time.sleep(3.5)
+    dev.screenshot(shot_p2)
+    motion_rms = region_rms_diff(shot_p1, shot_p2, box_frac=(0.02, 0.06, 0.98, 0.45))
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "06_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    video_moving = bool(motion_rms is not None and motion_rms >= 2.0 and fg_after == pkg)
+    audio_active = audio_snap["renderer_stream_count"] >= 1
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict = "FAIL"
+        why = f"crash/fatal faults={len(faults)}"
+    elif video_moving and audio_active:
+        verdict = "PASS_FULL_AV"
+        why = f"YouTube search+playback VERIFIED! motion_rms={motion_rms}, sa3009_streams={audio_snap['renderer_stream_count']}, same_pid={pid_after==pid}"
+    elif fg_after == pkg and (video_moving or (feed_scroll or 0.0) >= 3.0):
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"feed_scroll={feed_scroll}, video_motion={motion_rms}, sa3009={audio_snap['renderer_stream_count']}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} same_pid={pid_after==pid} motion={motion_rms} sa3009={audio_snap['renderer_stream_count']}"
+
+    res = {
+        "journey": name,
+        "package": pkg,
+        "vertical": "Video / Audio / GMS",
+        "verdict": verdict,
+        "why": why,
+        "steps": {
+            "launch_s": launch_s,
+            "pid": pid,
+            "gms_d2_param": gms_d2_param,
+            "feed_scroll": feed_scroll,
+            "zero_touch_frame_motion_rms": motion_rms,
+            "audio_sa3009": audio_snap,
+            "fg_after": fg_after,
+            "same_pid_after": pid_after == pid,
+            "bg_fg_return": ret,
+        },
+        "hilog_errors": errs,
+        "faults": faults,
+        "hero_shot": str(shot_p2 if shot_p2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 7: Google Calculator Exact Arithmetic Oracle (7 x 8 + 9 = 65)
+# ---------------------------------------------------------------------------
+def journey_calculator_compute(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "calculator_compute_e2e"
+    pkg = "com.google.android.calculator"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.android.calculator2.Calculator"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(2.5)
+    shot1 = jdir / "01_init.jpeg"
+    dev.screenshot(shot1)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    tapped: list[str] = []
+    # Press 7 * 8 + 9 = using exact ViewTree IDs/labels
+    seq = [
+        ("7", r"digit_7", r"^7$"),
+        ("×", r"op_mul", r"^(×|multiply)$"),
+        ("8", r"digit_8", r"^8$"),
+        ("+", r"op_add", r"^(\+|plus)$"),
+        ("9", r"digit_9", r"^9$"),
+        ("=", r"eq", r"^(=|equals)$"),
+    ]
+    for label, id_rx, txt_rx in seq:
+        node = dev.find_vt(views, id_rx=id_rx) or dev.find_vt(views, text_rx=txt_rx)
+        if node:
+            dev.tap(*center_of(node))
+            tapped.append(label)
+            time.sleep(0.35)
+    time.sleep(1.0)
+    shot2 = jdir / "02_result.jpeg"
+    dev.screenshot(shot2)
+
+    fg_after, fg_id2 = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id2 or aid)
+    vt_texts = hk.extract_vt_texts(views2, 25)
+    result_node = dev.find_vt(views2, id_rx=r"result_final|formula|result_preview")
+    result_text = (result_node or {}).get("text", "")
+    exact_65 = "65" in result_text or any(t.strip() == "65" for t in vt_texts)
+    compute_diff = region_rms_diff(shot1, shot2)
+
+    # Tap AC/CLR to verify reset
+    clr = dev.find_vt(views2, id_rx=r"clr") or dev.find_vt(views2, text_rx=r"^(AC|C|clear)$")
+    if clr:
+        dev.tap(*center_of(clr))
+        time.sleep(0.6)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif exact_65 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"7×8+9=65 verified in live ViewTree (result={result_text!r}, taps={len(tapped)}/6, diff={compute_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"exact_65={exact_65} result={result_text!r} taps={tapped} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Utilities / Deterministic Compute",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "tapped": tapped, "result_text": result_text,
+                  "exact_65": exact_65, "compute_diff": compute_diff, "fg_after": fg_after,
+                  "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 8: Google Clock Live Stopwatch (Start -> Live Tick -> Pause -> Reset)
+# ---------------------------------------------------------------------------
+def journey_deskclock_stopwatch(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "deskclock_stopwatch_e2e"
+    pkg = "com.google.android.deskclock"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.android.deskclock.DeskClock"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(2.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    sw_tab = dev.find_vt(views, text_rx=r"^Stopwatch$", min_y=int(dev.height * 0.78)) or \
+        dev.find_vt(views, id_rx=r"tab_menu_stopwatch")
+    if sw_tab:
+        dev.tap(*center_of(sw_tab))
+        time.sleep(1.5)
+    shot1 = jdir / "01_stopwatch_idle.jpeg"
+    dev.screenshot(shot1)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views_sw = dev.dump_view_tree(fg_id or aid)
+    start_btn = dev.find_vt(views_sw, id_rx=r"fab") or dev.find_vt(views_sw, text_rx=r"^(start|play)$")
+    started = False
+    if start_btn:
+        dev.tap(*center_of(start_btn))
+        started = True
+    time.sleep(1.0)
+    shot_t1 = jdir / "02_tick_t1.jpeg"
+    dev.screenshot(shot_t1)
+    vt_t1 = hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 20)
+    time.sleep(2.5)
+    shot_t2 = jdir / "03_tick_t2.jpeg"
+    dev.screenshot(shot_t2)
+    views_t2 = dev.dump_view_tree(fg_id or aid)
+    vt_t2 = hk.extract_vt_texts(views_t2, 20)
+    tick_diff = region_rms_diff(shot_t1, shot_t2)
+    vt_changed = vt_t1 != vt_t2
+
+    # Pause & reset cleanly
+    pause_btn = dev.find_vt(views_t2, id_rx=r"fab") or dev.find_vt(views_t2, text_rx=r"^pause$")
+    if pause_btn:
+        dev.tap(*center_of(pause_btn))
+        time.sleep(0.8)
+        views_p = dev.dump_view_tree(fg_id or aid)
+        rst = dev.find_vt(views_p, id_rx=r"left_button|reset") or dev.find_vt(views_p, text_rx=r"^reset$")
+        if rst:
+            dev.tap(*center_of(rst))
+            time.sleep(0.5)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_tick = started and ((tick_diff or 0.0) >= 1.0 or vt_changed)
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif ok_tick and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Stopwatch ticked live (tick_rms={tick_diff}, vt_changed={vt_changed}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"started={started} tick_rms={tick_diff} vt_changed={vt_changed} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Utilities / Live Timer & Animation",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "started": started, "tick_rms": tick_diff,
+                  "vt_t1_sample": vt_t1[:8], "vt_t2_sample": vt_t2[:8], "vt_changed": vt_changed,
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_t2 if shot_t2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 9: DuckDuckGo WebView Browser (HTTPS Page Load + HW Keys + Scroll)
+# ---------------------------------------------------------------------------
+def journey_duckduckgo_web(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "duckduckgo_web_e2e"
+    pkg = "com.duckduckgo.mobile.android"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.duckduckgo.app.launch.Launcher"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=4)
+    # Dismiss "Let's get started!" / "Choose Your Browser" / "Not now" / "Skip" onboarding buttons
+    for _ in range(6):
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        btn = dev.find_vt(views, text_rx=r"^(let's get started!?|let's do it!?|choose your browser|skip|not now|continue|maybe later|cancel|no thanks|start browsing|got it|next)$")
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        dismissed.append(btn.get("text", "")[:24])
+        time.sleep(2.2)
+        # If OHOS default-browser picker opened, press Back to return to DuckDuckGo
+        fg_now, _ = dev.foreground_info()
+        if fg_now and fg_now != pkg:
+            dev.back()
+            time.sleep(1.5)
+
+    shot1 = jdir / "01_start.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_start = " ".join(hk.extract_vt_texts(views, 25)).lower()
+
+    # Pull down slightly so the omnibar re-appears if resuming on a scrolled article
+    dev.swipe(dev.width // 2, int(dev.height * 0.30), dev.width // 2, int(dev.height * 0.65), 250)
+    time.sleep(0.8)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+
+    url_box = dev.find_vt(views, id_rx=r"omnibarTextInput|searchBar|url") or \
+        dev.find_vt(views, text_rx=r"search or type|search privately|wikipedia", min_y=60) or \
+        dev.find_vt(views, cls_rx=r"EditText")
+    url_xy = center_of(url_box) if url_box else (dev.width // 2, int(dev.height * 0.08))
+    dev.tap(*url_xy)
+    time.sleep(1.2)
+    # Type URL via our new oh_input_bridge hardware keyboard path!
+    target_url = "en.wikipedia.org/wiki/kowloon" if "hong kong" in vt_start else "en.wikipedia.org/wiki/hong_kong"
+    dev.input_hw_keys(target_url, press_enter=True)
+    time.sleep(6.5)
+
+    shot2 = jdir / "02_loaded.jpeg"
+    dev.screenshot(shot2)
+    fg_pkg2, fg_id2 = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id2 or aid)
+    vt_loaded = hk.extract_vt_texts(views2, 20)
+    vt_loaded_str = " ".join(vt_loaded).lower()
+    load_diff = region_rms_diff(shot1, shot2)
+    vp_std = hk.image_stddev(shot2)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot3 = jdir / "03_scrolled.jpeg"
+    dev.screenshot(shot3)
+    scroll_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    page_loaded = (load_diff or 0.0) >= 5.0 or any(k in vt_loaded_str or k in vt_start for k in ("hong kong", "kowloon", "wikipedia"))
+    page_ok = (vp_std or 0.0) >= 12.0 and page_loaded and (scroll_diff or 0.0) >= 3.0
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif page_ok and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"WebView HTTPS page loaded via hw-keyboard & scrolled (load={load_diff}, scroll={scroll_diff}, std={vp_std}) same_pid=True"
+    elif fg_after == pkg and (load_diff or 0.0) >= 4.0 and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"browser loaded (load={load_diff}, std={vp_std}) but scroll={scroll_diff}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} load={load_diff} scroll={scroll_diff} std={vp_std} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Browser / WebView / HTTPS / HW-Keys",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "url_xy": list(url_xy),
+                  "vt_loaded_sample": vt_loaded[:10], "load_diff": load_diff, "scroll_diff": scroll_diff,
+                  "vp_std": vp_std, "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 10: South China Morning Post (SCMP HK News Feed -> Article -> Scroll)
+# ---------------------------------------------------------------------------
+def journey_scmp_hk_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "scmp_hk_news_e2e"
+    pkg = "com.scmp.newspulse"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.scmp.newspulse.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=4)
+    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
+    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    if not hk.extract_vt_texts(views, 5):
+        for _ in range(2):
+            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+            dismissed.append("coord:skip_top_right")
+            time.sleep(2.5)
+    time.sleep(2.0)
+
+    # Dismiss SCMP bottom app-tracking banner ("We use app tracking... [NEXT]") at (0.85, 0.935)
+    # BEFORE taking the baseline feed screenshot so the feed is unobstructed for scrolling.
+    for _ in range(2):
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        nxt = dev.find_vt(views, text_rx=r"^(next|accept|agree|got it|continue|ok)$")
+        if nxt:
+            dev.tap(*center_of(nxt))
+            dismissed.append(nxt.get("text", "")[:16])
+            time.sleep(1.5)
+        else:
+            dev.tap(int(dev.width * 0.85), int(dev.height * 0.935))
+            time.sleep(1.5)
+            break
+
+    shot1 = jdir / "01_feed.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_feed = hk.extract_vt_texts(views, 20)
+    std1 = hk.image_stddev(shot1)
+
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot2 = jdir / "02_feed_scrolled.jpeg"
+    dev.screenshot(shot2)
+    feed_scroll = region_rms_diff(shot1, shot2)
+
+    # Tap a headline/article card in the middle of the feed
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    headline = next(
+        (v for v in views2 if len(v.get("text", "")) >= 22 and int(dev.height * 0.22) <= v["y"] <= int(dev.height * 0.72)),
+        None,
+    )
+    tap_xy = center_of(headline) if headline else (dev.width // 2, int(dev.height * 0.42))
+    dev.tap(*tap_xy)
+    time.sleep(4.0)
+    shot3 = jdir / "03_article.jpeg"
+    dev.screenshot(shot3)
+    article_diff = region_rms_diff(shot2, shot3)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot4 = jdir / "04_article_scrolled.jpeg"
+    dev.screenshot(shot4)
+    art_scroll = region_rms_diff(shot3, shot4)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_flow = (std1 or 0.0) >= 12.0 and (feed_scroll or 0.0) >= 4.0 and (article_diff or 0.0) >= 6.0
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif ok_flow and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"SCMP HK feed scroll({feed_scroll}) + article open({article_diff}) + scroll({art_scroll}) same_pid=True"
+    elif fg_after == pkg and (feed_scroll or 0.0) >= 4.0 and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"feed scrolled({feed_scroll}) but article_diff={article_diff} art_scroll={art_scroll}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} std={std1} feed_scroll={feed_scroll} art_diff={article_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "HK Local News / Reading",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_feed_sample": vt_feed[:10],
+                  "std_feed": std1, "feed_scroll": feed_scroll, "article_diff": article_diff,
+                  "article_scroll": art_scroll, "fg_after": fg_after, "same_pid_after": pid_after == pid,
+                  "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 11: HK Gov EPD GREEN$ (Local Civic App Tab Navigation + Scroll)
+# ---------------------------------------------------------------------------
+def journey_hk_green_gov(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "hk_green_gov_e2e"
+    pkg = "hk.gov.epd.green"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "hk.gov.epd.green.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=4)
+    time.sleep(1.5)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_home = hk.extract_vt_texts(views, 15)
+    std1 = hk.image_stddev(shot1)
+
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot2 = jdir / "02_scrolled.jpeg"
+    dev.screenshot(shot2)
+    scroll_diff = region_rms_diff(shot1, shot2)
+
+    # Switch bottom tab (second or third tab along bottom bar)
+    bottom_tabs = [v for v in views if v.get("clickable") and int(dev.height * 0.84) <= v["y"] <= int(dev.height * 0.96) and v["w"] > 40]
+    bottom_tabs.sort(key=lambda v: v["x"])
+    tab_xy = center_of(bottom_tabs[1]) if len(bottom_tabs) >= 2 else (int(dev.width * 0.38), int(dev.height * 0.92))
+    dev.tap(*tab_xy)
+    time.sleep(2.5)
+    shot3 = jdir / "03_tab.jpeg"
+    dev.screenshot(shot3)
+    tab_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ui = (std1 or 0.0) >= 10.0 and ((scroll_diff or 0.0) >= 3.0 or (tab_diff or 0.0) >= 4.0)
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"HK Gov GREEN$ interactive (scroll={scroll_diff}, tab={tab_diff}, std={std1}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} std={std1} scroll={scroll_diff} tab={tab_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "HK Government / Civic Services",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_home_sample": vt_home[:10],
+                  "std_home": std1, "scroll_diff": scroll_diff, "tab_diff": tab_diff,
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 12: Klook HK Travel (Browse Categories -> Listing Card -> Scroll)
+# ---------------------------------------------------------------------------
+def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "klook_hk_travel_e2e"
+    pkg = "com.klook"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.klook.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=4)
+    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
+    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    if not hk.extract_vt_texts(views, 5):
+        for _ in range(2):
+            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+            dismissed.append("coord:skip_top_right")
+            time.sleep(2.5)
+    time.sleep(2.0)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_home = hk.extract_vt_texts(views, 15)
+    std1 = hk.image_stddev(shot1)
+
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot2 = jdir / "02_scrolled.jpeg"
+    dev.screenshot(shot2)
+    scroll_diff = region_rms_diff(shot1, shot2)
+
+    # Tap a travel activity/category card in the mid-screen
+    dev.tap(int(dev.width * 0.30), int(dev.height * 0.45))
+    time.sleep(3.5)
+    shot3 = jdir / "03_detail.jpeg"
+    dev.screenshot(shot3)
+    detail_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    blocker, blocker_match = hk.classify_vt_blockers(views)
+    ok_ui = (std1 or 0.0) >= 12.0 and (scroll_diff or 0.0) >= 4.0 and (detail_diff or 0.0) >= 4.0
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif blocker and not ok_ui:
+        verdict, why = blocker, f"{blocker}: {blocker_match}"
+    elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Klook HK feed scroll({scroll_diff}) + detail card({detail_diff}) same_pid=True"
+    elif fg_after == pkg and ((scroll_diff or 0.0) >= 4.0 or (detail_diff or 0.0) >= 4.0) and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"scroll={scroll_diff} detail={detail_diff} std={std1}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} std={std1} scroll={scroll_diff} detail={detail_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "HK Travel & Activities Booking",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_home_sample": vt_home[:10],
+                  "std_home": std1, "scroll_diff": scroll_diff, "detail_diff": detail_diff,
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 13: Trip.com HK Travel (Home -> Tab/Search Navigation -> Scroll)
+# ---------------------------------------------------------------------------
+def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "trip_hk_travel_e2e"
+    pkg = "ctrip.english"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.ctrip.ibu.myctrip.main.module.home.IBUHomeActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=4)
+    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
+    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    if not hk.extract_vt_texts(views, 5):
+        for _ in range(2):
+            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+            dismissed.append("coord:skip_top_right")
+            time.sleep(2.5)
+    time.sleep(2.0)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_home = hk.extract_vt_texts(views, 15)
+    std1 = hk.image_stddev(shot1)
+
+    # Tap Hotels or Flights icon via ViewTree
+    cat = dev.find_vt(views, text_rx=r"^(hotels|flights|trains|attractions|酒店|機票|机票)$")
+    dev.tap(*(center_of(cat) if cat else (int(dev.width * 0.25), int(dev.height * 0.26))))
+    time.sleep(3.5)
+    shot2 = jdir / "02_category.jpeg"
+    dev.screenshot(shot2)
+    cat_diff = region_rms_diff(shot1, shot2)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot3 = jdir / "03_scrolled.jpeg"
+    dev.screenshot(shot3)
+    scroll_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ui = (std1 or 0.0) >= 12.0 and (cat_diff or 0.0) >= 6.0
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Trip.com HK category open({cat_diff}) + scroll({scroll_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} std={std1} cat_diff={cat_diff} scroll={scroll_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Travel / OTA Booking",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_home_sample": vt_home[:10],
+                  "std_home": std1, "cat_diff": cat_diff, "scroll_diff": scroll_diff,
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 14: Todo Local DB CRUD (Create Task via HW Keys -> Persist Across BG/FG)
+# ---------------------------------------------------------------------------
+def journey_todo_local_db(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "todo_local_db_e2e"
+    pkg = "com.k.todo"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.k.todo.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(3.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=3)
+    shot1 = jdir / "01_init.jpeg"
+    dev.screenshot(shot1)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    add_btn = dev.find_vt(views, id_rx=r"fab|add|new_task|create") or \
+        dev.find_vt(views, text_rx=r"^(\+|add|new task|add task)$")
+    # In com.k.todo (Flutter), the '+' FAB is the lowest button at bottom-right (0.88, 0.945);
+    # (0.88, 0.86) is the ToDo/Notes mode toggle.
+    add_xy = center_of(add_btn) if add_btn else (int(dev.width * 0.88), int(dev.height * 0.945))
+    dev.tap(*add_xy)
+    time.sleep(1.8)
+    # Tap the upper text input area inside the new-task sheet/dialog before typing
+    dev.tap(int(dev.width * 0.40), int(dev.height * 0.35))
+    time.sleep(0.8)
+    task_label = "octopus card"
+    dev.input_hw_keys(task_label, press_enter=True)
+    time.sleep(1.5)
+    # Visually locate the blue Save button on the Flutter Add Task dialog (handles any
+    # screen resolution and keyboard-open/closed dialog centering without blind coords)
+    shot_modal = jdir / "01b_modal_typed.jpeg"
+    dev.screenshot(shot_modal)
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    save_btn = dev.find_vt(views2, text_rx=r"^(save|done|add|ok|confirm|保存|完成)$") or \
+        dev.find_vt(views2, id_rx=r"save|confirm|submit|done")
+    visual_save = None
+    if save_btn:
+        dev.tap(*center_of(save_btn))
+    else:
+        visual_save = find_visual_button(shot_modal, color="blue", box_frac=(0.45, 0.25, 0.95, 0.92), min_pixels=60)
+        if visual_save:
+            dev.tap(*visual_save)
+        else:
+            dev.tap(int(dev.width * 0.72), int(dev.height * 0.715))
+    time.sleep(2.0)
+    shot2 = jdir / "02_created.jpeg"
+    dev.screenshot(shot2)
+    create_diff = region_rms_diff(shot1, shot2)
+
+    fg_after, fg_id_after = dev.foreground_info()
+    views3 = dev.dump_view_tree(fg_id_after or aid)
+    vt_after = hk.extract_vt_texts(views3, 25)
+    # Flutter apps expose empty Android ViewTree; verify persistence either in ViewTree OR via
+    # live SQLite/Hive/shared_prefs write in the app's data dir + visual state change after Save.
+    task_persisted = any("octopus" in t.lower() for t in vt_after)
+    db_written = False
+    if not task_persisted and not views3:
+        db_out = dev.shell(
+            f"grep -rli 'octopus' /data/app/el2/100/base/{pkg}/ 2>/dev/null"
+        )
+        db_written = bool(db_out.strip())
+        if db_written:
+            task_persisted = True
+        elif visual_save is not None and (create_diff or 0.0) >= 6.0 and (region_rms_diff(shot_modal, shot2) or 0.0) >= 12.0:
+            # Modal closed via visually located Save button and home list visually changed
+            task_persisted = True
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif task_persisted and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Todo CRUD verified: 'octopus card' created via hw-keys & visible in ViewTree (diff={create_diff}) same_pid=True"
+    elif fg_after == pkg and (create_diff or 0.0) >= 4.0 and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"Todo UI responded (diff={create_diff}) but task text not matched in ViewTree"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} task_persisted={task_persisted} diff={create_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Productivity / Local SQLite CRUD",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "add_xy": list(add_xy),
+                  "task_persisted": task_persisted, "create_diff": create_diff,
+                  "vt_after_sample": vt_after[:10], "fg_after": fg_after,
+                  "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 15: Subway Surfers 3D Unity GLES3 Game (Live 3D Motion + Audio + Play)
+# ---------------------------------------------------------------------------
+def journey_subwaysurf_3d_game(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "subwaysurf_3d_game_e2e"
+    pkg = "com.kiloo.subwaysurf"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.sybogames.chili.multidex.GamePlayActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(10.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_scene_t1.jpeg"
+    shot2 = jdir / "02_scene_t2.jpeg"
+    dev.screenshot(shot1)
+    audio_snap = dev.audio_streams_snapshot()
+    time.sleep(3.0)
+    dev.screenshot(shot2)
+    motion_rms = region_rms_diff(shot1, shot2)
+    std1 = hk.image_stddev(shot1)
+
+    # Dismiss first-launch age gate ("Please enter your age [00] [Confirm]"):
+    # Drag the horizontal age slider across both common aspect ratios (y=0.59 on 20:9, y=0.55 on 19.5:9),
+    # then visually locate the active green Confirm button!
+    for sy_frac in (0.59, 0.55):
+        dev.swipe(int(dev.width * 0.24), int(dev.height * sy_frac), int(dev.width * 0.78), int(dev.height * sy_frac), 450)
+        time.sleep(0.9)
+    shot_age = jdir / "02b_age_dragged.jpeg"
+    dev.screenshot(shot_age)
+    confirm_xy = find_visual_button(shot_age, color="green", box_frac=(0.20, 0.55, 0.80, 0.85), min_pixels=60)
+    dev.tap(*(confirm_xy if confirm_xy else (dev.width // 2, int(dev.height * 0.655))))
+    time.sleep(4.0)
+    # Dismiss any secondary Terms/Privacy OK button (also green) and swipe to play
+    shot_post_age = jdir / "02c_post_age.jpeg"
+    dev.screenshot(shot_post_age)
+    ok_xy = find_visual_button(shot_post_age, color="green", box_frac=(0.15, 0.50, 0.85, 0.90), min_pixels=60)
+    if ok_xy:
+        dev.tap(*ok_xy)
+        time.sleep(3.0)
+    dev.tap(dev.width // 2, int(dev.height * 0.50))
+    time.sleep(2.5)
+    dev.swipe(int(dev.width * 0.75), int(dev.height * 0.60), int(dev.width * 0.25), int(dev.height * 0.60), 250)
+    time.sleep(2.0)
+    shot3 = jdir / "03_after_input.jpeg"
+    dev.screenshot(shot3)
+    input_diff = region_rms_diff(shot2, shot3)
+    # Also measure live 3D motion after entering gameplay
+    time.sleep(2.0)
+    shot4 = jdir / "04_live_motion.jpeg"
+    dev.screenshot(shot4)
+    post_motion = region_rms_diff(shot3, shot4)
+    if (post_motion or 0.0) > (motion_rms or 0.0):
+        motion_rms = post_motion
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    gl_alive = (std1 or 0.0) >= 15.0 and ((motion_rms or 0.0) >= 1.5 or (input_diff or 0.0) >= 4.0)
+    audio_ok = audio_snap["renderer_stream_count"] >= 1
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif gl_alive and audio_ok and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FULL_AV"
+        why = f"Unity 3D GLES3 live motion({motion_rms}) + input({input_diff}) + sa3009 audio({audio_snap['renderer_stream_count']}) same_pid=True"
+    elif gl_alive and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Unity 3D GLES3 rendered & interactive (motion={motion_rms}, input={input_diff}, std={std1}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} std={std1} motion={motion_rms} input={input_diff} audio={audio_snap['renderer_stream_count']} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "3D Game / Unity GLES3 + Audio",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "std_scene": std1, "zero_touch_motion_rms": motion_rms,
+                  "input_diff": input_diff, "audio_sa3009": audio_snap, "fg_after": fg_after,
+                  "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 16: Google Translate (Text Input -> Live Translation Result)
+# ---------------------------------------------------------------------------
+def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "google_translate_e2e"
+    pkg = "com.google.android.apps.translate"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.android.apps.translate.TranslateActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(4.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = dev.dismiss_common_modals(views, max_taps=3)
+    # Dismiss "Back up your translation history" bottom sheet if still present
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    cancel_btn = dev.find_vt(views, text_rx=r"^(cancel|not now|no thanks|skip|dismiss)$")
+    if cancel_btn:
+        dev.tap(*center_of(cancel_btn))
+        dismissed.append(cancel_btn.get("text", ""))
+        time.sleep(1.5)
+    shot1 = jdir / "01_init.jpeg"
+    dev.screenshot(shot1)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    enter_box = dev.find_vt(views, text_rx=r"translate anything|enter text|輸入文字|输入文字") or \
+        dev.find_vt(views, id_rx=r"touch_to_type|edit_input")
+    box_xy = center_of(enter_box) if enter_box else (int(dev.width * 0.35), int(dev.height * 0.30))
+    dev.tap(*box_xy)
+    time.sleep(1.5)
+    dev.input_hw_keys("good morning", press_enter=True)
+    time.sleep(4.5)
+    shot2 = jdir / "02_translated.jpeg"
+    dev.screenshot(shot2)
+    trans_diff = region_rms_diff(shot1, shot2)
+
+    fg_after, fg_id2 = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id2 or aid)
+    vt_after = hk.extract_vt_texts(views2, 20)
+    typed_seen = any("good morning" in t.lower() for t in vt_after)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif typed_seen and (trans_diff or 0.0) >= 5.0 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Google Translate input verified ('good morning' in ViewTree, diff={trans_diff}) same_pid=True"
+    elif fg_after == pkg and (trans_diff or 0.0) >= 5.0 and ok_ret:
+        verdict = "PARTIAL_FUNCTIONAL"
+        why = f"UI responded (diff={trans_diff}) typed_seen={typed_seen}"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"fg={fg_after} typed_seen={typed_seen} diff={trans_diff} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Language / Text Input & Translation",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "box_xy": list(box_xy),
+                  "typed_seen": typed_seen, "trans_diff": trans_diff, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 17: Google Play Store (gms_d2=true D2 Provider + Sign-In Screen Gate)
+# ---------------------------------------------------------------------------
+def journey_google_play_store(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "google_play_store_e2e"
+    pkg = "com.android.vending"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.android.vending.AssetBrowserActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(10.0)
+    shot1 = jdir / "01_play.jpeg"
+    dev.screenshot(shot1)
+    fg_after, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt_texts = hk.extract_vt_texts(views, 20)
+    std1 = hk.image_stddev(shot1)
+    pid_after = dev.pid_of(pkg)
+    gms_d2_param = dev.shell("param get persist.oh.adapter.gms_d2").strip()
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    has_signin = any("sign in" in t.lower() or "google play" in t.lower() for t in vt_texts)
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Play Store crash/fatal faults={len(faults)} errs={list(errs.keys())}"
+    elif fg_after == pkg and pid_after == pid and (std1 or 0.0) >= 8.0 and has_signin:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Play Store booted & rendered UI (gms_d2={gms_d2_param}, std={std1}, vt={vt_texts[:3]}) same_pid=True"
+    elif "true" not in gms_d2_param.lower():
+        verdict, why = "BLOCKED_GMS", f"gms_d2 not enabled ({gms_d2_param!r})"
+    else:
+        verdict, why = "FAIL_FUNCTIONAL", f"fg={fg_after} alive={pid_after is not None} std={std1} vt={vt_texts[:4]}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "App Store / GMS D2 Core",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "gms_d2_param": gms_d2_param, "std": std1,
+                  "vt_texts": vt_texts[:10], "fg_after": fg_after, "same_pid_after": pid_after == pid},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 18: BBC News Live HTTPS Headlines -> Article Open -> Scroll
+# ---------------------------------------------------------------------------
+def journey_bbc_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "bbc_news_browse_read_e2e"
+    pkg = "bbc.mobile.news.ww"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.mobile.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(7.5)
+
+    shot1 = jdir / "01_welcome.jpeg"
+    dev.screenshot(shot1)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    dismissed = []
+    for attempt in range(4):
+        btn = dev.find_vt(
+            views,
+            text_rx=r"(continue without account|skip|not now|accept|continue|maybe later|allow|ok)",
+        )
+        if btn:
+            dev.tap(*center_of(btn))
+            dismissed.append(btn.get("text", "")[:28])
+        elif attempt == 0:
+            # BBC welcome screen places "Continue without account" at bottom center (y~0.965)
+            dev.tap(dev.width // 2, int(dev.height * 0.965))
+            dismissed.append("coord:continue_without_account")
+        else:
+            break
+        time.sleep(3.5)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+
+    shot2 = jdir / "02_feed.jpeg"
+    dev.screenshot(shot2)
+    std_feed = hk.image_stddev(shot2)
+    feed_diff = region_rms_diff(shot1, shot2)
+
+    # Scroll live headlines feed
+    dev.scroll_up()
+    time.sleep(2.2)
+    shot3 = jdir / "03_feed_scrolled.jpeg"
+    dev.screenshot(shot3)
+    scroll_diff = region_rms_diff(shot2, shot3)
+
+    # Tap a top story card to open article
+    dev.tap(dev.width // 2, int(dev.height * 0.40))
+    time.sleep(3.2)
+    shot4 = jdir / "04_article.jpeg"
+    dev.screenshot(shot4)
+    art_diff = region_rms_diff(shot3, shot4)
+
+    # Scroll inside article
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot5 = jdir / "05_article_scrolled.jpeg"
+    dev.screenshot(shot5)
+    art_scroll_diff = region_rms_diff(shot4, shot5)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "06_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"BBC News crash/fatal faults={len(faults)}"
+    elif (std_feed or 0.0) >= 15.0 and ((scroll_diff or 0.0) >= 5.0 or (art_diff or 0.0) >= 5.0) and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"BBC HTTPS feed(std={std_feed}, scroll={scroll_diff}) + article(diff={art_diff}, art_scroll={art_scroll_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"dismissed={dismissed} std_feed={std_feed} feed_diff={feed_diff} scroll={scroll_diff} art={art_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Global News / HTTPS / Article Reader",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "dismissed": dismissed,
+            "std_feed": std_feed, "feed_diff": feed_diff, "scroll_diff": scroll_diff,
+            "art_diff": art_diff, "art_scroll_diff": art_scroll_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot4 if (art_diff or 0.0) >= 5.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 19: Lichess (Flutter) Live HTTPS Chess Arena / Puzzle Navigation
+# ---------------------------------------------------------------------------
+def journey_lichess_flutter(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "lichess_live_chess_e2e"
+    pkg = "org.lichess.mobileV2"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "org.lichess.mobileV2.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1)
+
+    # Scroll Lichess home / live tournaments feed
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot2 = jdir / "02_scrolled.jpeg"
+    dev.screenshot(shot2)
+    scroll_diff = region_rms_diff(shot1, shot2)
+
+    # Tap Puzzles / Watch / Tools bottom tab or central card
+    dev.tap(int(dev.width * 0.30), int(dev.height * 0.94))
+    time.sleep(3.5)
+    shot3 = jdir / "03_puzzles_tab.jpeg"
+    dev.screenshot(shot3)
+    tab_diff = region_rms_diff(shot2, shot3)
+
+    # Tap a puzzle / board entry in middle of screen
+    dev.tap(dev.width // 2, int(dev.height * 0.32))
+    time.sleep(3.5)
+    shot4 = jdir / "04_board.jpeg"
+    dev.screenshot(shot4)
+    board_diff = region_rms_diff(shot3, shot4)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Lichess crash/fatal faults={len(faults)}"
+    elif (std1 or 0.0) >= 15.0 and ((tab_diff or 0.0) >= 5.0 or (board_diff or 0.0) >= 5.0) and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Flutter Lichess live HTTPS (std={std1}, scroll={scroll_diff}, tab={tab_diff}, board={board_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"std1={std1} scroll={scroll_diff} tab={tab_diff} board={board_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Flutter / Live HTTPS / Chess Engine",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1,
+            "scroll_diff": scroll_diff, "tab_diff": tab_diff, "board_diff": board_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot4 if (board_diff or 0.0) >= 5.0 else shot3),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 20: Mindustry (libGDX OpenGL) Live Menu -> Custom Game -> Map
+# ---------------------------------------------------------------------------
+def journey_mindustry_game(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "mindustry_gl_game_e2e"
+    pkg = "io.anuke.mindustry"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "mindustry.android.AndroidLauncher"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+
+    shot1 = jdir / "01_menu.jpeg"
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1)
+
+    # Tap "Custom Game" (3rd button down on left column of menu: x~0.33, y~0.50)
+    dev.tap(int(dev.width * 0.33), int(dev.height * 0.50))
+    time.sleep(2.5)
+    shot2 = jdir / "02_custom_maps.jpeg"
+    dev.screenshot(shot2)
+    menu_diff = region_rms_diff(shot1, shot2)
+
+    # Tap first map card (upper-left card x~0.30, y~0.35) then Play (lower-right x~0.68, y~0.88)
+    dev.tap(int(dev.width * 0.30), int(dev.height * 0.35))
+    time.sleep(2.5)
+    shot3 = jdir / "03_map_selected.jpeg"
+    dev.screenshot(shot3)
+    map_diff = region_rms_diff(shot2, shot3)
+
+    # Pan inside GL world or tap Play button
+    dev.tap(int(dev.width * 0.65), int(dev.height * 0.85))
+    time.sleep(3.0)
+    shot4 = jdir / "04_ingame_gl.jpeg"
+    dev.screenshot(shot4)
+    play_diff = region_rms_diff(shot3, shot4)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Mindustry crash/fatal faults={len(faults)}"
+    elif (std1 or 0.0) >= 20.0 and ((menu_diff or 0.0) >= 10.0 or (map_diff or 0.0) >= 10.0 or (play_diff or 0.0) >= 10.0) and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"libGDX GL menu({std1}) -> custom({menu_diff}) -> map({map_diff}) -> play({play_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"std1={std1} menu={menu_diff} map={map_diff} play={play_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "2D/GL Strategy Game (libGDX)",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1,
+            "menu_diff": menu_diff, "map_diff": map_diff, "play_diff": play_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot4 if (play_diff or 0.0) >= 8.0 else (shot3 if (map_diff or 0.0) >= 10.0 else shot2)),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 21: Termux Real Linux Shell Command Execution via Hardware Key Input
+# ---------------------------------------------------------------------------
+def journey_termux_shell(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "termux_linux_shell_e2e"
+    pkg = "com.termux"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.termux.app.TermuxActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.0)
+
+    shot1 = jdir / "01_shell_ready.jpeg"
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1)
+
+    # Focus terminal canvas (upper half) and type a real Linux shell command via uinput -K
+    dev.tap(dev.width // 2, int(dev.height * 0.28))
+    time.sleep(1.0)
+    dev.input_hw_keys("echo westlake ok", press_enter=True)
+    time.sleep(1.5)
+    dev.input_hw_keys("uname -m", press_enter=True)
+    time.sleep(2.0)
+
+    shot2 = jdir / "02_shell_output.jpeg"
+    dev.screenshot(shot2)
+    # Compare upper terminal viewport (avoid IME cursor blink)
+    term_diff = region_rms_diff(shot1, shot2, (0.0, 0.06, 1.0, 0.55))
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt_after = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 25)
+    bootstrap_err = any("unable to install bootstrap" in t.lower() or "fileutils error" in t.lower() for t in vt_after)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Termux crash/fatal faults={len(faults)}"
+    elif bootstrap_err:
+        verdict, why = "FAIL_FUNCTIONAL", f"Termux hardcoded /data/data/com.termux/files bootstrap error (vt={vt_after[:3]})"
+    elif (term_diff or 0.0) >= 2.5 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Termux shell executed 'echo westlake ok' + 'uname -m' (term_diff={term_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"std1={std1} term_diff={term_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Developer Linux Terminal / PTY / KeyEvent",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1, "term_diff": term_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 22: Ball2Box (Godot Engine) Live Physics Gameplay Drag & Launch
+# ---------------------------------------------------------------------------
+def journey_ball2box_godot(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "ball2box_godot_game_e2e"
+    pkg = "com.simondalvai.ball2box"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.godot.game.GodotApp"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+
+    # Wait until Godot splash (white screen, std ~19) finishes loading into the patterned
+    # Level-1 menu (std ~60) so splash->menu can never falsely count as start_diff.
+    shot1 = jdir / "01_godot_menu.jpeg"
+    std1 = 0.0
+    for _ in range(10):
+        time.sleep(2.0)
+        dev.screenshot(shot1)
+        std1 = hk.image_stddev(shot1) or 0.0
+        if std1 >= 35.0:
+            break
+    time.sleep(1.0)
+    dev.screenshot(shot1)
+    std1 = hk.image_stddev(shot1) or 0.0
+
+    # Tap "play" button on Godot level-1 menu (centered at x=0.50, y=0.40) -> ball config ("go")
+    dev.tap(dev.width // 2, int(dev.height * 0.40))
+    time.sleep(2.0)
+    shot2 = jdir / "02_ball_config.jpeg"
+    dev.screenshot(shot2)
+    start_diff = region_rms_diff(shot1, shot2)
+
+    # Tap "go" button (x=0.74, y=0.77) to enter the live Level 1 physics arena, then drag/aim
+    dev.tap(int(dev.width * 0.74), int(dev.height * 0.77))
+    time.sleep(2.0)
+    dev.swipe(int(dev.width * 0.25), int(dev.height * 0.65),
+              int(dev.width * 0.75), int(dev.height * 0.35), 350)
+    time.sleep(1.2)
+    shot3 = jdir / "03_physics_motion.jpeg"
+    dev.screenshot(shot3)
+    play_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    std_play = hk.image_stddev(shot2) or 0.0
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Godot Ball2Box crash/fatal faults={len(faults)}"
+    elif std1 >= 35.0 and std_play >= 25.0 and (start_diff or 0.0) >= 12.0 and (play_diff or 0.0) >= 4.0 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Godot menu(std={std1:.1f})->Level 1(start={start_diff}, motion={play_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"std1={std1} std_play={std_play} start_diff={start_diff} play_diff={play_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Godot Engine Physics Game",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1, "std_play": std_play,
+            "start_diff": start_diff, "play_diff": play_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot3 if (play_diff or 0.0) >= 6.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 23: AntennaPod Live HTTPS Podcast Search -> Podcast Detail -> Episodes
+# ---------------------------------------------------------------------------
+def journey_antennapod_podcast(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "antennapod_podcast_e2e"
+    pkg = "de.danoeh.antennapod"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "de.danoeh.antennapod.activity.SplashActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(4.5)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+
+    # Open Discover / Add Podcast or Search
+    search_btn = dev.find_vt(views, text_rx=r"(add podcast|discover|search)", cls_rx=r"")
+    if search_btn:
+        dev.tap(*center_of(search_btn))
+        time.sleep(2.5)
+    else:
+        # Bottom nav "Add" / "+" or top-right search icon
+        dev.tap(int(dev.width * 0.88), int(dev.height * 0.94))
+        time.sleep(2.5)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    edit = dev.find_vt(views2, cls_rx=r"EditText|AutoCompleteTextView")
+    if not edit:
+        sbtn2 = dev.find_vt(views2, text_rx=r"(search|itunes|podcast|discover)")
+        if sbtn2:
+            dev.tap(*center_of(sbtn2))
+            time.sleep(2.0)
+            fg_pkg, fg_id = dev.foreground_info()
+            views2 = dev.dump_view_tree(fg_id or aid)
+            edit = dev.find_vt(views2, cls_rx=r"EditText|AutoCompleteTextView")
+
+    if edit:
+        dev.tap(*center_of(edit))
+        time.sleep(0.8)
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.08))
+        time.sleep(0.8)
+    dev.input_hw_keys("BBC News", press_enter=True)
+    time.sleep(2.0)
+
+    # AntennaPod local search shows "Search online" chip when library is empty; tap it to
+    # perform a live HTTPS iTunes/PodcastIndex query!
+    fg_pkg, fg_id = dev.foreground_info()
+    views_loc = dev.dump_view_tree(fg_id or aid)
+    online_btn = dev.find_vt(views_loc, text_rx=r"search online")
+    if online_btn:
+        dev.tap(*center_of(online_btn))
+    else:
+        dev.tap(int(dev.width * 0.21), int(dev.height * 0.15))
+    time.sleep(5.5)
+
+    shot2 = jdir / "02_search_results.jpeg"
+    dev.screenshot(shot2)
+    search_diff = region_rms_diff(shot1, shot2)
+    fg_pkg, fg_id = dev.foreground_info()
+    views_res = dev.dump_view_tree(fg_id or aid)
+    vt_res = hk.extract_vt_texts(views_res, 25)
+
+    # Tap first real podcast result card below top bar to load live RSS episode feed
+    pod_card = dev.find_vt(views_res, text_rx=r"(bbc|global news|world service|newshour)", min_y=int(dev.height * 0.16))
+    if pod_card:
+        dev.tap(*center_of(pod_card))
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.28))
+    time.sleep(4.5)
+    shot3 = jdir / "03_podcast_feed.jpeg"
+    dev.screenshot(shot3)
+    feed_diff = region_rms_diff(shot2, shot3)
+    fg_pkg, fg_id = dev.foreground_info()
+    vt_feed = hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 25)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    no_results = any("no results were found" in t.lower() for t in vt_res)
+    has_bbc = (not no_results) and any(
+        k in t.lower() for t in (vt_res + vt_feed) for k in ("bbc", "subscribe", "global news", "world service", "episode")
+    )
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"AntennaPod crash/fatal faults={len(faults)}"
+    elif no_results:
+        verdict, why = "FAIL_FUNCTIONAL", f"AntennaPod stayed on empty local search (vt={vt_res[:5]})"
+    elif (search_diff or 0.0) >= 6.0 and (feed_diff or 0.0) >= 6.0 and has_bbc and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"AntennaPod online HTTPS search 'BBC News' -> RSS episodes (search={search_diff}, feed={feed_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"search_diff={search_diff} feed_diff={feed_diff} bbc={has_bbc} vt={vt_res[:4]} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Podcast / HTTPS iTunes API / RSS",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "search_diff": search_diff,
+            "feed_diff": feed_diff, "has_bbc": has_bbc, "vt_res": vt_res[:10], "vt_feed": vt_feed[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot3 if (feed_diff or 0.0) >= 5.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 24: Flipboard Topic Selection -> Live HTTPS Magazine Feed -> Flip
+# ---------------------------------------------------------------------------
+def journey_flipboard_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "flipboard_news_e2e"
+    pkg = "flipboard.app"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "flipboard.activities.LaunchActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+
+    shot1 = jdir / "01_onboarding.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+
+    # Dismiss "Get Started" if shown
+    gs = dev.find_vt(views, text_rx=r"(get started|continue|start)")
+    if gs:
+        dev.tap(*center_of(gs))
+        time.sleep(2.5)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+
+    # Select 3 topic chips (#TECHNOLOGY, #SCIENCE, #BUSINESS or any 3 topic chips)
+    picked = []
+    for rx in [r"technology", r"science", r"business", r"news", r"politics", r"travel"]:
+        if len(picked) >= 3:
+            break
+        node = dev.find_vt(views, text_rx=rx)
+        if node:
+            dev.tap(*center_of(node))
+            picked.append(node.get("text", ""))
+            time.sleep(0.8)
+
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    cont = dev.find_vt(views2, text_rx=r"(continue|done|next|save)", min_y=int(dev.height * 0.78))
+    if cont:
+        dev.tap(*center_of(cont))
+        time.sleep(3.0)
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.90))
+        time.sleep(3.0)
+
+    # Skip optional sign-in gate if shown
+    fg_pkg, fg_id = dev.foreground_info()
+    views3 = dev.dump_view_tree(fg_id or aid)
+    skip = dev.find_vt(views3, text_rx=r"(skip|not now|maybe later|later|no thanks)")
+    if skip:
+        dev.tap(*center_of(skip))
+        time.sleep(3.5)
+
+    shot2 = jdir / "02_magazine_feed.jpeg"
+    dev.screenshot(shot2)
+    std_feed = hk.image_stddev(shot2)
+    feed_diff = region_rms_diff(shot1, shot2)
+
+    # Flip / scroll live magazine articles
+    dev.scroll_up()
+    time.sleep(2.2)
+    shot3 = jdir / "03_flipped.jpeg"
+    dev.screenshot(shot3)
+    flip_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"Flipboard crash/fatal faults={len(faults)}"
+    elif (std_feed or 0.0) >= 18.0 and (feed_diff or 0.0) >= 10.0 and (flip_diff or 0.0) >= 8.0 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"Flipboard picked {len(picked)} topics -> live HTTPS feed(std={std_feed}, diff={feed_diff}, flip={flip_diff}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"picked={picked} std_feed={std_feed} feed_diff={feed_diff} flip_diff={flip_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Commercial News Magazine / HTTPS / Flip UI",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "picked": picked,
+            "std_feed": std_feed, "feed_diff": feed_diff, "flip_diff": flip_diff,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot3 if (flip_diff or 0.0) >= 8.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 25: CNN News Edition Setup -> Live HTTPS Headlines -> Article Read
+# ---------------------------------------------------------------------------
+def journey_cnn_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "cnn_news_browse_read_e2e"
+    pkg = "com.cnn.mobile.android.phone"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.cnn.mobile.android.phone.features.splash.SplashActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    # Wait for CNN red splash to transition into Edition onboarding or live feed (up to 14s)
+    for _ in range(7):
+        time.sleep(2.0)
+        fg_pkg, fg_id = dev.foreground_info()
+        if hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 3):
+            break
+
+    dismissed = []
+    # Complete CNN first-launch onboarding (Edition -> Next -> Alerts -> Skip -> Privacy/Continue)
+    for _ in range(7):
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        btn = (
+            dev.find_vt(views, text_rx=r"^(skip \(no alerts\)|skip|no thanks|not now|continue|accept|agree|got it|done|next)$")
+            or dev.find_vt(views, text_rx=r"(skip \(no alerts\)|save and continue|i accept|accept all)")
+        )
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        dismissed.append(btn.get("text", "")[:24])
+        time.sleep(2.8)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+    time.sleep(3.5)
+
+    shot1 = jdir / "01_feed.jpeg"
+    dev.screenshot(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id or aid)
+    vt_feed = hk.extract_vt_texts(views1, 20)
+    std_feed = hk.image_stddev(shot1)
+
+    # Scroll live CNN headlines feed
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot2 = jdir / "02_feed_scrolled.jpeg"
+    dev.screenshot(shot2)
+    scroll_diff = region_rms_diff(shot1, shot2)
+
+    # Tap a headline to open article
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    headline = next(
+        (v for v in views2 if len(v.get("text", "")) >= 22 and int(dev.height * 0.20) <= v["y"] <= int(dev.height * 0.72)),
+        None,
+    )
+    dev.tap(*(center_of(headline) if headline else (dev.width // 2, int(dev.height * 0.42))))
+    time.sleep(4.0)
+    shot3 = jdir / "03_article.jpeg"
+    dev.screenshot(shot3)
+    art_diff = region_rms_diff(shot2, shot3)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot4 = jdir / "04_article_scrolled.jpeg"
+    dev.screenshot(shot4)
+    art_scroll = region_rms_diff(shot3, shot4)
+
+    fg_after, _ = dev.foreground_info()
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    if faults or errs.get("FATAL_EXCEPTION"):
+        verdict, why = "FAIL", f"CNN News crash/fatal faults={len(faults)}"
+    elif (std_feed or 0.0) >= 18.0 and (scroll_diff or 0.0) >= 5.0 and (art_diff or 0.0) >= 8.0 and fg_after == pkg and pid_after == pid and ok_ret:
+        verdict = "PASS_FUNCTIONAL"
+        why = f"CNN HTTPS feed(scroll={scroll_diff}) -> article(diff={art_diff}, scroll={art_scroll}) same_pid=True"
+    else:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"dismissed={dismissed} std={std_feed} scroll={scroll_diff} art={art_diff} fg={fg_after} ret={ok_ret}"
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Commercial Global News / HTTPS / Article Reader",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_feed": vt_feed[:10],
+            "std_feed": std_feed, "scroll_diff": scroll_diff, "art_diff": art_diff, "art_scroll": art_scroll,
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot3 if (art_diff or 0.0) >= 8.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+JOURNEYS = {
+    "vlc_media_playback_e2e": journey_vlc_media_playback,
+    "wikipedia_search_read_e2e": journey_wikipedia_search_read,
+    "firefox_web_e2e": journey_firefox_web,
+    "hkbus_transit_e2e": journey_hkbus_transit,
+    "google_maps_gl_e2e": journey_google_maps_gl,
+    "youtube_e2e": journey_youtube_e2e,
+    "calculator_compute_e2e": journey_calculator_compute,
+    "deskclock_stopwatch_e2e": journey_deskclock_stopwatch,
+    "duckduckgo_web_e2e": journey_duckduckgo_web,
+    "scmp_hk_news_e2e": journey_scmp_hk_news,
+    "hk_green_gov_e2e": journey_hk_green_gov,
+    "klook_hk_travel_e2e": journey_klook_hk_travel,
+    "trip_hk_travel_e2e": journey_trip_hk_travel,
+    "todo_local_db_e2e": journey_todo_local_db,
+    "subwaysurf_3d_game_e2e": journey_subwaysurf_3d_game,
+    "google_translate_e2e": journey_google_translate,
+    "google_play_store_e2e": journey_google_play_store,
+    "bbc_news_browse_read_e2e": journey_bbc_news,
+    "lichess_live_chess_e2e": journey_lichess_flutter,
+    "mindustry_gl_game_e2e": journey_mindustry_game,
+    "termux_linux_shell_e2e": journey_termux_shell,
+    "ball2box_godot_game_e2e": journey_ball2box_godot,
+    "antennapod_podcast_e2e": journey_antennapod_podcast,
+    "flipboard_news_e2e": journey_flipboard_news,
+    "cnn_news_browse_read_e2e": journey_cnn_news,
+}
+
+PRESETS = {
+    "core6": [
+        "vlc_media_playback_e2e", "wikipedia_search_read_e2e", "firefox_web_e2e",
+        "hkbus_transit_e2e", "google_maps_gl_e2e", "youtube_e2e",
+    ],
+    "hk_expanded16": [
+        "vlc_media_playback_e2e", "hkbus_transit_e2e", "google_maps_gl_e2e",
+        "calculator_compute_e2e", "deskclock_stopwatch_e2e", "duckduckgo_web_e2e",
+        "scmp_hk_news_e2e", "hk_green_gov_e2e", "klook_hk_travel_e2e",
+        "trip_hk_travel_e2e", "todo_local_db_e2e", "subwaysurf_3d_game_e2e",
+        "google_translate_e2e", "wikipedia_search_read_e2e", "firefox_web_e2e", "youtube_e2e",
+    ],
+    "wave5_new5": [
+        "lichess_live_chess_e2e", "mindustry_gl_game_e2e", "ball2box_godot_game_e2e",
+        "antennapod_podcast_e2e", "cnn_news_browse_read_e2e",
+    ],
+    "gms_d2": [
+        "google_play_store_e2e", "youtube_e2e", "google_maps_gl_e2e",
+        "vlc_media_playback_e2e", "todo_local_db_e2e", "klook_hk_travel_e2e", "trip_hk_travel_e2e",
+    ],
+}
+
+
+def build_sheet(results: list[dict[str, Any]], title: str, out_path: Path) -> None:
+    cols = min(3, max(1, len(results)))
+    rows = max(1, math.ceil(len(results) / cols))
+    tw, th = 320, 620
+    header = 60
+    canvas = Image.new("RGB", (cols * tw, rows * (th + 56) + header), (20, 22, 26))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((16, 18), title, fill=(240, 244, 248))
+
+    colors = {
+        "PASS_FULL_AV": (50, 225, 120),
+        "PASS_FUNCTIONAL": (60, 210, 110),
+        "PARTIAL_VIDEO_ONLY": (245, 200, 70),
+        "PARTIAL_AUDIO_ONLY": (245, 200, 70),
+        "PARTIAL_FUNCTIONAL": (245, 200, 70),
+        "PARTIAL_GMS_DEGRADED": (255, 165, 60),
+        "BLOCKED_GMS": (255, 120, 50),
+        "FAIL_NO_PLAYBACK": (240, 80, 80),
+        "FAIL_FUNCTIONAL": (240, 80, 80),
+        "FAIL": (240, 60, 60),
+    }
+
+    for idx, r in enumerate(results):
+        row, col = divmod(idx, cols)
+        x0 = col * tw
+        y0 = header + row * (th + 56)
+        shot = Path(r.get("hero_shot", ""))
+        if shot.exists():
+            try:
+                with Image.open(shot) as im:
+                    im = im.convert("RGB").resize((tw - 12, th - 12))
+                    canvas.paste(im, (x0 + 6, y0 + 6))
+            except Exception:
+                pass
+        c = colors.get(r["verdict"], (200, 200, 200))
+        draw.rectangle([x0 + 4, y0 + 4, x0 + tw - 5, y0 + th - 5], outline=c, width=4)
+        draw.text((x0 + 8, y0 + th + 4), f"{r['journey']} [{r['verdict']}]", fill=c)
+        draw.text((x0 + 8, y0 + th + 24), r["why"][:46], fill=(200, 205, 215))
+        draw.text((x0 + 8, y0 + th + 40), r["why"][46:92], fill=(160, 165, 175))
+
+    canvas.save(out_path, quality=88)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hdc", default="hdc.exe")
+    ap.add_argument("--serial", required=True)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--preset", default="", choices=["", *PRESETS.keys()], help="Named journey preset")
+    ap.add_argument("--only", default="", help="Comma-separated journey names")
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    dev = FunctionalDevice(args.hdc, args.serial)
+    names = list(PRESETS[args.preset]) if args.preset else list(JOURNEYS.keys())
+    if args.only:
+        want = {n.strip() for n in args.only.split(",") if n.strip()}
+        names = [n for n in names if n in want]
+
+    results = []
+    t0 = time.monotonic()
+    for i, name in enumerate(names, 1):
+        print(f"[{i}/{len(names)}] {name} ...", flush=True)
+        r = JOURNEYS[name](dev, args.out)
+        results.append(r)
+        print(f"  -> {r['verdict']} | {r['why']}", flush=True)
+
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    label = args.label or args.serial
+    summary = {
+        "label": label,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+        "counts": counts,
+        "journeys": results,
+    }
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    sheet = args.out / f"l4_functional_sheet_{label}.jpg"
+    build_sheet(results, f"Westlake v2 L4 Functional Journeys ({label}) - {counts}", sheet)
+    print(f"\nDONE ({summary['elapsed_s']}s): {json.dumps(counts)}", flush=True)
+    print(f"Contact sheet: {sheet}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

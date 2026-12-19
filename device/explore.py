@@ -104,19 +104,37 @@ class Board:
     def alive(self) -> bool:
         return self.shell(f"[ -d /proc/{self.child} ] && echo A").strip() == "A"
 
-    def views(self) -> list[View]:
-        size = self.shell(f"wc -c < {self.log}").strip()
-        start = int(size) + 1 if size.isdigit() else 1
-        self.send("v")
-        time.sleep(1.5)
-        text = self.shell(f"tail -c +{start} {self.log} | grep 'VT '", timeout=60)
-        # A dump still being written is waited for, up to 3 s more: Bumble's (a Compose screen over a
-        # playing video) came after the read in every step, and every step saw no view.
-        for _ in range(6):
-            if self.DUMP_END in text:
+    def _dump_via_aa_client(self) -> str:
+        """ADR-0012 ViewTree path (Westlake v2): privileged OH `aa dump -c -i <id>`."""
+        aa = self.shell("aa dump -a", timeout=15)
+        cur_id, cur_fg = None, False
+        for ln in aa.splitlines():
+            m = re.search(r"AbilityRecord ID #(\d+)", ln)
+            if m:
+                cur_id, cur_fg = m.group(1), False
+            elif "state #FOREGROUND" in ln and cur_id:
+                cur_fg = True
                 break
-            time.sleep(0.5)
+        if not (cur_id and cur_fg):
+            return ""
+        out = self.shell(f"aa dump -c -i {cur_id}", timeout=15)
+        return out if "VT " in out else ""
+
+    def views(self) -> list[View]:
+        text = self._dump_via_aa_client()
+        if not text:
+            size = self.shell(f"wc -c < {self.log}").strip()
+            start = int(size) + 1 if size.isdigit() else 1
+            self.send("v")
+            time.sleep(1.5)
             text = self.shell(f"tail -c +{start} {self.log} | grep 'VT '", timeout=60)
+            # A dump still being written is waited for, up to 3 s more: Bumble's (a Compose screen over a
+            # playing video) came after the read in every step, and every step saw no view.
+            for _ in range(6):
+                if self.DUMP_END in text:
+                    break
+                time.sleep(0.5)
+                text = self.shell(f"tail -c +{start} {self.log} | grep 'VT '", timeout=60)
         # One block per window (root). They come in creation order, not stacking order: Excel's
         # privacy dialog was root[0] under an empty full-screen overlay view, and taking the last
         # root left the explorer blind, tapping a grid onto "Disagree and Exit". The top window is
