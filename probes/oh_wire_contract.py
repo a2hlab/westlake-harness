@@ -1391,6 +1391,141 @@ def probe_device_behavioral(
     return report
 
 
+def probe_device_gms_d2(
+    runner: HdcRunner,
+    *,
+    device_label: str | None = None,
+    require_gms_d2: bool = False,
+) -> dict[str, Any]:
+    """L1.3 Wire Contract: verify P27 GMS D2 param, 3-layer BMS RDB symbol closure, and GMS Triad invariants."""
+    checks: list[dict[str, Any]] = []
+
+    # 1. persist.oh.adapter.gms_d2 param vs zygote prop file consistency
+    _rc1, p_out, _ = runner.shell("param get persist.oh.adapter.gms_d2 2>/dev/null", timeout=15)
+    _rc2, f_out, _ = runner.shell("cat /data/service/el1/public/zygote/props/persist.oh.adapter.gms_d2 2>/dev/null || echo ABSENT", timeout=15)
+    param_val = p_out.strip().lower()
+    if "fail!" in param_val or "errnum" in param_val:
+        param_val = ""
+    file_val = f_out.strip().lower()
+    d2_enabled = param_val == "true"
+    consistent = (file_val == "absent" and not d2_enabled) or (file_val == param_val) or (not param_val and file_val == "absent")
+    p_ok = consistent and (d2_enabled if require_gms_d2 else True)
+    checks.append({
+        "name": "oh:gms_d2:param-and-prop-consistent",
+        "category": "gms_d2",
+        "status": "pass" if p_ok else "fail",
+        "passed": p_ok,
+        "gms_d2_enabled": d2_enabled,
+        "detail": f"param={param_val or '<unset>'} prop_file={file_val} require_d2={require_gms_d2}",
+    })
+
+    # 2. BMS RDB restore gate is NOT stuck pending (would block all bm install/uninstall with 8522314)
+    _rc3, pend_out, _ = runner.shell(
+        "if [ -e /data/service/el1/public/bms/bundle_manager_service/bmsdb.db.adapter-restore-pending ]; then echo STUCK_PENDING; else echo CLEAR; fi",
+        timeout=15,
+    )
+    _rc4, bound_out, _ = runner.shell(
+        "if [ -e /data/service/el1/public/bms/bundle_manager_service/bmsdb.db.adapter-restore-bound ]; then echo BOUND; else echo UNBOUND; fi",
+        timeout=15,
+    )
+    gate_clear = "CLEAR" in pend_out
+    checks.append({
+        "name": "oh:gms_d2:rdb-restore-gate-clear",
+        "category": "gms_d2",
+        "status": "pass" if gate_clear else "fail",
+        "passed": gate_clear,
+        "detail": f"pending={pend_out.strip()} bound={bound_out.strip()}",
+    })
+
+    # 3. 3-layer OHOS system library symbol closure (prevents partial-patch deployment skew!)
+    closure_cmd = (
+        "has() { strings $2 2>/dev/null | grep -Fq $1 && echo 1 || echo 0; }; "
+        "echo bms_rdb=$(has bms_restore_same_object /system/lib64/libbms.z.so) "
+        "native_rdb=$(has bms_restore_same_object /system/lib64/platformsdk/libnative_rdb.z.so) "
+        "bms_apk=$(has oh_adapter_verify_apk_install_set /system/lib64/libbms.z.so) "
+        "apk_inst=$(has oh_adapter_verify_apk_install_set /system/lib64/libapk_installer.so) "
+        "bms_at=$(has DeleteGmsTokenTransactional /system/lib64/libbms.z.so) "
+        "at_sdk=$(has DeleteGmsTokenTransactional /system/lib64/chipset-sdk/libaccesstoken_sdk.z.so) "
+        "at_q=$(has QueryHapTokenID /system/lib64/chipset-sdk/libaccesstoken_sdk.z.so)"
+    )
+    _rc5, cl_out, _ = runner.shell(closure_cmd, timeout=20)
+    kv = dict(re.findall(r"(\w+)=(\d)", cl_out))
+    mismatches: list[str] = []
+    if kv.get("bms_rdb") == "1" and kv.get("native_rdb") != "1":
+        mismatches.append("libbms expects bms_restore_same_object but libnative_rdb.z.so lacks it")
+    if kv.get("bms_apk") == "1" and kv.get("apk_inst") != "1":
+        mismatches.append("libbms expects oh_adapter_verify_apk_install_set but libapk_installer.so lacks it")
+    if kv.get("bms_at") == "1" and (kv.get("at_sdk") != "1" or kv.get("at_q") != "1"):
+        mismatches.append("libbms expects DeleteGmsTokenTransactional/QueryHapTokenID but libaccesstoken_sdk.z.so lacks it")
+    closure_ok = len(mismatches) == 0 and len(kv) >= 6
+    checks.append({
+        "name": "oh:gms_d2:ohos-patch-symbol-closure",
+        "category": "gms_d2",
+        "status": "pass" if closure_ok else "fail",
+        "passed": closure_ok,
+        "symbols": kv,
+        "mismatches": mismatches,
+        "detail": f"flags={kv} mismatches={mismatches}",
+    })
+
+    # 4 & 5. GMS Triad SHA-256 fingerprints & Shared GSF/GMS UID
+    triad_pkgs = ("com.google.android.gsf", "com.google.android.gms", "com.android.vending")
+    triad_info: dict[str, dict[str, Any]] = {}
+    hex64_re = re.compile(r"^[0-9a-fA-F]{64}$")
+    for pkg in triad_pkgs:
+        _rcp, dump_out, _ = runner.shell(f"bm dump -n {pkg} 2>/dev/null", timeout=20)
+        m_uid = re.search(r'"uid"\s*:\s*(\d+)', dump_out)
+        m_fp = re.search(r'"fingerprint"\s*:\s*"([^"]*)"', dump_out)
+        installed = bool(m_uid)
+        fp = m_fp.group(1) if m_fp else ""
+        triad_info[pkg] = {
+            "installed": installed,
+            "uid": int(m_uid.group(1)) if m_uid else None,
+            "fingerprint_len": len(fp),
+            "fingerprint_valid_sha256": bool(hex64_re.match(fp)),
+        }
+
+    enforce_triad = d2_enabled or require_gms_d2
+    all_fp_ok = all(triad_info[p]["installed"] and triad_info[p]["fingerprint_valid_sha256"] for p in triad_pkgs)
+    gsf_uid = triad_info["com.google.android.gsf"]["uid"]
+    gms_uid = triad_info["com.google.android.gms"]["uid"]
+    shared_uid_ok = gsf_uid is not None and gsf_uid == gms_uid
+
+    checks.append({
+        "name": "oh:gms_d2:triad-sha256-fingerprints",
+        "category": "gms_d2",
+        "status": "pass" if all_fp_ok else ("fail" if enforce_triad else "skipped_d2_off"),
+        "passed": all_fp_ok if enforce_triad else True,
+        "triad": triad_info,
+        "detail": (
+            f"enforced={enforce_triad} "
+            + " ".join(
+                f"{p.split('.')[-1]}=(inst={triad_info[p]['installed']},fp64={triad_info[p]['fingerprint_valid_sha256']})"
+                for p in triad_pkgs
+            )
+        ),
+    })
+    checks.append({
+        "name": "oh:gms_d2:shared-gms-uid",
+        "category": "gms_d2",
+        "status": "pass" if shared_uid_ok else ("fail" if enforce_triad else "skipped_d2_off"),
+        "passed": shared_uid_ok if enforce_triad else True,
+        "detail": f"enforced={enforce_triad} gsf_uid={gsf_uid} gms_uid={gms_uid} match={shared_uid_ok}",
+    })
+
+    passed = all(c["passed"] for c in checks)
+    return {
+        "generated_at": utc_now(),
+        "device_label": device_label or "unknown",
+        "probe_scope": "gms_d2_and_rdb_closure",
+        "gms_d2_enabled": d2_enabled,
+        "passed": passed,
+        "passed_count": sum(1 for c in checks if c["passed"]),
+        "total_count": len(checks),
+        "checks": checks,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1432,6 +1567,13 @@ def main(argv: list[str] | None = None) -> int:
     p_beh.add_argument("--sample-package", help="Installed OH/Android bundle used to exercise foreground/lifecycle/WMS timings")
     p_beh.add_argument("--l2-results", type=Path, help="Optional L2 probe-results.json from run_suite.py for GL/WMS/Audio/AVCodec behavioral checks")
     p_beh.add_argument("--out", type=Path, help="Optional output JSON report path")
+
+    p_d2 = sub.add_parser("probe-gms-d2", help="Run L1.3 P27 GMS D2 & 3-layer BMS RDB symbol closure checks")
+    p_d2.add_argument("--hdc", required=True, help="hdc executable or wrapper command")
+    p_d2.add_argument("--serial", required=True, help="Device serial/target")
+    p_d2.add_argument("--device-label", help="Human-readable label for reports")
+    p_d2.add_argument("--require-gms-d2", action="store_true", help="Fail unless persist.oh.adapter.gms_d2=true and official Triad has valid SHA-256 + shared UID")
+    p_d2.add_argument("--out", type=Path, help="Optional output JSON report path")
 
     args = parser.parse_args(argv)
 
@@ -1483,6 +1625,22 @@ def main(argv: list[str] | None = None) -> int:
             status = "PASS" if chk["passed"] else "FAIL"
             print(f"[{status}] {chk['name']}: {chk['detail']}")
         print(f"audio_gpu_probes={report['passed_count']}/{report['total_count']} passed={report['passed']}")
+        return 0 if report["passed"] else 1
+
+    if args.cmd == "probe-gms-d2":
+        runner = HdcRunner(args.hdc, args.serial)
+        report = probe_device_gms_d2(
+            runner,
+            device_label=args.device_label,
+            require_gms_d2=args.require_gms_d2,
+        )
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        for chk in report["checks"]:
+            st = chk.get("status", "fail").upper()
+            print(f"[{st}] {chk['name']}: {chk['detail']}")
+        print(f"gms_d2_checks={report['passed_count']}/{report['total_count']} gms_d2_enabled={report['gms_d2_enabled']} passed={report['passed']}")
         return 0 if report["passed"] else 1
 
     if args.cmd in ("probe-device", "probe-behavior"):

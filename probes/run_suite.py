@@ -222,18 +222,26 @@ class Device:
         return ""
 
     def send_file(self, local_path: Path, remote_path: str, timeout: int = 120) -> bool:
-        src = local_path
+        src = local_path.resolve()
         cwd: Path | None = None
         if self.staging_dir is not None:
             self.staging_dir.mkdir(parents=True, exist_ok=True)
-            staged = self.staging_dir / local_path.name
-            shutil.copy2(local_path, staged)
-            src = Path(staged.name)
-            cwd = self.staging_dir
+            staged = self.staging_dir.resolve() / local_path.name
+            shutil.copy2(src, staged)
+            src = staged
+        send_arg = str(src)
+        if self.transport and self.transport[0].endswith(".exe"):
+            try:
+                send_arg = subprocess.check_output(["wslpath", "-w", str(src)], text=True).strip()
+            except Exception:
+                send_arg = str(src)
+        elif self.staging_dir is not None:
+            send_arg = src.name
+            cwd = src.parent
         for attempt in range(3):
             try:
                 done = subprocess.run(
-                    self.transport + ["file", "send", str(src), remote_path],
+                    self.transport + ["file", "send", send_arg, remote_path],
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -519,13 +527,29 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
     status, lines, hilog_hits, tapped = "pending", [], [], False
     seen_lines: set[str] = set()
     seen_hilog: set[str] = set()
+    tracked_pid = ""
     deadline = time.monotonic() + min(args.timeout, 60)
     run_dir = args.work / ("bms-" + probe["name"])
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
         while time.monotonic() < deadline:
             time.sleep(2.0)
-            raw_lines = [ln for ln in device.shell(f"hilog -x | grep -F {grep_args} 2>/dev/null", timeout=30).splitlines() if ln.strip()]
+            ps_out = device.shell(f"ps -ef | grep '{pkg}' | grep -v grep", timeout=8)
+            pid = ""
+            for _ln in ps_out.splitlines():
+                _parts = _ln.split()
+                if len(_parts) >= 2 and _parts[1].isdigit() and pkg in _parts[-1]:
+                    pid = _parts[1]
+                    break
+            if pid:
+                tracked_pid = pid
+            # OH 7.0 hilog -x blocks when core buffer is flooded (e.g. 60fps GL render logs);
+            # non-blocking hilog -z (scoped to -P <pid> when known) returns in <100ms.
+            if tracked_pid:
+                hilog_cmd = f"hilog -z 2000 -P {tracked_pid} 2>/dev/null | grep -F {grep_args} 2>/dev/null"
+            else:
+                hilog_cmd = f"hilog -z 2000 2>/dev/null | grep -F {grep_args} 2>/dev/null"
+            raw_lines = [ln for ln in device.shell(hilog_cmd, timeout=15).splitlines() if ln.strip()]
             # Drop the shell command echo line from HDC_LOG itself.
             raw_lines = [ln for ln in raw_lines if "ExecuteCommand cmd:hilog" not in ln and "HDC_LOG:" not in ln]
             accumulate_lines(lines, seen_lines, [ln for ln in raw_lines if any(p in ln for p in pats)])
@@ -538,7 +562,6 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
             status = evaluate(lines, probe, hilog_hits)
             if status != "pending":
                 break
-            pid = device.shell(f"pidof {pkg} 2>/dev/null", timeout=10).strip()
             if not pid and time.monotonic() + 5 < deadline and raw_lines:
                 if any("FATAL EXCEPTION" in ln or "UnsatisfiedLinkError" in ln for ln in raw_lines):
                     status = "fail"
