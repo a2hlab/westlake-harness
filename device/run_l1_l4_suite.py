@@ -45,46 +45,6 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 PROBES_DIR = REPO_ROOT / "probes"
 
-# Standard L2 white-box contract probe APKs built in westlake-harness/probes/
-L2_PROBES: list[dict[str, Any]] = [
-    {"name": "wms-contracts", "apk": "wms-contracts/out/wms-contracts-probe.apk",
-     "pkg": "org.westlake.probe.wms", "ability": "org.westlake.probe.wms.MainActivity",
-     "prefix": "WMS_CONTRACT ", "done": "WMS_CONTRACTS_DONE", "wait_s": 12},
-    {"name": "framework-contracts", "apk": "framework-contracts/out/framework-contracts-probe.apk",
-     "pkg": "org.westlake.probe.framework", "ability": "org.westlake.probe.framework.MainActivity",
-     "prefix": "FW_CONTRACT ", "done": "FW_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "compat-contracts", "apk": "compat-contracts/out/compat-contracts-probe.apk",
-     "pkg": "org.westlake.probe.compat", "ability": "org.westlake.probe.compat.MainActivity",
-     "prefix": "COMPAT_CONTRACT ", "done": "COMPAT_CONTRACTS_DONE", "wait_s": 10},
-    {"name": "gl-contracts", "apk": "gl-contracts/out/gl-contracts-probe.apk",
-     "pkg": "org.westlake.probe.gl", "ability": "org.westlake.probe.gl.MainActivity",
-     "prefix": "GL_CONTRACT ", "done": "GL_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "media-contracts", "apk": "media-contracts/out/media-contracts-probe.apk",
-     "pkg": "org.westlake.probe.media", "ability": "org.westlake.probe.media.MainActivity",
-     "prefix": "MEDIA_CONTRACT ", "done": "MEDIA_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "icu-data", "apk": "icu-data/out/icu-data-probe.apk",
-     "pkg": "org.westlake.probe.icu", "ability": "org.westlake.probe.icu.MainActivity",
-     "prefix": "ICU_CONTRACT ", "done": "ICU_DATA_DONE", "wait_s": 8},
-    {"name": "libcore-conformance", "apk": "libcore-conformance/out/libcore-conformance-probe.apk",
-     "pkg": "org.westlake.probe.libcore", "ability": "org.westlake.probe.libcore.MainActivity",
-     "prefix": "LIBCORE_CONTRACT ", "done": "LIBCORE_DONE", "wait_s": 10},
-    {"name": "bionic-conformance", "apk": "bionic-conformance/out/bionic-conformance-probe.apk",
-     "pkg": "org.westlake.probe.bionic", "ability": "org.westlake.probe.bionic.MainActivity",
-     "prefix": "BIONIC_CONTRACT ", "done": "BIONIC_DONE", "wait_s": 10},
-    {"name": "security-isolation", "apk": "security-isolation/out/security-isolation-probe.apk",
-     "pkg": "org.westlake.probe.security", "ability": "org.westlake.probe.security.MainActivity",
-     "prefix": "SEC_CONTRACT ", "done": "SEC_ISOLATION_DONE", "wait_s": 10},
-    {"name": "api37-contracts", "apk": "api37-contracts/out/api37-contracts-probe.apk",
-     "pkg": "org.westlake.probe.api37", "ability": "org.westlake.probe.api37.MainActivity",
-     "prefix": "API37_CONTRACT ", "done": "API37_DONE", "wait_s": 10},
-    {"name": "dialog-before-window", "apk": "dialog-before-window/out/dialog-before-window-probe.apk",
-     "pkg": "org.westlake.probe.dialog", "ability": "org.westlake.probe.dialog.MainActivity",
-     "prefix": "DIALOG_CONTRACT ", "done": "DIALOG_DONE", "wait_s": 8},
-    {"name": "peripheral-contracts", "apk": "peripheral-contracts/out/peripheral-contracts-probe.apk",
-     "pkg": "org.westlake.probe.peripheral", "ability": "org.westlake.probe.peripheral.MainActivity",
-     "prefix": "PERIPH_CONTRACT ", "done": "PERIPH_CONTRACTS_DONE", "wait_s": 10},
-]
-
 
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
     try:
@@ -310,6 +270,31 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     }
 
 
+def run_oracle_selftest() -> dict[str, Any]:
+    test_script = REPO_ROOT / "tests" / "test_l4_oracles.py"
+    if not test_script.exists():
+        return {"passed": False, "rc": 1, "summary": "tests/test_l4_oracles.py missing"}
+    rc, out, err = run_cmd([sys.executable, str(test_script)], timeout=30)
+    last = out.strip().splitlines()[-1] if out.strip() else err.strip()
+    return {"passed": rc == 0, "rc": rc, "summary": last}
+
+
+def run_soak(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+    soak_dir = out_dir / "soak"
+    soak_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, str(HERE / "l4_soak_gate.py"),
+        "--hdc", args.hdc, "--serial", args.serial,
+        "--label", f"{args.label or args.serial}-soak",
+        "--cycles", str(args.soak_cycles),
+        "--out", str(soak_dir),
+    ]
+    rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    summary_path = soak_dir / "soak_summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
+    return {"rc": rc, "summary": summary, "summary_json": str(summary_path)}
+
+
 def render_markdown(card: dict[str, Any]) -> str:
     lines = [
         f"# Westlake v2 Unified L1–L4 Verification Report ({card['label']})",
@@ -319,6 +304,10 @@ def render_markdown(card: dict[str, Any]) -> str:
         f"- **Elapsed:** {card['elapsed_s']} s",
         "",
     ]
+    if "harness_selftest" in card:
+        hs = card["harness_selftest"]
+        lines.append(f"- **Pre-Flight Adversarial Oracle Self-Test:** `{'PASS' if hs['passed'] else 'FAIL'}` (`{hs['summary']}`)")
+        lines.append("")
     if "L1" in card:
         lines.append("## L1 — Host, Wire Contract, GMS D2 & Security Audit")
         for k, v in card["L1"]["checks"].items():
@@ -353,7 +342,7 @@ def main() -> int:
     ap.add_argument("--hdc", default="hdc.exe")
     ap.add_argument("--serial", required=True)
     ap.add_argument("--label", default="")
-    ap.add_argument("--layers", default="L1,L4", help="Comma-separated subset of L1,L2,L3,L4")
+    ap.add_argument("--layers", default="L1,L4", help="Comma-separated subset of L1,L2,L3,L4,SOAK")
     ap.add_argument("--require-gms-d2", action="store_true")
     ap.add_argument("--westlake-source", default="")
     ap.add_argument("--l2-only", default="")
@@ -362,6 +351,7 @@ def main() -> int:
     ap.add_argument("--l3-limit", type=int, default=0)
     ap.add_argument("--l4-preset", default="hk_expanded16")
     ap.add_argument("--l4-only", default="")
+    ap.add_argument("--soak-cycles", type=int, default=3)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -373,6 +363,14 @@ def main() -> int:
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "layers": layers,
     }
+
+    if "L4" in layers or "SOAK" in layers:
+        print("=== [Pre-Flight] Adversarial L4 Oracle Self-Test ===", flush=True)
+        card["harness_selftest"] = run_oracle_selftest()
+        print(f"  -> {card['harness_selftest']['summary']}", flush=True)
+        if not card["harness_selftest"]["passed"]:
+            print("ABORT: L4 oracle self-test failed!", file=sys.stderr)
+            return 2
 
     l2_results_path: Path | None = None
     if "L2" in layers:
@@ -390,6 +388,9 @@ def main() -> int:
     if "L4" in layers:
         print(f"=== [L4] Deep Functional Journeys ({args.l4_preset or args.l4_only}) ===", flush=True)
         card["L4"] = run_l4(args, args.out)
+    if "SOAK" in layers:
+        print(f"=== [SOAK] Multi-App Endurance & Leak Gate (cycles={args.soak_cycles}) ===", flush=True)
+        card["SOAK"] = run_soak(args, args.out)
 
     card["elapsed_s"] = round(time.monotonic() - t0, 1)
     (args.out / "l1_l4_scorecard.json").write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n")

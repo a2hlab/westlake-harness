@@ -34,6 +34,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 # Reuse hardened device primitives & blocker classifiers from hk1000_journey.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hk1000_journey as hk  # noqa: E402
+import l4_oracles as oracles  # noqa: E402
 
 KEYCODE_ENTER = 2054
 
@@ -169,17 +170,10 @@ class FunctionalDevice(hk.OhDevice):
 
     def audio_streams_snapshot(self) -> dict[str, Any]:
         out = self.shell("hidumper -s 3009 -a -s", timeout=12)
-        m_cnt = re.search(r"audiorenderer stream size\s*:\s*(\d+)", out, re.I)
-        count = int(m_cnt.group(1)) if m_cnt else 0
-        running = len(re.findall(r"\bRUNNING\b", out))
-        rates = re.findall(r"samplingRate\s*[:=]\s*(\d+)|sampleRate\s*[:=]\s*(\d+)", out, re.I)
-        flat_rates = [int(a or b) for a, b in rates if (a or b)]
-        return {
-            "renderer_stream_count": count,
-            "running_matches": running,
-            "sample_rates": flat_rates[:4],
-            "raw_excerpt": "\n".join(out.splitlines()[:35]),
-        }
+        parsed = oracles.parse_sa3009_audio(out)
+        parsed["running_matches"] = parsed["running_streams"]
+        parsed["raw_excerpt"] = "\n".join(out.splitlines()[:35])
+        return parsed
 
     def find_vt(
         self,
@@ -395,38 +389,47 @@ def journey_vlc_media_playback(dev: FunctionalDevice, out_root: Path) -> dict[st
         fg_pkg, fg_id = dev.foreground_info()
         views = dev.dump_view_tree(fg_id or aid)
 
-    # Capture zero-touch playback frames 3.5s apart + live sa3009 audio stream state
+    # Capture 3 zero-touch playback frames 2.0s apart + live sa3009 audio stream state + window-clip check
     shot1 = jdir / "01_play_t1.jpeg"
     shot2 = jdir / "02_play_t2.jpeg"
+    shot3 = jdir / "03_play_t3.jpeg"
     dev.screenshot(shot1)
     audio_snap = dev.audio_streams_snapshot()
-    time.sleep(3.5)
+    time.sleep(2.0)
     dev.screenshot(shot2)
+    time.sleep(2.0)
+    dev.screenshot(shot3)
     fg_after, _ = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
 
     motion_rms = region_rms_diff(shot1, shot2)
-    # Also check outer video region (left side of 16:9 letterboxed canvas, outside center loading cone)
-    # to avoid false-positives on a centered spinning cone while catching 16:9 portrait-letterboxed video!
     outer_motion_rms = region_rms_diff(shot1, shot2, box_frac=(0.05, 0.38, 0.35, 0.62))
+    temporal = oracles.check_temporal_video_motion([shot1, shot2, shot3], center_roi=(0.05, 0.34, 0.95, 0.66), min_rms=2.0, min_tile_coverage=0.15)
+    clip_info = oracles.detect_window_clip(shot2)
     std1 = hk.image_stddev(shot1)
     std2 = hk.image_stddev(shot2)
     used_fallback_uri = False
 
-    ret = bg_fg_check(dev, pkg, "org.videolan.vlc.StartActivity", pid, jdir / "03_after_return.jpeg")
+    ret = bg_fg_check(dev, pkg, "org.videolan.vlc.StartActivity", pid, jdir / "04_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    video_moving = bool(outer_motion_rms is not None and outer_motion_rms >= 2.0 and fg_after == pkg)
-    spinner_only = bool(motion_rms is not None and motion_rms >= 2.0 and (outer_motion_rms or 0.0) < 1.5 and audio_snap["renderer_stream_count"] == 0)
-    audio_active = audio_snap["renderer_stream_count"] >= 1
-    in_app_ok = fg_after == pkg and pid_after == pid and bool(std1 and std1 >= 8.0)
+    video_moving = bool(temporal["moving"] and outer_motion_rms is not None and outer_motion_rms >= 2.0 and fg_after == pkg)
+    spinner_only = bool(motion_rms is not None and motion_rms >= 2.0 and not temporal["moving"] and not audio_snap["active"])
+    audio_active = bool(audio_snap["active"] or audio_snap["renderer_stream_count"] >= 1)
+    in_app_ok = fg_after == pkg and pid_after == pid and bool(std1 and std1 >= 8.0) and not clip_info["clipped"]
 
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict = "FAIL"
         why = f"crash/fatal faults={len(faults)}"
+    elif clip_info["clipped"]:
+        verdict = "FAIL_WINDOW_CLIP"
+        why = f"VLC window clipped ({clip_info})"
     elif video_moving and audio_active:
         verdict = "PASS_FULL_AV"
-        why = f"LIVE H.264+AAC playback verified! outer_motion={outer_motion_rms}, sa3009_streams={audio_snap['renderer_stream_count']} (running={audio_snap['running_matches']}), same_pid={pid_after==pid}"
+        why = (
+            f"LIVE H.264+AAC 3-frame playback verified! d01={temporal['d01']} d12={temporal['d12']} "
+            f"cov={temporal['cov01']} sa3009_run={audio_snap['running_streams']} same_pid={pid_after==pid}"
+        )
     elif spinner_only:
         verdict = "FAIL_PLAYBACK_STALLED"
         why = f"VLC VideoPlayerActivity opened but stalled on loading spinner (center_rms={motion_rms}, outer_rms={outer_motion_rms}, sa3009=0)"
@@ -886,16 +889,21 @@ def journey_google_maps_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     dev.screenshot(shot2)
     pan_diff = region_rms_diff(shot1, shot2)
 
-    # Switch bottom tab ("Contribute" or "You") via ViewTree
+    # Live HTTPS geocoding search via hardware keyboard ("central hong kong")
     fg_pkg, fg_id = dev.foreground_info()
     views2 = dev.dump_view_tree(fg_id or aid)
-    tab_node = dev.find_vt(views2, text_rx=r"^(contribute|you|saved|updates)$", min_y=int(dev.height * 0.80))
-    tab_xy = center_of(tab_node) if tab_node else (int(dev.width * 0.82), int(dev.height * 0.93))
-    dev.tap(*tab_xy)
-    time.sleep(2.5)
-    shot3 = jdir / "03_tab_switched.jpeg"
+    search_box = dev.find_vt(views2, text_rx=r"search here") or dev.find_vt(views2, id_rx=r"search_omnibox")
+    dev.tap(*(center_of(search_box) if search_box else (int(dev.width * 0.45), int(dev.height * 0.08))))
+    time.sleep(1.5)
+    dev.input_hw_keys("central hong kong", press_enter=True)
+    time.sleep(4.5)
+    shot3 = jdir / "03_search_place.jpeg"
     dev.screenshot(shot3)
     tab_diff = region_rms_diff(shot2, shot3)
+    clip_info = oracles.detect_window_clip(shot3)
+    fg_pkg3, fg_id3 = dev.foreground_info()
+    vt3 = hk.extract_vt_texts(dev.dump_view_tree(fg_id3 or aid), 25)
+    place_found = any(k in " ".join(vt3).lower() for k in ("central", "中環", "hong kong", "directions"))
 
     fg_after, _ = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
@@ -903,21 +911,24 @@ def journey_google_maps_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     gms_warn = bool(errs.get("GMS_OR_PLAY_ERR"))
-    ui_ok = fg_after == pkg and pid_after == pid and ((pan_diff or 0.0) >= 2.0 or (tab_diff or 0.0) >= 3.0)
+    ui_ok = fg_after == pkg and pid_after == pid and ((pan_diff or 0.0) >= 2.0 or (tab_diff or 0.0) >= 3.0) and not clip_info.get("clipped")
     ret_ok = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
 
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict = "FAIL"
         why = f"crash/fatal faults={len(faults)}"
+    elif clip_info.get("clipped"):
+        verdict = "FAIL_WINDOW_CLIP"
+        why = f"window clipped ({clip_info})"
     elif ui_ok and ret_ok and not gms_warn:
         verdict = "PASS_FUNCTIONAL"
-        why = f"GL map pan({pan_diff}) + tab switch({tab_diff}) zero GMS errors same_pid=True"
+        why = f"GL map pan({pan_diff}) + live place search({tab_diff}, central={place_found}) zero GMS errors same_pid=True"
     elif ui_ok and ret_ok and gms_warn:
         verdict = "PARTIAL_GMS_DEGRADED"
-        why = f"UI responsive (pan={pan_diff}, tab={tab_diff}) but GMS missing in hilog ({errs['GMS_OR_PLAY_ERR'][0][:60]})"
+        why = f"UI responsive (pan={pan_diff}, search={tab_diff}) but GMS missing in hilog ({errs['GMS_OR_PLAY_ERR'][0][:60]})"
     else:
         verdict = "FAIL_FUNCTIONAL"
-        why = f"fg={fg_after} pan={pan_diff} tab={tab_diff} gms_warn={gms_warn} ret={ret_ok}"
+        why = f"fg={fg_after} pan={pan_diff} search={tab_diff} gms_warn={gms_warn} ret={ret_ok}"
 
     res = {
         "journey": name,
@@ -930,9 +941,12 @@ def journey_google_maps_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, A
             "pid": pid,
             "dismissed": dismissed,
             "vt_init_sample": vt_init[:10],
+            "vt_search_sample": vt3[:10],
+            "place_found": place_found,
             "std_init": std1,
             "pan_diff": pan_diff,
             "tab_diff": tab_diff,
+            "clip_info": clip_info,
             "gms_error_in_hilog": gms_warn,
             "fg_after": fg_after,
             "same_pid_after": pid_after == pid,
@@ -940,7 +954,7 @@ def journey_google_maps_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, A
         },
         "hilog_errors": errs,
         "faults": faults,
-        "hero_shot": str(shot2 if shot2.exists() else shot1),
+        "hero_shot": str(shot3 if shot3.exists() else (shot2 if shot2.exists() else shot1)),
     }
     (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
     return res
@@ -1635,24 +1649,51 @@ def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     dev.screenshot(shot2)
     cat_diff = region_rms_diff(shot1, shot2)
 
+    # Enter destination ("hong kong") in Hotels & Homes before triggering live HTTPS search
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    dest = dev.find_vt(views2, text_rx=r"(enter a destination|destination|city|where to)")
+    if dest:
+        dev.tap(*center_of(dest))
+        time.sleep(2.0)
+        dev.input_hw_keys("hong kong", press_enter=True)
+        time.sleep(3.0)
+        fg_pkg, fg_id = dev.foreground_info()
+        views_sug = dev.dump_view_tree(fg_id or aid)
+        hk_sug = dev.find_vt(views_sug, text_rx=r"^hong kong", min_y=int(dev.height * 0.14))
+        if hk_sug:
+            dev.tap(*center_of(hk_sug))
+            time.sleep(2.0)
+        fg_pkg, fg_id = dev.foreground_info()
+        views2 = dev.dump_view_tree(fg_id or aid)
+    sbtn = dev.find_vt(views2, text_rx=r"^(search|搜索|搜尋)$")
+    if sbtn:
+        dev.tap(*center_of(sbtn))
+        time.sleep(4.5)
     dev.scroll_up()
     time.sleep(1.5)
     shot3 = jdir / "03_scrolled.jpeg"
     dev.screenshot(shot3)
     scroll_diff = region_rms_diff(shot2, shot3)
+    fg_pkg3, fg_id3 = dev.foreground_info()
+    vt3 = hk.extract_vt_texts(dev.dump_view_tree(fg_id3 or aid), 20)
+    validation_popup = any("please enter a destination" in t.lower() for t in vt3)
+    clip_info = oracles.detect_window_clip(shot3)
 
     fg_after, _ = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    ok_ui = (std1 or 0.0) >= 12.0 and (cat_diff or 0.0) >= 6.0
+    ok_ui = (std1 or 0.0) >= 12.0 and (cat_diff or 0.0) >= 6.0 and not validation_popup and not clip_info.get("clipped")
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif validation_popup:
+        verdict, why = "FAIL_FUNCTIONAL", "Trip hotel search hit empty-destination validation dialog"
     elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"Trip.com HK category open({cat_diff}) + scroll({scroll_diff}) same_pid=True"
+        why = f"Trip.com HK Hotels search open({cat_diff}) + results/scroll({scroll_diff}) same_pid=True"
     else:
         verdict = "FAIL_FUNCTIONAL"
         why = f"fg={fg_after} std={std1} cat_diff={cat_diff} scroll={scroll_diff} ret={ok_ret}"
@@ -1661,9 +1702,10 @@ def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, A
         "journey": name, "package": pkg, "vertical": "Travel / OTA Booking",
         "verdict": verdict, "why": why,
         "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "vt_home_sample": vt_home[:10],
+                  "vt_results_sample": vt3[:10], "validation_popup": validation_popup, "clip_info": clip_info,
                   "std_home": std1, "cat_diff": cat_diff, "scroll_diff": scroll_diff,
                   "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
-        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
     }
     (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
     return res
@@ -2181,9 +2223,11 @@ def journey_mindustry_game(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     dev.screenshot(shot3)
     map_diff = region_rms_diff(shot2, shot3)
 
-    # Pan inside GL world or tap Play button
-    dev.tap(int(dev.width * 0.65), int(dev.height * 0.85))
-    time.sleep(3.0)
+    # Select Serpulo planet (0.36, 0.50) then tap OK (0.50, 0.96) to enter live 3D sector map
+    dev.tap(int(dev.width * 0.36), int(dev.height * 0.50))
+    time.sleep(1.0)
+    dev.tap(int(dev.width * 0.50), int(dev.height * 0.96))
+    time.sleep(3.5)
     shot4 = jdir / "04_ingame_gl.jpeg"
     dev.screenshot(shot4)
     play_diff = region_rms_diff(shot3, shot4)
@@ -2671,6 +2715,422 @@ def journey_cnn_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
     return res
 
 
+# ---------------------------------------------------------------------------
+# Journey 26: TikTok Super-App (Full-Screen For-You Short Video + SA3009 Audio + Swipe Next)
+# ---------------------------------------------------------------------------
+def journey_tiktok_superapp(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "tiktok_short_video_e2e"
+    pkg = "com.zhiliaoapp.musically"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.ss.android.ugc.aweme.splash.SplashActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+
+    dismissed = []
+    # Step 1: Handle TikTok age/birthdate wheel ("When's your birthdate?") if shown
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    vt0 = " ".join(hk.extract_vt_texts(views, 20)).lower()
+    if "birthdate" in vt0 or "year picker" in vt0:
+        # Scroll Year wheel downward 7 times (~2025 -> ~1995) so Continue unlocks
+        for _ in range(7):
+            dev.swipe(int(dev.width * 0.73), int(dev.height * 0.60),
+                      int(dev.width * 0.73), int(dev.height * 0.68), 200)
+            time.sleep(0.35)
+        cont = dev.find_vt(views, text_rx=r"^continue$")
+        dev.tap(*(center_of(cont) if cont else (dev.width // 2, int(dev.height * 0.91))))
+        dismissed.append("birthdate->Continue")
+        time.sleep(5.0)
+
+    # Step 2: Dismiss Terms ("Agree and continue"), Interests ("Skip"), or "Start watching"
+    for _ in range(5):
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        btn = dev.find_vt(
+            views,
+            text_rx=r"^(agree and continue|skip|start watching|not now|accept|continue|got it|allow|no thanks)$",
+        )
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        dismissed.append(btn.get("text", "")[:24])
+        time.sleep(3.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+    time.sleep(2.5)
+
+    # Step 3: Dismiss "Swipe up for more" hand-animation overlay & skip Photo-only slides
+    # BEFORE measuring 3-frame video motion so onboarding animations never spoof video playback!
+    f_before_swipe = jdir / "00_before_swipe.jpeg"
+    dev.screenshot(f_before_swipe)
+    dev.swipe(dev.width // 2, int(dev.height * 0.78), dev.width // 2, int(dev.height * 0.22), 280)
+    time.sleep(3.5)
+    # If the landed post is a static Photo carousel (not video), swipe once more to a real video
+    for _ in range(2):
+        fg_pkg, fg_id = dev.foreground_info()
+        vt_post = " ".join(hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 25)).lower()
+        if "photo" in vt_post or "swipe up for more" in vt_post:
+            dev.swipe(dev.width // 2, int(dev.height * 0.78), dev.width // 2, int(dev.height * 0.22), 280)
+            time.sleep(3.5)
+        else:
+            break
+
+    # Step 4: Capture 3 zero-touch playback frames (t0, t1, t2) on the post-onboarding video + SA 3009 audio + clip check
+    f0 = jdir / "01_foryou_t0.jpeg"
+    f1 = jdir / "02_foryou_t1.jpeg"
+    f2 = jdir / "03_foryou_t2.jpeg"
+    dev.screenshot(f0)
+    audio_snap = dev.audio_streams_snapshot()
+    time.sleep(1.8)
+    dev.screenshot(f1)
+    if not audio_snap["active"]:
+        audio_snap = dev.audio_streams_snapshot()
+    time.sleep(1.8)
+    dev.screenshot(f2)
+
+    clip_info = oracles.detect_window_clip(f1)
+    temporal = oracles.check_temporal_video_motion([f0, f1, f2], center_roi=(0.08, 0.14, 0.85, 0.82), min_rms=2.0, min_tile_coverage=0.15)
+
+    # Step 5: Swipe up to next TikTok short video and verify feed transition
+    dev.swipe(dev.width // 2, int(dev.height * 0.78), dev.width // 2, int(dev.height * 0.22), 280)
+    time.sleep(3.5)
+    f_next = jdir / "04_next_video.jpeg"
+    dev.screenshot(f_next)
+    next_diff = region_rms_diff(f2, f_next)
+    if not audio_snap["active"]:
+        audio_snap = dev.audio_streams_snapshot()
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt_after = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 25)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    feed_ok = (next_diff or 0.0) >= 8.0
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt_after, clip_info=clip_info,
+        require_av=True, temporal_motion=temporal, audio_info=audio_snap,
+        functional_ok=feed_ok,
+        functional_detail=(
+            f"TikTok full-screen For-You AV verified! d01={temporal['d01']} d12={temporal['d12']} "
+            f"cov={temporal['cov01']} sa3009_run={audio_snap['running_streams']} swipe_next={next_diff} same_pid=True"
+        ),
+    )
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Super-App / Short Video / MediaCodec + SurfaceView + SA3009",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "dismissed": dismissed,
+            "clip_info": clip_info, "temporal_motion": temporal,
+            "audio_sa3009": audio_snap, "swipe_next_diff": next_diff,
+            "vt_after": vt_after[:10], "fg_after": fg_after,
+            "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(f_next if f_next.exists() else f1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 27: Instagram Meta Super-App (Zero Crash Launch + Full-Screen + HW Keys + BG/FG)
+# ---------------------------------------------------------------------------
+def journey_instagram_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "instagram_meta_e2e"
+    pkg = "com.instagram.android"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.instagram.mainactivity.InstagramMainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    # Instagram Bloks cold-start landing screen ("Join Instagram") takes ~14-22s on first boot
+    views1: list[dict[str, Any]] = []
+    vt1: list[str] = []
+    for _ in range(11):
+        time.sleep(2.2)
+        dev.allow_oh_permission_dialogs(max_dialogs=1)
+        fg_pkg, fg_id = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id or aid)
+        vt1 = hk.extract_vt_texts(views1, 20)
+        if any(k in " ".join(vt1).lower() for k in ("join instagram", "get started", "already have a profile", "log in", "username", "mobile number")):
+            break
+
+    shot1 = jdir / "01_launch.jpeg"
+    dev.screenshot(shot1)
+    clip_info = oracles.detect_window_clip(shot1)
+    std1 = hk.image_stddev(shot1) or 0.0
+
+    # Tap "I already have a profile" / "Get started" or EditText, then type via hardware keys
+    login_btn = dev.find_vt(views1, text_rx=r"(already have a profile|log in|get started|create new account)")
+    inp = dev.find_vt(views1, cls_rx=r"EditText")
+    if not inp and login_btn:
+        dev.tap(*center_of(login_btn))
+        time.sleep(4.0)
+        fg_pkg, fg_id = dev.foreground_info()
+        views1b = dev.dump_view_tree(fg_id or aid)
+        inp = dev.find_vt(views1b, cls_rx=r"EditText") or dev.find_vt(views1b, text_rx=r"(username|email|mobile number)")
+    if inp:
+        dev.tap(*center_of(inp))
+        time.sleep(1.5)
+        dev.input_hw_keys("westlaketest", press_enter=False)
+        time.sleep(1.5)
+    elif not login_btn:
+        # Coordinate fallback for "I already have a profile" on Join Instagram screen
+        dev.tap(dev.width // 2, int(dev.height * 0.91))
+        time.sleep(3.5)
+
+    shot2 = jdir / "02_interacted.jpeg"
+    dev.screenshot(shot2)
+    act_diff = region_rms_diff(shot1, shot2)
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    typed_seen = any("westlaketest" in t.lower() for t in vt2)
+    func_ok = std1 >= 12.0 and ((act_diff or 0.0) >= 4.0 or typed_seen)
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt2, clip_info=clip_info,
+        functional_ok=func_ok,
+        functional_detail=f"Instagram zero-crash full-screen UI (std={std1:.1f}, act_diff={act_diff}, typed={typed_seen}) same_pid=True",
+    )
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Meta Super-App / Social / BroadcastReceiver + Input",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1, "clip_info": clip_info,
+            "act_diff": act_diff, "typed_seen": typed_seen, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 28: Facebook Meta Super-App (Full-Screen Interactive + HW Keys + Language Picker)
+# ---------------------------------------------------------------------------
+def journey_facebook_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "facebook_meta_e2e"
+    pkg = "com.facebook.katana"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.facebook.katana.LoginActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_launch.jpeg"
+    dev.screenshot(shot1)
+    clip_info = oracles.detect_window_clip(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+    std1 = hk.image_stddev(shot1) or 0.0
+
+    inp = dev.find_vt(views1, cls_rx=r"EditText") or dev.find_vt(views1, text_rx=r"(mobile number|email)")
+    if inp:
+        dev.tap(*center_of(inp))
+        time.sleep(1.5)
+        dev.input_hw_keys("westlake@example.com", press_enter=False)
+        time.sleep(1.5)
+    shot2 = jdir / "02_typed.jpeg"
+    dev.screenshot(shot2)
+    act_diff = region_rms_diff(shot1, shot2)
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    typed_seen = any("westlake" in t.lower() for t in vt2)
+    func_ok = std1 >= 12.0 and ((act_diff or 0.0) >= 4.0 or typed_seen)
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt2, clip_info=clip_info,
+        functional_ok=func_ok,
+        functional_detail=f"Facebook full-screen UI + HW-key input (std={std1:.1f}, diff={act_diff}, typed={typed_seen}) same_pid=True",
+    )
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Meta Super-App / Social / IME + HW Keys",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1, "clip_info": clip_info,
+            "act_diff": act_diff, "typed_seen": typed_seen, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 29: WhatsApp Meta Super-App (Agree -> Phone Entry Screen -> HW Keys -> BG/FG)
+# ---------------------------------------------------------------------------
+def journey_whatsapp_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "whatsapp_meta_e2e"
+    pkg = "com.whatsapp"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.whatsapp.Main"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_welcome.jpeg"
+    dev.screenshot(shot1)
+    clip_info = oracles.detect_window_clip(shot1)
+    fg_pkg, fg_id = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Tap exact "Agree and continue" button (NOT the Privacy Policy hyperlink)
+    agree = dev.find_vt(views1, text_rx=r"^agree and continue$")
+    if agree:
+        dev.tap(*center_of(agree))
+        time.sleep(3.5)
+
+    shot2 = jdir / "02_phone_screen.jpeg"
+    dev.screenshot(shot2)
+    step_diff = region_rms_diff(shot1, shot2)
+    fg_pkg, fg_id = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id or aid)
+    phone_box = dev.find_vt(views2, cls_rx=r"EditText", min_y=int(dev.height * 0.15))
+    if phone_box:
+        dev.tap(*center_of(phone_box))
+        time.sleep(1.0)
+        dev.input_hw_keys("91234567", press_enter=False)
+        time.sleep(1.5)
+    shot3 = jdir / "03_phone_typed.jpeg"
+    dev.screenshot(shot3)
+    type_diff = region_rms_diff(shot2, shot3)
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt3 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    phone_seen = any("9123" in t.replace(" ", "") or "phone number" in t.lower() for t in vt3)
+    func_ok = ((step_diff or 0.0) >= 8.0 or (type_diff or 0.0) >= 4.0) and phone_seen
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt3, clip_info=clip_info,
+        functional_ok=func_ok,
+        functional_detail=f"WhatsApp Agree->Phone entry + HW-key digits (step={step_diff}, type={type_diff}) same_pid=True",
+    )
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Meta Super-App / Messaging / Onboarding + Input",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "clip_info": clip_info,
+            "step_diff": step_diff, "type_diff": type_diff, "phone_seen": phone_seen,
+            "vt1": vt1[:10], "vt3": vt3[:10], "fg_after": fg_after,
+            "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if shot3.exists() else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 30: Threads Meta Super-App (Zero Crash Launch + Interactive Flow + BG/FG)
+# ---------------------------------------------------------------------------
+def journey_threads_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "threads_meta_e2e"
+    pkg = "com.instagram.barcelona"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.instagram.barcelona.mainactivity.BarcelonaActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    # Threads cold-start LoginActivity ("Log in with Instagram" / "Create Instagram account") takes ~14-20s
+    views1: list[dict[str, Any]] = []
+    vt1: list[str] = []
+    for _ in range(10):
+        time.sleep(2.2)
+        dev.allow_oh_permission_dialogs(max_dialogs=1)
+        fg_pkg, fg_id = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id or aid)
+        vt1 = hk.extract_vt_texts(views1, 20)
+        if any(k in " ".join(vt1).lower() for k in ("log in with instagram", "create instagram", "use without", "threads")):
+            break
+
+    shot1 = jdir / "01_launch.jpeg"
+    dev.screenshot(shot1)
+    clip_info = oracles.detect_window_clip(shot1)
+    std1 = hk.image_stddev(shot1) or 0.0
+
+    # Tap "Log in with Instagram" or "Use without a profile" / "Create Instagram account"
+    btn = dev.find_vt(views1, text_rx=r"(use without|log in with instagram|log in|create instagram|continue)")
+    if btn:
+        dev.tap(*center_of(btn))
+        time.sleep(4.0)
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.54))
+        time.sleep(4.0)
+    shot2 = jdir / "02_interacted.jpeg"
+    dev.screenshot(shot2)
+    act_diff = region_rms_diff(shot1, shot2)
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    func_ok = std1 >= 10.0 and (act_diff or 0.0) >= 5.0
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt2, clip_info=clip_info,
+        functional_ok=func_ok,
+        functional_detail=f"Threads zero-crash Meta UI interaction (std={std1:.1f}, act_diff={act_diff}) same_pid=True",
+    )
+
+    res = {
+        "journey": name, "package": pkg, "vertical": "Meta Super-App / Microblog / Zero-Crash Flow",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "std1": std1, "clip_info": clip_info,
+            "act_diff": act_diff, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
 JOURNEYS = {
     "vlc_media_playback_e2e": journey_vlc_media_playback,
     "wikipedia_search_read_e2e": journey_wikipedia_search_read,
@@ -2697,6 +3157,11 @@ JOURNEYS = {
     "antennapod_podcast_e2e": journey_antennapod_podcast,
     "flipboard_news_e2e": journey_flipboard_news,
     "cnn_news_browse_read_e2e": journey_cnn_news,
+    "tiktok_short_video_e2e": journey_tiktok_superapp,
+    "instagram_meta_e2e": journey_instagram_meta,
+    "facebook_meta_e2e": journey_facebook_meta,
+    "whatsapp_meta_e2e": journey_whatsapp_meta,
+    "threads_meta_e2e": journey_threads_meta,
 }
 
 PRESETS = {
@@ -2714,6 +3179,10 @@ PRESETS = {
     "wave5_new5": [
         "lichess_live_chess_e2e", "mindustry_gl_game_e2e", "ball2box_godot_game_e2e",
         "antennapod_podcast_e2e", "cnn_news_browse_read_e2e",
+    ],
+    "superapps": [
+        "tiktok_short_video_e2e", "instagram_meta_e2e", "facebook_meta_e2e",
+        "whatsapp_meta_e2e", "threads_meta_e2e",
     ],
     "gms_d2": [
         "google_play_store_e2e", "youtube_e2e", "google_maps_gl_e2e",
