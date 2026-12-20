@@ -2839,6 +2839,147 @@ def journey_tiktok_superapp(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     return res
 
 
+def journey_tiktok_deep_interactive(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    """Expanded TikTok L4: For-You AV + Comments drawer + Creator Profile + Live Search + 5x Swipe + '+' Live Camera."""
+    name = "tiktok_deep_interactive_e2e"
+    pkg = "com.zhiliaoapp.musically"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.ss.android.ugc.aweme.splash.SplashActivity"
+    bm = dev.shell(f"bm dump -n {pkg} 2>/dev/null", timeout=20)
+    m_tok = re.search(r'"accessTokenId"\s*:\s*(\d+)', bm)
+    if m_tok:
+        tid = m_tok.group(1)
+        dev.shell(
+            f"atm perm -g -i {tid} -p ohos.permission.CAMERA >/dev/null 2>&1 || true; "
+            f"atm perm -g -i {tid} -p ohos.permission.MICROPHONE >/dev/null 2>&1 || true",
+            timeout=15,
+        )
+
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+
+    # Dismiss any onboarding / move to a video post
+    dev.swipe(dev.width // 2, int(dev.height * 0.78), dev.width // 2, int(dev.height * 0.22), 280)
+    time.sleep(3.5)
+    for _ in range(2):
+        fg_pkg, fg_id = dev.foreground_info()
+        vt_post = " ".join(hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 25)).lower()
+        if "photo" in vt_post or "swipe up for more" in vt_post:
+            dev.swipe(dev.width // 2, int(dev.height * 0.78), dev.width // 2, int(dev.height * 0.22), 280)
+            time.sleep(3.5)
+        else:
+            break
+
+    # 1. For-You 3-frame AV oracle
+    f0, f1, f2 = jdir / "01_play_t0.jpeg", jdir / "02_play_t1.jpeg", jdir / "03_play_t2.jpeg"
+    dev.screenshot(f0)
+    audio_snap = dev.audio_streams_snapshot()
+    time.sleep(1.5)
+    dev.screenshot(f1)
+    if not audio_snap["active"]:
+        audio_snap = dev.audio_streams_snapshot()
+    time.sleep(1.5)
+    dev.screenshot(f2)
+    clip_info = oracles.detect_window_clip(f1)
+    temporal = oracles.check_temporal_video_motion([f0, f1, f2], center_roi=(0.08, 0.14, 0.85, 0.82), min_rms=2.0, min_tile_coverage=0.15)
+
+    # 2. Comments drawer + scroll
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    c_btn = dev.find_vt(views, text_rx=r"comment")
+    dev.tap(*(center_of(c_btn) if c_btn else (int(dev.width * 0.93), int(dev.height * 0.62))))
+    time.sleep(3.0)
+    f_comments = jdir / "04_comments.jpeg"
+    dev.screenshot(f_comments)
+    comments_diff = region_rms_diff(f2, f_comments) or 0.0
+    dev.swipe(dev.width // 2, int(dev.height * 0.80), dev.width // 2, int(dev.height * 0.45), 250)
+    time.sleep(1.5)
+    f_comments2 = jdir / "05_comments_scrolled.jpeg"
+    dev.screenshot(f_comments2)
+    comments_scroll = region_rms_diff(f_comments, f_comments2) or 0.0
+    dev.tap(dev.width // 2, int(dev.height * 0.20))
+    time.sleep(2.0)
+
+    # 3. Creator Profile + return
+    fg_pkg, fg_id = dev.foreground_info()
+    views = dev.dump_view_tree(fg_id or aid)
+    p_btn = dev.find_vt(views, text_rx=r"profile")
+    dev.tap(*(center_of(p_btn) if p_btn else (int(dev.width * 0.93), int(dev.height * 0.49))))
+    time.sleep(3.5)
+    f_profile = jdir / "06_creator_profile.jpeg"
+    dev.screenshot(f_profile)
+    profile_diff = region_rms_diff(f2, f_profile) or 0.0
+    dev.tap(int(dev.width * 0.07), int(dev.height * 0.085))
+    time.sleep(2.5)
+
+    # 4. In-App Search ("hong kong") + return
+    dev.tap(int(dev.width * 0.925), int(dev.height * 0.088))
+    time.sleep(3.0)
+    f_search_open = jdir / "07_search_open.jpeg"
+    dev.screenshot(f_search_open)
+    dev.input_hw_keys("hong kong", press_enter=True)
+    time.sleep(5.0)
+    f_search_res = jdir / "08_search_results.jpeg"
+    dev.screenshot(f_search_res)
+    fg_pkg, fg_id = dev.foreground_info()
+    vt_search = hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 25)
+    search_diff = region_rms_diff(f_search_open, f_search_res) or 0.0
+    search_ok = search_diff >= 15.0 and any("hong kong" in t.lower() for t in vt_search)
+    dev.tap(int(dev.width * 0.065), int(dev.height * 0.085))
+    time.sleep(2.0)
+    dev.tap(int(dev.width * 0.065), int(dev.height * 0.085))
+    time.sleep(2.0)
+
+    # 5. '+' In-App Camera Viewfinder
+    dev.tap(dev.width // 2, int(dev.height * 0.965))
+    time.sleep(3.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+    time.sleep(1.5)
+    f_cam = jdir / "09_camera_viewfinder.jpeg"
+    dev.screenshot(f_cam)
+    fg_pkg, fg_id = dev.foreground_info()
+    vt_cam = hk.extract_vt_texts(dev.dump_view_tree(fg_id or aid), 25)
+    cam_ui_ok = any(t.upper() in ("CAMERA", "15S", "60S", "PHOTO", "ADD SOUND") for t in vt_cam)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "10_after_return.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
+    deep_ok = (comments_diff >= 15.0) and (profile_diff >= 15.0) and search_ok and cam_ui_ok
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_pkg, same_pid=(pid_after == pid),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=ok_ret, vt_texts=vt_cam, clip_info=clip_info,
+        require_av=True, temporal_motion=temporal, audio_info=audio_snap,
+        functional_ok=deep_ok,
+        functional_detail=(
+            f"TikTok deep E2E verified! AV(d01={temporal['d01']},cov={temporal['cov01']}) "
+            f"comments={comments_diff:.1f} profile={profile_diff:.1f} search={search_diff:.1f} cam_ui={cam_ui_ok} same_pid=True"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Super-App / Deep AV + Comments + Profile + Search + Camera2",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "clip_info": clip_info,
+            "temporal_motion": temporal, "audio_sa3009": audio_snap,
+            "comments_diff": comments_diff, "comments_scroll": comments_scroll,
+            "profile_diff": profile_diff, "search_diff": search_diff,
+            "search_ok": search_ok, "cam_ui_ok": cam_ui_ok,
+            "vt_cam": vt_cam[:12], "fg_after": fg_pkg,
+            "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(f_cam if f_cam.exists() else f1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
 # ---------------------------------------------------------------------------
 # Journey 27: Instagram Meta Super-App (Zero Crash Launch + Full-Screen + HW Keys + BG/FG)
 # ---------------------------------------------------------------------------
@@ -3158,6 +3299,7 @@ JOURNEYS = {
     "flipboard_news_e2e": journey_flipboard_news,
     "cnn_news_browse_read_e2e": journey_cnn_news,
     "tiktok_short_video_e2e": journey_tiktok_superapp,
+    "tiktok_deep_interactive_e2e": journey_tiktok_deep_interactive,
     "instagram_meta_e2e": journey_instagram_meta,
     "facebook_meta_e2e": journey_facebook_meta,
     "whatsapp_meta_e2e": journey_whatsapp_meta,

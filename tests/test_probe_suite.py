@@ -157,6 +157,53 @@ class ProbeSuite(unittest.TestCase):
         run_suite.accumulate_lines(acc, seen, ["[WL-CONTRACT] b PASS 2", "[WL-CONTRACT] done"])
         self.assertEqual(acc, ["[WL-CONTRACT] a PASS 1", "[WL-CONTRACT] b PASS 2", "[WL-CONTRACT] done"])
 
+    def test_bms_access_token_and_fail_hilog_pid_scoping(self) -> None:
+        periph = SUITE["peripheral-contracts"]
+        self.assertIn("ohos.permission.CAMERA", periph.get("oh_permissions", []))
+        self.assertIn("ohos.permission.MICROPHONE", periph.get("oh_permissions", []))
+
+        sample_dump = '{"appInfo":{"accessTokenId": 537539261, "accessTokenIdEx": 537539261}}'
+        self.assertEqual(run_suite.parse_access_token_id(sample_dump), "537539261")
+        self.assertIsNone(run_suite.parse_access_token_id("{}"))
+
+        gl_line = "12-20 12:12:00.047 14996 15072 E C01401/Bufferqueue: NativeWindowRequestBuffer>: RequestBuffer ret:40601000"
+        other_line = "12-20 12:12:00.050 99999 99999 E C01401/Bufferqueue: NativeWindowRequestBuffer>: RequestBuffer ret:40601000"
+        appms_line = "12-20 12:12:01.000 612 700 W C01300/AppMS: LIFECYCLE_HALF_TIMEOUT bundle=org.westlake.probe.compat"
+        self.assertEqual(run_suite.hilog_line_pid(gl_line), "14996")
+        self.assertIsNone(run_suite.hilog_line_pid("not a hilog line"))
+
+        # Unrelated process Bufferqueue warning must NOT fail probe PID 14996.
+        hits = run_suite.filter_bms_fail_hilog(
+            [other_line, gl_line],
+            ["NativeWindowRequestBuffer>: RequestBuffer ret:"],
+            tracked_pid="14996",
+            pkg="org.westlake.probe.glcontracts",
+        )
+        self.assertEqual(hits, [gl_line])
+
+        # Foundation AppMS LIFECYCLE_HALF_TIMEOUT naming our bundle MUST fail even though PID != tracked_pid.
+        compat_hits = run_suite.filter_bms_fail_hilog(
+            [appms_line],
+            ["LIFECYCLE_HALF_TIMEOUT"],
+            tracked_pid="14996",
+            pkg="org.westlake.probe.compat",
+        )
+        self.assertEqual(compat_hits, [appms_line])
+
+        # Before tracked_pid is known, unrelated unattributed hits are deferred (never false-fail).
+        deferred = run_suite.filter_bms_fail_hilog(
+            [other_line],
+            ["NativeWindowRequestBuffer>: RequestBuffer ret:"],
+            tracked_pid="",
+            pkg="org.westlake.probe.glcontracts",
+        )
+        self.assertEqual(deferred, [])
+
+        locked_wms = "SCBScreenLock10 0 2276 15 2110 1 0 2110 [0 0 1080 2340]\n"
+        unlocked_wms = "SCBScreenLock10 0 2276 15 2110 1 0 -1 [0 0 1080 2340]\n"
+        self.assertTrue(run_suite.is_bms_screen_locked(locked_wms))
+        self.assertFalse(run_suite.is_bms_screen_locked(unlocked_wms))
+
 
 if __name__ == "__main__":
     unittest.main()
