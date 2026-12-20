@@ -127,6 +127,37 @@ Symbol table '.dynsym' contains 4 entries:
         empty_checks = owc.evaluate_behavioral_from_l2(None)
         self.assertTrue(all(not c["passed"] and c["status"] == "not_run" for c in empty_checks))
 
+    def test_ohaudio_lifecycle_accepts_media_contracts_when_framework_not_run(self) -> None:
+        l2_media_only = {
+            "results": [
+                {"probe": "media-contracts", "passed": True, "verdict": "15 pass"},
+                {"probe": "media-contracts/media:audio-44100-48000-stutter-gate", "passed": True, "verdict": "PASS"},
+            ]
+        }
+        checks = {
+            c["name"]: c
+            for c in owc.evaluate_behavioral_from_l2(
+                l2_media_only, audio_devices={"outputs": ["SPEAKER"], "inputs": ["MIC"]}
+            )
+        }
+        self.assertTrue(checks["oh:behavior:ohaudio-stream-lifecycle"]["passed"])
+        self.assertTrue(checks["oh:behavior:audio-44100-48000-stutter-gate"]["passed"])
+
+        # If framework-contracts ran and aborted, it MUST still fail even if media-contracts passed.
+        l2_fw_abort = {
+            "results": [
+                {"probe": "framework-contracts", "passed": False, "verdict": "aborted"},
+                {"probe": "media-contracts/media:audio-44100-48000-stutter-gate", "passed": True, "verdict": "PASS"},
+            ]
+        }
+        checks_abort = {
+            c["name"]: c
+            for c in owc.evaluate_behavioral_from_l2(
+                l2_fw_abort, audio_devices={"outputs": ["SPEAKER"], "inputs": ["MIC"]}
+            )
+        }
+        self.assertFalse(checks_abort["oh:behavior:ohaudio-stream-lifecycle"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

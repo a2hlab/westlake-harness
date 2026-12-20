@@ -38,6 +38,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,40 @@ def parse_main_element_name(bm_dump_text: str) -> str | None:
         if m and m.group(1):
             return m.group(1)
     return None
+
+
+def parse_access_token_id(bm_dump_text: str) -> str | None:
+    """Extract numeric accessTokenId from `bm dump -n <pkg>` output for OH `atm perm -g`."""
+    m = re.search(r'"accessTokenId"\s*:\s*(\d+)', bm_dump_text)
+    return m.group(1) if m else None
+
+
+def hilog_line_pid(line: str) -> str | None:
+    """Extract PID token from an OH hilog line (`MM-DD HH:MM:SS.mmm <PID> <TID> ...`)."""
+    m = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", line.strip())
+    return m.group(1) if m else None
+
+
+def filter_bms_fail_hilog(
+    raw_lines: list[str], fail_markers: list[str], tracked_pid: str, pkg: str
+) -> list[str]:
+    """Return fail_hilog hits belonging to the probe process (or referencing its bundle/PID)."""
+    if not fail_markers:
+        return []
+    hits: list[str] = []
+    for ln in raw_lines:
+        if not any(m in ln for m in fail_markers):
+            continue
+        if tracked_pid:
+            lpid = hilog_line_pid(ln)
+            if lpid is not None and lpid != tracked_pid and pkg not in ln and tracked_pid not in ln:
+                continue
+        elif pkg not in ln:
+            # Defer unattributed global hilog lines until tracked_pid is known so an unrelated
+            # background service warning cannot false-fail a freshly started probe.
+            continue
+        hits.append(ln)
+    return hits
 
 
 def westlake_commit(tree: Path) -> str:
@@ -491,8 +526,107 @@ def run_probe_android(probe: dict[str, Any], args: argparse.Namespace, device: A
             "verdict": ("timeout: " if status == "pending" else "") + " | ".join(verdict_lines)[:400]}
 
 
+class HilogStream:
+    """Host-side live streaming `hilog | grep -F --line-buffered` collector.
+
+    Prevents 60fps GL/WMS ring-buffer spam (`SetMetadata` / `BufferQueue`) from evicting
+    probe verdict lines (`[WL-GL-PROBE]`, `[WL-CONTRACT]`, etc.) between poll cycles.
+    """
+
+    def __init__(self, transport: list[str], grep_args: str):
+        self._transport = list(transport)
+        self._grep_args = grep_args
+        self._proc: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._lines: list[str] = []
+
+    def start(self) -> None:
+        cmd = self._transport + [
+            "shell",
+            f"hilog 2>/dev/null | grep -F --line-buffered {self._grep_args} 2>/dev/null",
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError:
+            self._proc = None
+            return
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+
+    def _reader(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for raw in self._proc.stdout:
+                ln = raw.replace("\r", "").strip()
+                if not ln or "ExecuteCommand cmd:" in ln or "HDC_LOG:" in ln:
+                    continue
+                with self._lock:
+                    self._lines.append(ln)
+        except Exception:
+            pass
+
+    def snapshot(self) -> list[str]:
+        with self._lock:
+            return list(self._lines)
+
+    def stop(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+
+def is_bms_screen_locked(wms_dump_text: str) -> bool:
+    """Return True when OH WindowManagerService shows an active (ZOrd >= 0) SCBScreenLock window."""
+    for line in wms_dump_text.splitlines():
+        s = line.strip()
+        if "ScreenLock" not in s and "Keyguard" not in s:
+            continue
+        parts = s.split()
+        # WindowName DisplayId Pid WinId Type Mode Flag ZOrd ...
+        if len(parts) >= 8:
+            try:
+                if int(parts[7]) >= 0:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def ensure_bms_unlocked(device: Device) -> None:
+    """Wake display and dismiss OH lockscreen if active so `aa start` and vsync do not stall."""
+    device.shell("power-shell setmode 602 >/dev/null 2>&1 || true; power-shell wakeup >/dev/null 2>&1 || true", timeout=15)
+    wms = device.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=15)
+    if is_bms_screen_locked(wms):
+        device.shell("uinput -T -m 540 2000 540 500 250 >/dev/null 2>&1 || true", timeout=15)
+        time.sleep(0.8)
+
+
 def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Device) -> dict[str, Any]:
-    """Run a white-box probe via native OH BMS (`bm install -p` + `aa start` + `hilog -x`)."""
+    """Run a white-box probe via native OH BMS (`bm install -p` + `aa start` + live `hilog` stream)."""
     result = {"probe": probe["name"], "passed": False}
     apk = HERE / probe["apk"]
     if not apk.exists():
@@ -507,28 +641,58 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
     if not device.send_file(apk, remote_apk, timeout=120):
         return {**result, "verdict": "not run: hdc file send failed"}
 
-    inst_out = device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; bm install -p {remote_apk}", timeout=90)
+    inst_out = ""
+    for _inst_try in range(2):
+        inst_out = device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; bm install -p {remote_apk}", timeout=90)
+        if "successfully" in inst_out.lower():
+            break
+        if "9568260" in inst_out or "internal error" in inst_out.lower():
+            time.sleep(1.5)
+            continue
+        break
     if "successfully" not in inst_out.lower():
         device.shell(f"rm -rf {remote_dir}", timeout=20)
         return {**result, "verdict": f"not run: bm install failed: {inst_out.strip()[-180:]}"}
 
-    ability = parse_main_element_name(device.shell(f"bm dump -n {pkg}", timeout=30)) or f"{pkg}.MainActivity"
-    device.shell("hilog -r >/dev/null 2>&1 || true", timeout=15)
-    start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
-    if "error:" in start_out.lower() and "successfully" not in start_out.lower():
-        device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; rm -rf {remote_dir}", timeout=30)
-        return {**result, "verdict": f"not run: aa start failed: {start_out.strip()[-180:]}"}
+    bm_dump = device.shell(f"bm dump -n {pkg}", timeout=30)
+    ability = parse_main_element_name(bm_dump) or f"{pkg}.MainActivity"
+    oh_perms = probe.get("oh_permissions") or []
+    if oh_perms:
+        token_id = parse_access_token_id(bm_dump)
+        if token_id:
+            grant_cmds = "; ".join(
+                f"atm perm -g -i {token_id} -p {shlex.quote(p)} >/dev/null 2>&1 || true"
+                for p in oh_perms
+            )
+            device.shell(grant_cmds, timeout=20)
 
     pats = markers(probe)
     fail_hilog = probe.get("fail_hilog") or []
     all_pats = list(dict.fromkeys(pats + fail_hilog + ["FATAL EXCEPTION", "UnsatisfiedLinkError"]))
     grep_args = " ".join("-e " + json.dumps(p) for p in all_pats)
 
+    # Keep display awake & unlock keyguard so `aa start` and SurfaceView/TextureView vsync never stall.
+    ensure_bms_unlocked(device)
+    device.shell("hilog -r >/dev/null 2>&1 || true", timeout=15)
+    stream = HilogStream(device.transport, grep_args)
+    stream.start()
+    time.sleep(0.4)
+
+    start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
+    if "screen cannot be unlocked" in start_out.lower():
+        device.shell("power-shell wakeup >/dev/null 2>&1; uinput -T -m 540 2000 540 500 250 >/dev/null 2>&1", timeout=15)
+        time.sleep(1.0)
+        start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
+    if "error:" in start_out.lower() and "successfully" not in start_out.lower():
+        stream.stop()
+        device.shell(f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; rm -rf {remote_dir}", timeout=30)
+        return {**result, "verdict": f"not run: aa start failed: {start_out.strip()[-180:]}"}
+
     status, lines, hilog_hits, tapped = "pending", [], [], False
     seen_lines: set[str] = set()
     seen_hilog: set[str] = set()
     tracked_pid = ""
-    deadline = time.monotonic() + min(args.timeout, 60)
+    deadline = time.monotonic() + min(max(args.timeout, 30), 180)
     run_dir = args.work / ("bms-" + probe["name"])
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -543,17 +707,24 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
                     break
             if pid:
                 tracked_pid = pid
-            # OH 7.0 hilog -x blocks when core buffer is flooded (e.g. 60fps GL render logs);
-            # non-blocking hilog -z (scoped to -P <pid> when known) returns in <100ms.
-            if tracked_pid:
-                hilog_cmd = f"hilog -z 2000 -P {tracked_pid} 2>/dev/null | grep -F {grep_args} 2>/dev/null"
-            else:
-                hilog_cmd = f"hilog -z 2000 2>/dev/null | grep -F {grep_args} 2>/dev/null"
-            raw_lines = [ln for ln in device.shell(hilog_cmd, timeout=15).splitlines() if ln.strip()]
-            # Drop the shell command echo line from HDC_LOG itself.
-            raw_lines = [ln for ln in raw_lines if "ExecuteCommand cmd:hilog" not in ln and "HDC_LOG:" not in ln]
-            accumulate_lines(lines, seen_lines, [ln for ln in raw_lines if any(p in ln for p in pats)])
-            accumulate_lines(hilog_hits, seen_hilog, [ln for ln in raw_lines if any(m in ln for m in fail_hilog)])
+            # Combine live streamed lines (immune to ring-buffer wrap) with non-blocking hilog -z fallback.
+            raw_lines = stream.snapshot()
+            if not raw_lines:
+                if tracked_pid:
+                    hilog_cmd = f"hilog -z 2000 -P {tracked_pid} 2>/dev/null | grep -F {grep_args} 2>/dev/null"
+                else:
+                    hilog_cmd = f"hilog -z 2000 2>/dev/null | grep -F {grep_args} 2>/dev/null"
+                raw_lines = [ln for ln in device.shell(hilog_cmd, timeout=15).splitlines() if ln.strip()]
+                raw_lines = [ln for ln in raw_lines if "ExecuteCommand cmd:hilog" not in ln and "HDC_LOG:" not in ln]
+            matched_pats = [ln for ln in raw_lines if any(p in ln for p in pats)]
+            if not tracked_pid:
+                for _ml in matched_pats:
+                    _inferred = hilog_line_pid(_ml)
+                    if _inferred:
+                        tracked_pid = _inferred
+                        break
+            accumulate_lines(lines, seen_lines, matched_pats)
+            accumulate_lines(hilog_hits, seen_hilog, filter_bms_fail_hilog(raw_lines, fail_hilog, tracked_pid, pkg))
             target = tap_target(lines, probe)
             if target and not tapped:
                 device.shell(f"uinput -T -c {target[0]} {target[1]} >/dev/null 2>&1", timeout=15)
@@ -569,6 +740,7 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
                     break
         (run_dir / "hilog.txt").write_text("\n".join(lines + ["(hilog) " + h for h in hilog_hits]) + "\n", encoding="utf-8")
     finally:
+        stream.stop()
         device.shell(
             f"aa force-stop {pkg} >/dev/null 2>&1 || true; "
             f"bm uninstall -n {pkg} >/dev/null 2>&1 || true; "

@@ -45,53 +45,48 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 PROBES_DIR = REPO_ROOT / "probes"
 
-# Standard L2 white-box contract probe APKs built in westlake-harness/probes/
-L2_PROBES: list[dict[str, Any]] = [
-    {"name": "wms-contracts", "apk": "wms-contracts/out/wms-contracts-probe.apk",
-     "pkg": "org.westlake.probe.wms", "ability": "org.westlake.probe.wms.MainActivity",
-     "prefix": "WMS_CONTRACT ", "done": "WMS_CONTRACTS_DONE", "wait_s": 12},
-    {"name": "framework-contracts", "apk": "framework-contracts/out/framework-contracts-probe.apk",
-     "pkg": "org.westlake.probe.framework", "ability": "org.westlake.probe.framework.MainActivity",
-     "prefix": "FW_CONTRACT ", "done": "FW_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "compat-contracts", "apk": "compat-contracts/out/compat-contracts-probe.apk",
-     "pkg": "org.westlake.probe.compat", "ability": "org.westlake.probe.compat.MainActivity",
-     "prefix": "COMPAT_CONTRACT ", "done": "COMPAT_CONTRACTS_DONE", "wait_s": 10},
-    {"name": "gl-contracts", "apk": "gl-contracts/out/gl-contracts-probe.apk",
-     "pkg": "org.westlake.probe.gl", "ability": "org.westlake.probe.gl.MainActivity",
-     "prefix": "GL_CONTRACT ", "done": "GL_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "media-contracts", "apk": "media-contracts/out/media-contracts-probe.apk",
-     "pkg": "org.westlake.probe.media", "ability": "org.westlake.probe.media.MainActivity",
-     "prefix": "MEDIA_CONTRACT ", "done": "MEDIA_CONTRACTS_DONE", "wait_s": 14},
-    {"name": "icu-data", "apk": "icu-data/out/icu-data-probe.apk",
-     "pkg": "org.westlake.probe.icu", "ability": "org.westlake.probe.icu.MainActivity",
-     "prefix": "ICU_CONTRACT ", "done": "ICU_DATA_DONE", "wait_s": 8},
-    {"name": "libcore-conformance", "apk": "libcore-conformance/out/libcore-conformance-probe.apk",
-     "pkg": "org.westlake.probe.libcore", "ability": "org.westlake.probe.libcore.MainActivity",
-     "prefix": "LIBCORE_CONTRACT ", "done": "LIBCORE_DONE", "wait_s": 10},
-    {"name": "bionic-conformance", "apk": "bionic-conformance/out/bionic-conformance-probe.apk",
-     "pkg": "org.westlake.probe.bionic", "ability": "org.westlake.probe.bionic.MainActivity",
-     "prefix": "BIONIC_CONTRACT ", "done": "BIONIC_DONE", "wait_s": 10},
-    {"name": "security-isolation", "apk": "security-isolation/out/security-isolation-probe.apk",
-     "pkg": "org.westlake.probe.security", "ability": "org.westlake.probe.security.MainActivity",
-     "prefix": "SEC_CONTRACT ", "done": "SEC_ISOLATION_DONE", "wait_s": 10},
-    {"name": "api37-contracts", "apk": "api37-contracts/out/api37-contracts-probe.apk",
-     "pkg": "org.westlake.probe.api37", "ability": "org.westlake.probe.api37.MainActivity",
-     "prefix": "API37_CONTRACT ", "done": "API37_DONE", "wait_s": 10},
-    {"name": "dialog-before-window", "apk": "dialog-before-window/out/dialog-before-window-probe.apk",
-     "pkg": "org.westlake.probe.dialog", "ability": "org.westlake.probe.dialog.MainActivity",
-     "prefix": "DIALOG_CONTRACT ", "done": "DIALOG_DONE", "wait_s": 8},
-    {"name": "peripheral-contracts", "apk": "peripheral-contracts/out/peripheral-contracts-probe.apk",
-     "pkg": "org.westlake.probe.peripheral", "ability": "org.westlake.probe.peripheral.MainActivity",
-     "prefix": "PERIPH_CONTRACT ", "done": "PERIPH_CONTRACTS_DONE", "wait_s": 10},
-]
+# Presets for L2 white-box suites:
+# - `wire_core`: the exact 7 suites needed to populate 9/9 L1 behavioral contracts + security/provider gates.
+# - `full_core`: `wire_core` + `peripheral-contracts` (Camera2, AudioRecord, H.264 encoder, sensors, storage).
+L2_PRESETS: dict[str, list[str]] = {
+    "wire_core": [
+        "provider-manifest",
+        "dialog-before-window",
+        "wms-contracts",
+        "gl-contracts",
+        "media-contracts",
+        "compat-contracts",
+        "security-isolation",
+    ],
+    "full_core": [
+        "provider-manifest",
+        "dialog-before-window",
+        "wms-contracts",
+        "gl-contracts",
+        "media-contracts",
+        "compat-contracts",
+        "security-isolation",
+        "peripheral-contracts",
+    ],
+}
+
+
+def _to_text(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
 
 
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, errors="replace")
-        return r.returncode, r.stdout, r.stderr
+        return r.returncode, _to_text(r.stdout), _to_text(r.stderr)
     except subprocess.TimeoutExpired as exc:
-        return 124, (exc.stdout or ""), f"TIMEOUT after {timeout}s"
+        return 124, _to_text(exc.stdout), f"TIMEOUT after {timeout}s" + (
+            ("\n" + _to_text(exc.stderr)) if exc.stderr else ""
+        )
 
 
 def hdc_shell(hdc: str, serial: str, cmd: str, timeout: int = 20) -> str:
@@ -135,6 +130,8 @@ def run_l1(args: argparse.Namespace, out_dir: Path, l2_results_json: Path | None
         "--device-label", label,
         "--out", str(l1_dir / "probe_behavior.json"),
     ]
+    if getattr(args, "l1_sample_package", ""):
+        pb_cmd += ["--sample-package", args.l1_sample_package]
     if l2_results_json and l2_results_json.exists():
         pb_cmd += ["--l2-results", str(l2_results_json)]
     rc, out, err = run_cmd(pb_cmd, timeout=120)
@@ -164,8 +161,15 @@ def run_l1(args: argparse.Namespace, out_dir: Path, l2_results_json: Path | None
     rc, out, err = run_cmd(sec_cmd, timeout=90)
     res["security_audit"] = {"rc": rc, "json": str(l1_dir / "security_audit.json"), "summary": out.strip().splitlines()[-1] if out.strip() else err.strip()}
 
-    passed = all(v["rc"] == 0 for v in res.values())
-    return {"passed": passed, "checks": res}
+    l2_wired = bool(l2_results_json and l2_results_json.exists())
+    host_passed = all(res[k]["rc"] == 0 for k in ("probe_device", "probe_gms_d2", "security_audit"))
+    passed = host_passed and (res["probe_behavior"]["rc"] == 0)
+    return {
+        "passed": passed,
+        "host_passed": host_passed,
+        "l2_wired": l2_wired,
+        "checks": res,
+    }
 
 
 def parse_l2_hilog(text: str, prefix: str) -> dict[str, Any]:
@@ -182,6 +186,56 @@ def parse_l2_hilog(text: str, prefix: str) -> dict[str, Any]:
     for st in rows.values():
         counts[st] = counts.get(st, 0) + 1
     return {"counts": counts, "rows": rows}
+
+
+def parse_l2_probe_results(raw: Any) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """Parse `probes/run_suite.py` `probe-results.json` into totals + per-suite summaries."""
+    totals = {"suites_run": 0, "suites_passed": 0, "contracts_pass": 0, "contracts_absent": 0, "contracts_fail": 0}
+    suites: list[dict[str, Any]] = []
+    rows = raw.get("results", raw) if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return totals, suites
+    by_probe: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if not isinstance(r, dict) or "row" in r:
+            continue
+        pname = str(r.get("probe", "unknown"))
+        by_probe[pname] = {
+            "name": pname,
+            "passed": bool(r.get("passed")),
+            "verdict": str(r.get("verdict", "")),
+            "has_contracts": False,
+            "counts": {"PASS": 0, "ABSENT": 0, "FAIL": 0},
+        }
+    for r in rows:
+        if not isinstance(r, dict) or "row" not in r:
+            continue
+        pname = str(r.get("probe", "unknown")).split("/", 1)[0]
+        outcome = str(r.get("outcome", "")).upper()
+        if outcome == "PASS":
+            totals["contracts_pass"] += 1
+        elif outcome == "ABSENT":
+            totals["contracts_absent"] += 1
+        elif outcome == "FAIL":
+            totals["contracts_fail"] += 1
+        parent = by_probe.get(pname)
+        if parent and outcome in parent["counts"]:
+            parent["has_contracts"] = True
+            parent["counts"][outcome] += 1
+    for s in by_probe.values():
+        totals["suites_run"] += 1
+        if s["passed"]:
+            totals["suites_passed"] += 1
+        suites.append(s)
+    return totals, suites
+
+
+def resolve_l2_selection(l2_only: str, l2_preset: str) -> list[str]:
+    if l2_only:
+        return [item.strip() for item in l2_only.split(",") if item.strip()]
+    if l2_preset and l2_preset in L2_PRESETS:
+        return list(L2_PRESETS[l2_preset])
+    return []
 
 
 def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
@@ -204,10 +258,8 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "--results", str(results_json),
         "--timeout", "90",
     ]
-    if args.l2_only:
-        for item in args.l2_only.split(","):
-            if item.strip():
-                cmd += ["--only", item.strip()]
+    for item in resolve_l2_selection(args.l2_only, getattr(args, "l2_preset", "")):
+        cmd += ["--only", item]
 
     rc, out, err = run_cmd(cmd, timeout=900)
     (l2_dir / "run_suite.log").write_text(out + ("\nSTDERR:\n" + err if err else ""), encoding="utf-8", errors="replace")
@@ -217,43 +269,19 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     if results_json.exists():
         try:
             raw = json.loads(results_json.read_text(encoding="utf-8", errors="replace"))
-            rows = raw.get("results", raw) if isinstance(raw, dict) else raw
-            by_probe: dict[str, dict[str, Any]] = {}
-            for r in rows:
-                if not isinstance(r, dict):
-                    continue
-                if "row" not in r:
-                    pname = r.get("probe", "unknown")
-                    by_probe[pname] = {
-                        "name": pname,
-                        "passed": bool(r.get("passed")),
-                        "verdict": r.get("verdict", ""),
-                        "counts": {"PASS": 0, "ABSENT": 0, "FAIL": 0},
-                    }
-            for r in rows:
-                if not isinstance(r, dict) or "row" not in r:
-                    continue
-                pname = str(r.get("probe", "unknown")).split("/", 1)[0]
-                outcome = str(r.get("outcome", "")).upper()
-                if outcome == "PASS":
-                    totals["contracts_pass"] += 1
-                elif outcome == "ABSENT":
-                    totals["contracts_absent"] += 1
-                elif outcome == "FAIL":
-                    totals["contracts_fail"] += 1
-                parent = by_probe.get(pname)
-                if parent and outcome in parent["counts"]:
-                    parent["counts"][outcome] += 1
-            for s in by_probe.values():
-                totals["suites_run"] += 1
-                if s["passed"]:
-                    totals["suites_passed"] += 1
-                suites.append(s)
-                c = s["counts"]
-                print(
-                    f"  [L2] {s['name']}: pass={c['PASS']} absent={c['ABSENT']} fail={c['FAIL']} ok={s['passed']}",
-                    flush=True,
-                )
+            totals, suites = parse_l2_probe_results(raw)
+            for s in suites:
+                if s.get("has_contracts"):
+                    c = s["counts"]
+                    print(
+                        f"  [L2] {s['name']}: pass={c['PASS']} absent={c['ABSENT']} fail={c['FAIL']} ok={s['passed']}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [L2] {s['name']}: verdict={'PASS' if s['passed'] else 'FAIL'} ({s['verdict'][:120]})",
+                        flush=True,
+                    )
         except Exception as exc:
             print(f"  [L2] failed to parse {results_json}: {exc}", flush=True)
 
@@ -310,27 +338,88 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     }
 
 
+def run_oracle_selftest() -> dict[str, Any]:
+    test_script = REPO_ROOT / "tests" / "test_l4_oracles.py"
+    if not test_script.exists():
+        return {"passed": False, "rc": 1, "summary": "tests/test_l4_oracles.py missing"}
+    rc, out, err = run_cmd([sys.executable, str(test_script)], timeout=30)
+    last = out.strip().splitlines()[-1] if out.strip() else err.strip()
+    return {"passed": rc == 0, "rc": rc, "summary": last}
+
+
+def run_soak(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
+    soak_dir = out_dir / "soak"
+    soak_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, str(HERE / "l4_soak_gate.py"),
+        "--hdc", args.hdc, "--serial", args.serial,
+        "--label", f"{args.label or args.serial}-soak",
+        "--cycles", str(args.soak_cycles),
+        "--out", str(soak_dir),
+    ]
+    rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    summary_path = soak_dir / "soak_summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
+    return {"rc": rc, "summary": summary, "summary_json": str(summary_path)}
+
+
+def compute_overall_passed(card: dict[str, Any]) -> bool:
+    checks: list[bool] = []
+    if "harness_selftest" in card:
+        checks.append(bool(card["harness_selftest"].get("passed")))
+    if "L1" in card:
+        l1 = card["L1"]
+        # When L2 was also run (or --l2-results supplied), require full 9/9 behavioral wire gate;
+        # when L1 ran standalone without L2, require host liveness + GMS D2 + security audit.
+        checks.append(bool(l1.get("passed") if l1.get("l2_wired") else l1.get("host_passed")))
+    if "L2" in card:
+        checks.append(bool(card["L2"].get("passed")))
+    if "L3" in card:
+        checks.append(card["L3"].get("rc") == 0)
+    if "L4" in card:
+        l4_counts = card["L4"].get("counts") or {}
+        l4_ok = bool(l4_counts) and all(
+            not (k.startswith("FAIL") or k.startswith("PARTIAL"))
+            for k, v in l4_counts.items()
+            if v > 0
+        )
+        checks.append(card["L4"].get("rc") == 0 and l4_ok)
+    if "SOAK" in card:
+        checks.append(bool((card["SOAK"].get("summary") or {}).get("gate_passed")))
+    return bool(checks) and all(checks)
+
+
 def render_markdown(card: dict[str, Any]) -> str:
     lines = [
         f"# Westlake v2 Unified L1–L4 Verification Report ({card['label']})",
         "",
         f"- **Timestamp (UTC):** {card['timestamp_utc']}",
         f"- **Layers Executed:** {', '.join(card['layers'])}",
+        f"- **Overall Gate:** `{'PASS' if card.get('overall_passed') else 'FAIL'}`",
         f"- **Elapsed:** {card['elapsed_s']} s",
         "",
     ]
+    if "harness_selftest" in card:
+        hs = card["harness_selftest"]
+        lines.append(f"- **Pre-Flight Adversarial Oracle Self-Test:** `{'PASS' if hs['passed'] else 'FAIL'}` (`{hs['summary']}`)")
+        lines.append("")
     if "L1" in card:
-        lines.append("## L1 — Host, Wire Contract, GMS D2 & Security Audit")
-        for k, v in card["L1"]["checks"].items():
+        l1 = card["L1"]
+        l1_note = "L2-wired" if l1.get("l2_wired") else "host-only; pass L2 or --l2-results for 9/9 behavioral gate"
+        lines.append(f"## L1 — Host, Wire Contract, GMS D2 & Security Audit (`{l1_note}`)")
+        for k, v in l1["checks"].items():
             lines.append(f"- **{k}** (rc={v['rc']}): `{v['summary']}`")
         lines.append("")
     if "L2" in card:
         t = card["L2"]["totals"]
         lines.append(f"## L2 — Framework & Subsystem Contracts ({t['suites_passed']}/{t['suites_run']} suites, pass={t['contracts_pass']} absent={t['contracts_absent']} fail={t['contracts_fail']})")
         for s in card["L2"]["suites"]:
-            if "counts" in s:
+            if s.get("has_contracts"):
                 c = s["counts"]
                 lines.append(f"- **{s['name']}**: PASS={c['PASS']} ABSENT={c['ABSENT']} FAIL={c['FAIL']}")
+            else:
+                st = "PASS" if s.get("passed") else "FAIL"
+                lines.append(f"- **{s['name']}**: **{st}** (`{s.get('verdict', '')[:160]}`)")
         lines.append("")
     if "L3" in card:
         lines.append(f"## L3 — HK1000 Batch Stability Gate (`{card['L3']['set']}`)")
@@ -353,15 +442,20 @@ def main() -> int:
     ap.add_argument("--hdc", default="hdc.exe")
     ap.add_argument("--serial", required=True)
     ap.add_argument("--label", default="")
-    ap.add_argument("--layers", default="L1,L4", help="Comma-separated subset of L1,L2,L3,L4")
+    ap.add_argument("--layers", default="L1,L4", help="Comma-separated subset of L1,L2,L3,L4,SOAK")
     ap.add_argument("--require-gms-d2", action="store_true")
     ap.add_argument("--westlake-source", default="")
+    ap.add_argument("--l1-sample-package", default="", help="Override bundle used by L1 probe-behavior timing check")
+    ap.add_argument("--l2-results", type=Path, default=None, help="Existing L2 probe-results.json to wire into standalone L1")
+    ap.add_argument("--l2-preset", choices=("", "wire_core", "full_core"), default="", help="Curated L2 suite subset")
     ap.add_argument("--l2-only", default="")
     ap.add_argument("--l3-set", default="op8t_hk_wave2_25")
     ap.add_argument("--l3-only", default="")
     ap.add_argument("--l3-limit", type=int, default=0)
     ap.add_argument("--l4-preset", default="hk_expanded16")
     ap.add_argument("--l4-only", default="")
+    ap.add_argument("--soak-cycles", type=int, default=3)
+    ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when overall_passed is False")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -374,7 +468,15 @@ def main() -> int:
         "layers": layers,
     }
 
-    l2_results_path: Path | None = None
+    if "L4" in layers or "SOAK" in layers:
+        print("=== [Pre-Flight] Adversarial L4 Oracle Self-Test ===", flush=True)
+        card["harness_selftest"] = run_oracle_selftest()
+        print(f"  -> {card['harness_selftest']['summary']}", flush=True)
+        if not card["harness_selftest"]["passed"]:
+            print("ABORT: L4 oracle self-test failed!", file=sys.stderr)
+            return 2
+
+    l2_results_path: Path | None = args.l2_results if (args.l2_results and args.l2_results.exists()) else None
     if "L2" in layers:
         print("=== [L2] Framework & Subsystem Contract Suites ===", flush=True)
         card["L2"] = run_l2(args, args.out)
@@ -390,11 +492,17 @@ def main() -> int:
     if "L4" in layers:
         print(f"=== [L4] Deep Functional Journeys ({args.l4_preset or args.l4_only}) ===", flush=True)
         card["L4"] = run_l4(args, args.out)
+    if "SOAK" in layers:
+        print(f"=== [SOAK] Multi-App Endurance & Leak Gate (cycles={args.soak_cycles}) ===", flush=True)
+        card["SOAK"] = run_soak(args, args.out)
 
+    card["overall_passed"] = compute_overall_passed(card)
     card["elapsed_s"] = round(time.monotonic() - t0, 1)
     (args.out / "l1_l4_scorecard.json").write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n")
     (args.out / "L1_L4_REPORT.md").write_text(render_markdown(card), encoding="utf-8")
-    print(f"\nALL DONE ({card['elapsed_s']}s): {args.out / 'L1_L4_REPORT.md'}", flush=True)
+    print(f"\nALL DONE ({card['elapsed_s']}s, overall_passed={card['overall_passed']}): {args.out / 'L1_L4_REPORT.md'}", flush=True)
+    if args.strict_exit and not card["overall_passed"]:
+        return 1
     return 0
 
 

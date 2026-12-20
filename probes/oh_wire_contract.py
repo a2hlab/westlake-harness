@@ -1035,11 +1035,15 @@ def evaluate_behavioral_from_l2(
             "detail": "gl-contracts L2 probe result not supplied",
         })
 
-    # 6. OHAudio stream & device-port lifecycle (SA 3009 + framework-contracts/svc:audio)
+    # 6. OHAudio stream & device-port lifecycle (SA 3009 + framework-contracts/svc:audio or media-contracts audio gate)
     devs = audio_devices or {"outputs": [], "inputs": []}
     sa3009_ok = bool(devs.get("outputs"))
     svc_audio = idx.get("framework-contracts/svc:audio")
     fw_parent = idx.get("framework-contracts")
+    media_audio = (
+        idx.get("media-contracts/media:audio-44100-48000-stutter-gate")
+        or idx.get("media-contracts/media:audio-track")
+    )
     if svc_audio is not None:
         ok = sa3009_ok and bool(svc_audio.get("passed"))
         checks.append({
@@ -1064,6 +1068,19 @@ def evaluate_behavioral_from_l2(
                 f"framework-contracts aborted before svc:audio ({str(fw_parent.get('verdict', ''))[:120]})"
             ),
         })
+    elif media_audio is not None:
+        ok = sa3009_ok and bool(media_audio.get("passed"))
+        checks.append({
+            "name": "oh:behavior:ohaudio-stream-lifecycle",
+            "category": "behavioral",
+            "status": "pass" if ok else "fail",
+            "passed": ok,
+            "detail": (
+                f"sa3009_outputs={devs.get('outputs')} inputs={devs.get('inputs')}; "
+                f"{media_audio.get('probe', 'media-audio')}={'PASS' if media_audio.get('passed') else 'FAIL'} "
+                f"({str(media_audio.get('verdict', ''))[:120]})"
+            ),
+        })
     else:
         checks.append({
             "name": "oh:behavior:ohaudio-stream-lifecycle",
@@ -1086,7 +1103,9 @@ def evaluate_behavioral_from_l2(
     media_parent = idx.get("media-contracts")
     if media_sub or media_parent is not None:
         failed_m = [r["probe"].split("/", 1)[-1] for r in media_sub if not r.get("passed")]
-        ok = bool(media_parent.get("passed") if media_parent is not None else not failed_m) and not failed_m
+        # When AVCodec sub-contracts are present, judge them directly so an unrelated audio stutter
+        # failure in media-contracts does not cross-contaminate AVCodec decode status.
+        ok = (not failed_m) if media_sub else bool(media_parent.get("passed"))
         checks.append({
             "name": "oh:behavior:avcodec-surface-decode",
             "category": "behavioral",
@@ -1164,14 +1183,18 @@ def probe_device_behavioral(
     report = probe_device_liveness(runner, device_label=device_label)
     l2_idx = _index_l2_results(l2_results)
 
-    # Pick a real installed bundle for live foreground/lifecycle/WMS behavioral timing.
+    # Pick a real installed lightweight GMS-independent Android bundle first so host
+    # AbilityManager/WMS timing is not conflated with missing-GMS or heavy multi-APK cold-starts.
     bundle = sample_package
     if not bundle:
         for cand in (
-            "com.duolingo",
-            "org.mozilla.firefox",
-            "com.google.android.apps.maps",
+            "com.k.todo",
+            "com.simplemobiletools.calculator",
             "org.westlake.probe.compat",
+            "org.videolan.vlc",
+            "org.mozilla.firefox",
+            "com.duolingo",
+            "com.google.android.apps.maps",
             "com.ohos.settings",
         ):
             if _resolve_main_ability(runner, cand):
@@ -1188,6 +1211,10 @@ def probe_device_behavioral(
 
     if bundle and ability:
         runner.shell(f"power-shell setmode 602 >/dev/null 2>&1; power-shell wakeup >/dev/null 2>&1; aa force-stop {shlex.quote(bundle)} >/dev/null 2>&1; hilog -r >/dev/null 2>&1", timeout=20)
+        _rc_lk, _wm_lk, _ = runner.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=15)
+        if any(("ScreenLock" in r["window_name"] or "Keyguard" in r["window_name"]) and r["z_order"].lstrip("-").isdigit() and int(r["z_order"]) >= 0 for r in parse_wms_windows(_wm_lk)):
+            runner.shell(f"uinput -T -m {w // 2} {int(h * 0.85)} {w // 2} {int(h * 0.25)} 250 >/dev/null 2>&1", timeout=15)
+            time.sleep(0.8)
         time.sleep(0.5)
 
         # 1. Foreground deadline (#204): measure true device-side wall-clock latency
@@ -1245,7 +1272,7 @@ def probe_device_behavioral(
                 fg_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
         _rc_hl, hl_out, _ = runner.shell(
-            "hilog -x 2>/dev/null | grep -E 'LIFECYCLE_HALF_TIMEOUT|THREAD_BLOCK_3S|APP_INPUT_BLOCK' | tail -n 5",
+            "hilog -z 2000 2>/dev/null | grep -E 'LIFECYCLE_HALF_TIMEOUT|THREAD_BLOCK_3S|APP_INPUT_BLOCK' | tail -n 5",
             timeout=15,
         )
         timeout_faults = [ln.strip() for ln in hl_out.splitlines() if bundle in ln]
