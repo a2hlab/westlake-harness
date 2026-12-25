@@ -80,7 +80,8 @@ POLICY_BLOCK_RE = re.compile(
     r"widevine|drm error|not available in your (country|region)|unavailable in your region|"
     r"geo.?blocked|region (is )?not supported|service unavailable in your area|"
     r"update required|this version is no longer supported|please update .* to continue|"
-    r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新)",
+    r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
+    r"有新版本可用|請更新到最新版本|请更新到最新版本)",
     re.I,
 )
 
@@ -231,6 +232,11 @@ def ensure_installed(
 
         install_out = dev.shell(f"bm install -p {remote_dir} 2>&1", timeout=180)
         ok_inst = "install bundle successfully" in install_out.lower() or is_installed(dev, pkg)
+        if not ok_inst and "install internal error" in install_out.lower():
+            # Transient OHOS BMS/installs internal lock during back-to-back wave installs: retry once.
+            time.sleep(3.0)
+            install_out = dev.shell(f"bm install -p {remote_dir} 2>&1", timeout=180)
+            ok_inst = "install bundle successfully" in install_out.lower() or is_installed(dev, pkg)
         if ok_inst:
             # Let OHOS installs/BMS settle APK cluster timestamps & dexopt dirs before first cold launch.
             time.sleep(4.0)

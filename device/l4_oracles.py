@@ -43,7 +43,7 @@ POISON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("device_unsupported", re.compile(r"(does not meet minimum requirements|not supported by|device (is )?not compatible)", re.I)),
     ("gms_missing", re.compile(r"(won'?t run without google play|requires google play services|update google play services|get google play services)", re.I)),
     ("empty_search", re.compile(r"(no results were found|no results found|nothing found for)", re.I)),
-    ("fatal_load_error", re.compile(r"(something went wrong|couldn'?t load|could not load|unable to connect|no internet connection|network (connection )?error|please check your network|connection failed|failed to load)", re.I)),
+    ("fatal_load_error", re.compile(r"(something went wrong|couldn'?t load|could not load|unable to connect|no internet connection|network (connection )?error|please check (your|the) network|connection failed|failed to load|failed to obtain server data)", re.I)),
 )
 
 
