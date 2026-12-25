@@ -110,6 +110,44 @@ class TestHkTop100Runner(unittest.TestCase):
         }
         self.assertEqual(l4j.FunctionalDevice.find_oh_permission_allow_button(layout), (540, 1598))
 
+    def test_transient_install_internal_error_retry_and_hk_policy_walls(self) -> None:
+        self.assertIsNotNone(runner.POLICY_BLOCK_RE.search("有新版本可用 請更新到最新版本"))
+        poisoned, cat, _ = runner.oracles.detect_poison_viewtree(
+            ["Failed to obtain server data. Please check the network or try again later"]
+        )
+        self.assertTrue(poisoned)
+        self.assertEqual(cat, "fatal_load_error")
+
+        class FakeDev:
+            def __init__(self) -> None:
+                self.bm_calls = 0
+
+            def shell(self, cmd: str, timeout: int = 15) -> str:
+                if cmd.startswith("bm dump"):
+                    return "not found"
+                if cmd.startswith("bm install"):
+                    self.bm_calls += 1
+                    if self.bm_calls == 1:
+                        return "error: failed to install bundle.\ncode:9568257\nerror: install internal error."
+                    return "install bundle successfully."
+                return ""
+
+        with tempfile.TemporaryDirectory() as td:
+            dl = Path(td)
+            (dl / "com.example.retry@arm64-v8a.apk").write_bytes(b"PK\x03\x04")
+            dev = FakeDev()
+            orig_send = runner.send_file_abs
+            orig_sleep = runner.time.sleep
+            runner.send_file_abs = lambda d, l, r, timeout=180: (True, "ok")
+            runner.time.sleep = lambda s: None
+            try:
+                res = runner.ensure_installed(dev, "com.example.retry", {}, dl)
+            finally:
+                runner.send_file_abs = orig_send
+                runner.time.sleep = orig_sleep
+            self.assertTrue(res["ok"])
+            self.assertEqual(dev.bm_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
