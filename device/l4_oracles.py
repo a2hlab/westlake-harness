@@ -11,10 +11,21 @@ Every oracle in this module is pure, deterministic, and adversarial-tested by
   3. `check_temporal_video_motion()`-- 3-frame (t0->t1->t2) center-ROI temporal motion + 8x8 tile
                                        spatial coverage check (rejects blinking cursors/spinners).
   4. `parse_sa3009_audio()`         -- Distinguishes active RUNNING streams (`rendererState : 2`
-                                       or `RUNNING`) from paused/stopped/prepared streams.
-  5. `evaluate_journey_verdict()`   -- Unified fail-closed verdict adjudicator enforcing PID
+                                       or `RUNNING`) from paused/stopped/prepared streams and parses
+                                       `appVolume` so muted streams are detectable.
+  5. `parse_sa3001_hpae_audio()`    -- Parses OpenHarmony SA 3001 (`hidumper -s 3001 -a -p`) HPAE
+                                       AudioServer playback sink graph + per-stream package/PID
+                                       attribution, verifying `Status: RUNNING` AND live graph
+                                       connection into `hpaeSinkOutputNode`.
+  6. `merge_audio_probes()`         -- Two-layer hardware-attributed audio verifier (SA 3009 policy
+                                       + SA 3001 HPAE sink) rejecting foreign-app, paused, muted,
+                                       or disconnected audio streams.
+  7. `detect_visual_anomaly()`      -- Unified visual sanity oracle combining content_stddev,
+                                       compositor window-clip, and >94% solid-black/white dead
+                                       viewport dominance with low edge energy.
+  8. `evaluate_journey_verdict()`   -- Unified fail-closed verdict adjudicator enforcing PID
                                        continuity, zero faults, zero poison dialogs, zero clipping,
-                                       and multi-axis AV/functional contracts.
+                                       zero visual anomalies, and multi-axis AV/functional contracts.
 """
 from __future__ import annotations
 
@@ -249,12 +260,149 @@ def parse_sa3009_audio(raw_dump: str) -> dict[str, Any]:
         total_streams = running_state_nums + paused_state_nums
     rates = re.findall(r"samplingRate\s*[:=]\s*(\d+)|sampleRate\s*[:=]\s*(\d+)", raw_dump, re.I)
     flat_rates = [int(a or b) for a, b in rates if (a or b)]
+    vols = [int(v) for v in re.findall(r"appVolume\s*[:=]\s*(\d+)", raw_dump, re.I)]
+    stream_ids = [int(s) for s in re.findall(r"streamId\s*[:=]\s*(\d+)", raw_dump, re.I)]
+    muted_all = bool(vols) and all(v == 0 for v in vols)
     return {
         "renderer_stream_count": total_streams,
         "running_streams": running_streams,
         "paused_streams": paused_state_nums,
-        "active": running_streams > 0,
+        "active": running_streams > 0 and not muted_all,
+        "muted": muted_all,
+        "app_volumes": vols[:4],
+        "stream_ids": stream_ids[:4],
         "sample_rates": flat_rates[:4],
+    }
+
+
+def parse_sa3001_hpae_audio(
+    raw_dump: str,
+    expected_pkg: str | None = None,
+    expected_pid: int | None = None,
+) -> dict[str, Any]:
+    """Parse OpenHarmony SA 3001 (`hidumper -s 3001 -a -p`) HPAE AudioServer sink dump.
+
+    Verifies:
+      1. Individual `Stream N` entries under `Playback Streams` (Stream Id, Device Name,
+         Application Name, Process Id, Stream Configuration, Status).
+      2. Real hardware graph wiring: `hpaeSinkInputNode: sessionId[<id>]` appears inside
+         a tree rooted at `hpaeSinkOutputNode`.
+      3. Optional package/PID attribution so background system sounds never spoof target audio.
+    """
+    # Extract sessionIds wired into any Tree rooted at hpaeSinkOutputNode
+    connected_sessions: set[int] = set()
+    sink_tree_blocks = re.split(r"(?=Tree\s+\d+\s*\(Root:)", raw_dump)
+    for blk in sink_tree_blocks:
+        if "Root: hpaeSinkOutputNode" in blk:
+            for sid in re.findall(r"hpaeSinkInputNode:\s*sessionId\[(\d+)\]", blk):
+                connected_sessions.add(int(sid))
+
+    streams: list[dict[str, Any]] = []
+    pb_idx = raw_dump.find("Playback Streams")
+    pb_sec = raw_dump[pb_idx:] if pb_idx >= 0 else raw_dump
+    for blk in re.split(r"(?m)^\s*Stream\s+\d+\s*$", pb_sec)[1:]:
+        m_id = re.search(r"Stream Id:\s*(\d+)", blk)
+        m_dev = re.search(r"Device Name:\s*(.+)", blk)
+        m_app = re.search(r"Application Name:\s*(\S+)", blk)
+        m_pid = re.search(r"Process Id:\s*(\d+)", blk)
+        m_cfg = re.search(r"Stream Configuration:\s*(.+)", blk)
+        m_st = re.search(r"Status:\s*(\w+)", blk)
+        sid = int(m_id.group(1)) if m_id else -1
+        status = m_st.group(1).upper() if m_st else "UNKNOWN"
+        app = m_app.group(1).strip() if m_app else ""
+        pid = int(m_pid.group(1)) if m_pid else -1
+        cfg = m_cfg.group(1).strip() if m_cfg else ""
+        dev_name = m_dev.group(1).strip() if m_dev else ""
+        wired = sid in connected_sessions if connected_sessions else False
+        streams.append({
+            "stream_id": sid,
+            "device": dev_name,
+            "app": app,
+            "pid": pid,
+            "config": cfg,
+            "status": status,
+            "wired_to_sink": wired,
+        })
+
+    matching: list[dict[str, Any]] = []
+    for s in streams:
+        if expected_pkg and s["app"] != expected_pkg:
+            continue
+        if expected_pid is not None and s["pid"] != expected_pid:
+            continue
+        matching.append(s)
+
+    running_matched = [s for s in matching if s["status"] == "RUNNING"]
+    wired_running = [s for s in running_matched if s["wired_to_sink"]]
+    return {
+        "available": "Hpae AudioServer" in raw_dump or "Playback Streams" in raw_dump,
+        "total_streams": len(streams),
+        "matched_streams": len(matching),
+        "running_streams": len(running_matched),
+        "wired_running_streams": len(wired_running),
+        "connected_sessions": sorted(connected_sessions),
+        "active": len(wired_running) > 0,
+        "streams": streams[:6],
+    }
+
+
+def merge_audio_probes(
+    sa3009: dict[str, Any],
+    sa3001: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Combine SA 3009 policy dump and SA 3001 HPAE hardware sink dump fail-closed."""
+    out = dict(sa3009)
+    if sa3001 and sa3001.get("available"):
+        out["hpae_sa3001"] = sa3001
+        # When SA 3001 HPAE data is present, require BOTH non-muted SA 3009 RUNNING
+        # AND a wired RUNNING stream on SA 3001 matching the expected app/PID!
+        out["active"] = bool(sa3009.get("active")) and bool(sa3001.get("active"))
+        out["hpae_verified"] = bool(sa3001.get("active"))
+    else:
+        out["hpae_verified"] = False
+    return out
+
+
+def detect_visual_anomaly(
+    img_path: Path,
+    min_content_stddev: float = 5.0,
+    max_solid_frac: float = 0.94,
+    min_solid_edge_escape: float = 1.2,
+) -> dict[str, Any]:
+    """Unified visual anomaly detector: blank/monochrome, compositor clip, or dead black/white void."""
+    if not img_path.exists():
+        return {"anomalous": True, "kind": "missing_file", "content_stddev": 0.0}
+    try:
+        with Image.open(img_path) as im:
+            rgb = np.asarray(im.convert("RGB").resize((180, 400)), dtype=np.float32)
+    except Exception as exc:
+        return {"anomalous": True, "kind": f"open_error:{exc}", "content_stddev": 0.0}
+
+    # Exclude top status bar (~5.5%) and bottom gesture bar (~4.5%)
+    body = rgb[22:382, :, :]
+    content_std = round(float(body.std()), 2)
+    gray = 0.299 * body[:, :, 0] + 0.587 * body[:, :, 1] + 0.114 * body[:, :, 2]
+    body_edge = round(_edge_energy(gray), 2)
+    black_frac = round(float((gray <= 16.0).mean()), 3)
+    white_frac = round(float((gray >= 242.0).mean()), 3)
+    clip = detect_window_clip(img_path)
+
+    kind = ""
+    if clip.get("clipped"):
+        kind = "window_clip"
+    elif content_std < min_content_stddev:
+        kind = "blank_low_stddev"
+    elif (black_frac >= max_solid_frac or white_frac >= max_solid_frac) and body_edge < min_solid_edge_escape:
+        kind = "dead_black_void" if black_frac >= max_solid_frac else "dead_white_void"
+
+    return {
+        "anomalous": bool(kind),
+        "kind": kind,
+        "content_stddev": content_std,
+        "body_edge": body_edge,
+        "black_frac": black_frac,
+        "white_frac": white_frac,
+        "clip": clip,
     }
 
 
@@ -268,6 +416,7 @@ def evaluate_journey_verdict(
     bg_fg_ok: bool,
     vt_texts: list[str] | None = None,
     clip_info: dict[str, Any] | None = None,
+    visual_anomaly: dict[str, Any] | None = None,
     rotation_ok: bool = True,
     require_av: bool = False,
     temporal_motion: dict[str, Any] | None = None,
@@ -294,6 +443,20 @@ def evaluate_journey_verdict(
             f"y={clip_info.get('h_cut_y_frac')}, tl_edge={clip_info.get('tl_edge')})"
         )
 
+    if visual_anomaly and visual_anomaly.get("anomalous"):
+        kind = visual_anomaly.get("kind", "unknown")
+        if kind == "window_clip":
+            c = visual_anomaly.get("clip") or {}
+            return "FAIL_WINDOW_CLIP", (
+                f"partial-screen window clip detected (x={c.get('v_cut_x_frac')}, "
+                f"y={c.get('h_cut_y_frac')}, tl_edge={c.get('tl_edge')})"
+            )
+        return "FAIL_VISUAL_ANOMALY", (
+            f"visual anomaly [{kind}] (std={visual_anomaly.get('content_stddev')}, "
+            f"black={visual_anomaly.get('black_frac')}, white={visual_anomaly.get('white_frac')}, "
+            f"edge={visual_anomaly.get('body_edge')})"
+        )
+
     if not bg_fg_ok:
         return "FAIL_BLANK_REDRAW", "BG/FG lifecycle return failed or drew blank screen"
     if not rotation_ok:
@@ -303,11 +466,11 @@ def evaluate_journey_verdict(
         moving = bool((temporal_motion or {}).get("moving"))
         audio_active = bool((audio_info or {}).get("active"))
         if moving and audio_active and functional_ok:
-            return "PASS_FULL_AV", functional_detail or "sustained 3-frame video motion + SA3009 RUNNING audio"
+            return "PASS_FULL_AV", functional_detail or "sustained 3-frame video motion + hardware-verified audio"
         if moving and not audio_active:
-            return "PARTIAL_VIDEO_ONLY", f"video moving ({temporal_motion}) but SA3009 audio not RUNNING ({audio_info})"
+            return "PARTIAL_VIDEO_ONLY", f"video moving ({temporal_motion}) but audio not RUNNING/wired ({audio_info})"
         if audio_active and not moving:
-            return "PARTIAL_AUDIO_ONLY", f"SA3009 audio RUNNING but video static/insufficient ({temporal_motion})"
+            return "PARTIAL_AUDIO_ONLY", f"audio RUNNING but video static/insufficient ({temporal_motion})"
         return "FAIL_NO_PLAYBACK", f"no sustained video motion ({temporal_motion}) and no RUNNING audio ({audio_info})"
 
     if functional_ok:

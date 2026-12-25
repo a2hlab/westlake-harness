@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -189,8 +190,89 @@ def run_all() -> int:
         )
         check(v_full == "PASS_FULL_AV", f"genuine full-screen 3-frame video + RUNNING SA3009 audio accepted ({v_full})")
 
+        # 21-26: Two-layer hardware-attributed SA 3001 HPAE + SA 3009 audio oracle checks
+        real_sa3001_dump = """
+Hpae AudioServer Playback sink Dump:
+
+Speaker:
+Nodes Connect Graph Structure (Total nodes: 11, Total Roots: 4)
+
+Tree 3 (Root: hpaeSinkOutputNode):
+hpaeSinkOutputNode: sessionId[0],nodeId[111],rate[48000],ch[2],bw[1],len[960],scene[9],streamType[-1]
+|___ hpaeMixerNode: sessionId[0],nodeId[112],rate[48000],ch[2],bw[1],len[960],scene[9],streamType[-1], Parents[1]
+     |___ hpaeSinkInputNode: sessionId[100014],nodeId[211],rate[48000],ch[1],bw[1],len[960],scene[7],streamType[1], Parents[1]
+
+Playback Streams
+- 1 Playback stream (s) available:
+  Stream 1
+  - Stream Id: 100014
+  - Device Name: Speaker
+  - Application Name: org.videolan.vlc
+  - Process Id: 19704
+  - User Id: 20010135
+  - Stream Configuration: s16le 1ch 48000Hz
+  - Status: RUNNING
+"""
+        real_sa3009_vol100 = (
+            "audiorenderer stream size : 1\n - rendererStatus : 2\n - streamId : 100014\n"
+            " - samplingRate : 48000\n - rendererState : 2\n - appVolume : 100\n"
+        )
+        real_sa3009_muted = real_sa3009_vol100.replace("appVolume : 100", "appVolume : 0")
+
+        h_ok = o.parse_sa3001_hpae_audio(real_sa3001_dump, expected_pkg="org.videolan.vlc", expected_pid=19704)
+        m_ok = o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok)
+        check(h_ok["active"] is True and m_ok["active"] is True and m_ok["hpae_verified"] is True,
+              f"SA3001+SA3009 matching pkg/pid wired RUNNING audio accepted ({m_ok})")
+
+        h_foreign = o.parse_sa3001_hpae_audio(real_sa3001_dump, expected_pkg="com.google.android.youtube")
+        m_foreign = o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_foreign)
+        check(h_foreign["active"] is False and m_foreign["active"] is False,
+              f"foreign-app SA3001 audio spoof rejected ({h_foreign})")
+
+        h_wrong_pid = o.parse_sa3001_hpae_audio(real_sa3001_dump, expected_pkg="org.videolan.vlc", expected_pid=99999)
+        check(h_wrong_pid["active"] is False, f"wrong-PID SA3001 audio spoof rejected ({h_wrong_pid})")
+
+        unwired_sa3001 = real_sa3001_dump.replace("Root: hpaeSinkOutputNode", "Root: hpaeRenderEffectNode")
+        h_unwired = o.parse_sa3001_hpae_audio(unwired_sa3001, expected_pkg="org.videolan.vlc")
+        check(h_unwired["active"] is False, f"disconnected HPAE graph rejected ({h_unwired})")
+
+        a_muted = o.parse_sa3009_audio(real_sa3009_muted)
+        m_muted = o.merge_audio_probes(a_muted, h_ok)
+        check(a_muted["muted"] is True and a_muted["active"] is False and m_muted["active"] is False,
+              f"muted appVolume=0 stream rejected ({a_muted})")
+
+        # 27-30: Visual anomaly oracle (dead black/white GPU void with tiny spinner vs genuine UI)
+        dead_black = np.full((800, 360, 3), 2.0, dtype=np.float32)
+        # Put a tiny 14x14 bright white dot inside body so raw stddev rises > 5 while 99% is dead black!
+        dead_black[390:404, 173:187, :] = 255.0
+        dead_black_p = _save_arr(tmp / "dead_black.jpeg", dead_black)
+        va_black = o.detect_visual_anomaly(dead_black_p)
+        check(va_black["anomalous"] is True and va_black["kind"] == "dead_black_void",
+              f"dead black GPU void with tiny bright dot caught ({va_black})")
+        v_void, _ = o.evaluate_journey_verdict(
+            pkg="com.video", fg_after="com.video", same_pid=True, faults=[], fatal_exception=False,
+            bg_fg_ok=True, visual_anomaly=va_black, functional_ok=True,
+        )
+        check(v_void == "FAIL_VISUAL_ANOMALY", f"verdict fails closed on dead black GPU void -> {v_void}")
+
+        va_full = o.detect_visual_anomaly(full_img)
+        check(va_full["anomalous"] is False, f"genuine full-screen UI passes visual anomaly check ({va_full})")
+
+        va_clip = o.detect_visual_anomaly(clipped_img)
+        v_va_clip, _ = o.evaluate_journey_verdict(
+            pkg="com.video", fg_after="com.video", same_pid=True, faults=[], fatal_exception=False,
+            bg_fg_ok=True, visual_anomaly=va_clip, functional_ok=True,
+        )
+        check(va_clip["anomalous"] is True and v_va_clip == "FAIL_WINDOW_CLIP",
+              f"visual anomaly propagates window_clip -> FAIL_WINDOW_CLIP ({va_clip})")
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
+
+
+class TestL4OraclesAdversarial(unittest.TestCase):
+    def test_all_adversarial_oracles(self) -> None:
+        self.assertEqual(run_all(), 0)
 
 
 if __name__ == "__main__":
