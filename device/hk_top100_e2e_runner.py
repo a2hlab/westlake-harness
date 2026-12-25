@@ -57,9 +57,10 @@ CONSENT_RX = (
     r"^(agree|accept|allow|continue|get started|start|next|ok|okay|got it|i agree|"
     r"accept all|allow all|skip|not now|no thanks|later|maybe later|dismiss|close|"
     r"continue as guest|browse as guest|skip for now|enter|let'?s go|done|"
+    r"yes,?\s*i\s*am\s*18(\s*or\s*older)?|i\s*am\s*18(\s*or\s*older)?|"
     r"同意|接受|允許|允许|繼續|继续|開始|开始|知道了|好的|確定|确定|跳過|跳过|"
     r"暫不|暂不|稍後|稍后|稍後再說|以后再说|關閉|关闭|下一步|立即體驗|立即体验|"
-    r"先逛逛|遊客模式|游客模式|同意並繼續|同意并继续|我同意)$"
+    r"先逛逛|遊客模式|游客模式|同意並繼續|同意并继续|我同意|已滿18|已满18)$"
 )
 
 LOGIN_GATE_RE = re.compile(
@@ -84,7 +85,7 @@ POLICY_BLOCK_RE = re.compile(
 )
 
 EXIT_TAP_RE = re.compile(
-    r"^(close|exit|quit|cancel|關閉|关闭|退出|取消)$",
+    r"^(close|exit|quit|cancel|no,?\s*i\s*am\s*under\s*18|under\s*18|關閉|关闭|退出|取消|未滿18|未满18)$",
     re.I,
 )
 
@@ -632,16 +633,25 @@ def run_hk_app_e2e(
                     dev.screenshot(f0)
                     time.sleep(1.0)
                     dev.screenshot(f1)
-                    audio = dev.audio_streams_snapshot()
+                    audio = dev.audio_streams_snapshot(expected_pkg=pkg, expected_pid=pid)
                     time.sleep(1.0)
                     dev.screenshot(f2)
                     motion = oracles.check_temporal_video_motion([f0, f1, f2])
-                    av_info = {"motion": motion, "audio": {"active": audio["active"], "running_streams": audio["running_streams"]}}
+                    av_info = {
+                        "motion": motion,
+                        "audio": {
+                            "active": audio["active"],
+                            "running_streams": audio["running_streams"],
+                            "hpae_verified": audio.get("hpae_verified", False),
+                            "muted": audio.get("muted", False),
+                        },
+                    }
 
                 pid_after_interact = dev.pid_of(pkg)
                 post_shot = shot5 if shot5.exists() else shot4
                 post_std = content_stddev(post_shot)
-                clip_post = oracles.detect_window_clip(post_shot)
+                vis_post = oracles.detect_visual_anomaly(post_shot)
+                clip_post = vis_post.get("clip") or oracles.detect_window_clip(post_shot)
                 res["steps"]["interact"] = {
                     "transitions": transitions,
                     "diff_scroll": diff_scroll,
@@ -652,6 +662,7 @@ def run_hk_app_e2e(
                     "post_content_stddev": post_std,
                     "vt_texts_post": vt5[:12],
                     "clip_post": clip_post,
+                    "visual_anomaly_post": vis_post,
                     "av_info": av_info,
                 }
 
@@ -665,7 +676,9 @@ def run_hk_app_e2e(
                     dev.screenshot(shot6)
                     ret["content_stddev"] = content_stddev(shot6)
                 ret["non_blank"] = ret["content_stddev"] >= 5.0
-                ret["clip"] = oracles.detect_window_clip(shot6)
+                ret_vis = oracles.detect_visual_anomaly(shot6)
+                ret["visual_anomaly"] = ret_vis
+                ret["clip"] = ret_vis.get("clip") or oracles.detect_window_clip(shot6)
                 res["steps"]["bg_fg_return"] = ret
 
                 all_vt = list(dict.fromkeys(vt1 + vt2 + vt3 + vt4 + vt5))
@@ -747,11 +760,15 @@ def run_hk_app_e2e(
     elif not fd_s.get("non_blank") or (
         float(inter.get("post_content_stddev", 99.0)) < 4.5
         and float(ret_s.get("content_stddev", 99.0)) < 4.5
+    ) or (
+        (inter.get("visual_anomaly_post") or {}).get("kind") in {"dead_black_void", "dead_white_void"}
+        and (ret_s.get("visual_anomaly") or {}).get("kind") in {"dead_black_void", "dead_white_void"}
     ):
         res["verdict"] = "FAIL_BLANK"
         res["why"] = (
-            f"blank content area (first_std={fd_s.get('stddev')}, "
-            f"post_std={inter.get('post_content_stddev')}, bg_fg_std={ret_s.get('content_stddev')})"
+            f"blank/dead-void content area (first_std={fd_s.get('stddev')}, "
+            f"post_std={inter.get('post_content_stddev')}, bg_fg_std={ret_s.get('content_stddev')}, "
+            f"post_vis={(inter.get('visual_anomaly_post') or {}).get('kind', '')})"
         )
     elif exited_launcher and not ret_ok:
         res["verdict"] = "FAIL_EXITED"

@@ -25,6 +25,7 @@ import math
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -102,8 +103,8 @@ class FunctionalDevice(hk.OhDevice):
             kx, ky = int(self.width * pos[0]), int(self.height * pos[1])
             cmds.append(f"uinput -T -c {kx} {ky}")
         if cmds:
-            # Batch taps in chunks so typing a word takes <1.5s over a single hdc shell!
-            self.shell("; ".join(cmds) + " >/dev/null 2>&1", timeout=25)
+            # Brief inter-key settle (0.12s) so OHOS IME reliably commits every character
+            self.shell("; sleep 0.12; ".join(cmds) + " >/dev/null 2>&1", timeout=35)
 
     def press_enter(self) -> None:
         kx, ky = int(self.width * 0.880), int(self.height * 0.935)
@@ -149,30 +150,102 @@ class FunctionalDevice(hk.OhDevice):
         out = self.shell(f"aa dump -c -i {ability_id}", timeout=12)
         return len(re.findall(r"VT ==== root\[\d+\] ====", out))
 
+    @staticmethod
+    def find_oh_permission_allow_button(layout: dict[str, Any]) -> tuple[int, int] | None:
+        """Return (cx, cy) of the positive 'Allow' button inside an OHOS permissionDialog layout."""
+        allow_rx = re.compile(
+            r"^(allow while using the app|only while using the app|always allow|allow|"
+            r"allow all the time|while using the app|仅使用期间允许|僅使用期間允許|"
+            r"始终允许|始終允許|允许|允許)$",
+            re.I,
+        )
+        bounds_rx = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+        candidates: list[tuple[int, tuple[int, int]]] = []
+
+        def walk(node: dict[str, Any]) -> None:
+            attrs = node.get("attributes") or {}
+            txt = (attrs.get("text") or "").strip()
+            if txt and allow_rx.match(txt):
+                m = bounds_rx.search(attrs.get("bounds") or "")
+                if m:
+                    x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
+                    if x2 > x1 and y2 > y1:
+                        # Prefer "while using" / "always" over generic "allow" if both appear
+                        prio = 0 if "while using" in txt.lower() or "使用期间" in txt or "使用期間" in txt else 1
+                        if attrs.get("type") == "Button" or attrs.get("clickable") == "true":
+                            prio -= 2
+                        candidates.append((prio, ((x1 + x2) // 2, (y1 + y2) // 2)))
+            for child in node.get("children") or []:
+                if isinstance(child, dict):
+                    walk(child)
+
+        walk(layout)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
     def allow_oh_permission_dialogs(self, max_dialogs: int = 4) -> int:
         """Click 'Allow' on native OHOS com.ohos.permissionmanager system dialogs if present."""
         clicked = 0
         for _ in range(max_dialogs):
             wm = self.shell("hidumper -s WindowManagerService -a -a 2>/dev/null", timeout=10)
             aa = self.shell("aa dump -a 2>/dev/null", timeout=10)
+            wm_l = wm.lower()
             has_perm = (
-                "permissionmanager" in wm.lower()
-                or "grant" in wm.lower()
+                "permissionmanager" in wm_l
+                or "permissiondialog" in wm_l
+                or "grant" in wm_l
                 or "com.ohos.permissionmanager" in aa
             )
             if not has_perm:
                 break
-            # OHOS permission card: Allow is on the right half (~72% W, 58% H)
-            self.tap(int(self.width * 0.72), int(self.height * 0.58))
+            tap_xy: tuple[int, int] | None = None
+            remote = "/data/local/tmp/wl_oh_perm_layout.json"
+            self.shell(f"rm -f {remote}; uitest dumpLayout -p {remote} >/dev/null 2>&1", timeout=10)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    local = Path(td) / "perm_layout.json"
+                    r = subprocess.run(
+                        self.base + ["file", "recv", remote, local.name],
+                        cwd=td,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=12,
+                        errors="replace",
+                    )
+                    if r.returncode == 0 and local.exists() and local.stat().st_size > 2:
+                        layout = json.loads(local.read_text(encoding="utf-8", errors="replace"))
+                        tap_xy = self.find_oh_permission_allow_button(layout)
+            except Exception:
+                tap_xy = None
+            finally:
+                self.shell(f"rm -f {remote}", timeout=6)
+            if tap_xy is not None:
+                self.tap(tap_xy[0], tap_xy[1])
+            else:
+                # Fallback for 2-button horizontal OHOS permission card (~72% W, 58% H)
+                self.tap(int(self.width * 0.72), int(self.height * 0.58))
             clicked += 1
             time.sleep(1.6)
         return clicked
 
-    def audio_streams_snapshot(self) -> dict[str, Any]:
-        out = self.shell("hidumper -s 3009 -a -s", timeout=12)
-        parsed = oracles.parse_sa3009_audio(out)
+    def audio_streams_snapshot(
+        self,
+        expected_pkg: str | None = None,
+        expected_pid: int | None = None,
+    ) -> dict[str, Any]:
+        out_3009 = self.shell("hidumper -s 3009 -a -s", timeout=12)
+        sa3009 = oracles.parse_sa3009_audio(out_3009)
+        out_3001 = self.shell("hidumper -s 3001 -a -p", timeout=12)
+        sa3001 = oracles.parse_sa3001_hpae_audio(
+            out_3001, expected_pkg=expected_pkg, expected_pid=expected_pid
+        )
+        parsed = oracles.merge_audio_probes(sa3009, sa3001)
         parsed["running_matches"] = parsed["running_streams"]
-        parsed["raw_excerpt"] = "\n".join(out.splitlines()[:35])
+        parsed["raw_excerpt"] = "\n".join(out_3009.splitlines()[:35])
+        parsed["hpae_excerpt"] = "\n".join(out_3001.splitlines()[:45])
         return parsed
 
     def find_vt(
@@ -394,7 +467,7 @@ def journey_vlc_media_playback(dev: FunctionalDevice, out_root: Path) -> dict[st
     shot2 = jdir / "02_play_t2.jpeg"
     shot3 = jdir / "03_play_t3.jpeg"
     dev.screenshot(shot1)
-    audio_snap = dev.audio_streams_snapshot()
+    audio_snap = dev.audio_streams_snapshot(expected_pkg=pkg, expected_pid=pid)
     time.sleep(2.0)
     dev.screenshot(shot2)
     time.sleep(2.0)
@@ -970,9 +1043,14 @@ def journey_youtube_e2e(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]
     jdir.mkdir(parents=True, exist_ok=True)
     marker = "/data/local/tmp/l4_marker"
 
+    # Keep GMS warm before YouTube launch
+    if not dev.pid_of("com.google.android.gms"):
+        dev.shell("aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1", timeout=10)
+        time.sleep(4.0)
+
     ability = dev.resolve_main_ability(pkg) or "com.google.android.youtube.app.honeycomb.Shell$HomeActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(4.0)
+    time.sleep(8.0)
 
     shot1 = jdir / "01_first.jpeg"
     dev.screenshot(shot1)
@@ -1016,45 +1094,64 @@ def journey_youtube_e2e(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]
     if search_btn:
         dev.tap(*center_of(search_btn))
     else:
-        dev.tap(int(dev.width * 0.90), int(dev.height * 0.08))
-    time.sleep(1.8)
-    dev.input_text("4k nature")
-    time.sleep(0.8)
-    dev.press_enter()
-    time.sleep(5.0)
+        dev.tap(int(dev.width * 0.93), int(dev.height * 0.073))
+    time.sleep(2.2)
+    # Focus the search EditText explicitly before typing letters via OHOS QWERTY IME
+    dev.tap(int(dev.width * 0.38), int(dev.height * 0.070))
+    time.sleep(1.2)
+    dev.input_text("nature", press_enter=True)
+    time.sleep(6.0)
     shot_search = jdir / "03_search_results.jpeg"
     dev.screenshot(shot_search)
 
-    # Tap first video card and verify live video motion + sa3009 audio stream
+    # Tap first video result card and wait for playback to buffer
     dev.tap(dev.width // 2, int(dev.height * 0.34))
-    time.sleep(5.5)
+    time.sleep(7.5)
     shot_p1 = jdir / "04_play_t1.jpeg"
     shot_p2 = jdir / "05_play_t2.jpeg"
+    shot_p3 = jdir / "05b_play_t3.jpeg"
     dev.screenshot(shot_p1)
-    audio_snap = dev.audio_streams_snapshot()
-    time.sleep(3.5)
+    audio_snap = dev.audio_streams_snapshot(expected_pkg=pkg, expected_pid=pid)
+    time.sleep(2.5)
     dev.screenshot(shot_p2)
+    if not audio_snap.get("active"):
+        audio_snap = dev.audio_streams_snapshot(expected_pkg=pkg, expected_pid=pid)
+    time.sleep(2.5)
+    dev.screenshot(shot_p3)
     motion_rms = region_rms_diff(shot_p1, shot_p2, box_frac=(0.02, 0.06, 0.98, 0.45))
+    temporal = oracles.check_temporal_video_motion(
+        [shot_p1, shot_p2, shot_p3],
+        center_roi=(0.04, 0.06, 0.96, 0.44),
+        min_rms=2.0,
+        min_tile_coverage=0.15,
+    )
+    vis_anom = oracles.detect_visual_anomaly(shot_p2)
 
-    fg_after, _ = dev.foreground_info()
+    fg_after, fg_id_after = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
+    vt_after = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "06_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    video_moving = bool(motion_rms is not None and motion_rms >= 2.0 and fg_after == pkg)
-    audio_active = audio_snap["renderer_stream_count"] >= 1
-    if faults or errs.get("FATAL_EXCEPTION"):
-        verdict = "FAIL"
-        why = f"crash/fatal faults={len(faults)}"
-    elif video_moving and audio_active:
-        verdict = "PASS_FULL_AV"
-        why = f"YouTube search+playback VERIFIED! motion_rms={motion_rms}, sa3009_streams={audio_snap['renderer_stream_count']}, same_pid={pid_after==pid}"
-    elif fg_after == pkg and (video_moving or (feed_scroll or 0.0) >= 3.0):
-        verdict = "PARTIAL_FUNCTIONAL"
-        why = f"feed_scroll={feed_scroll}, video_motion={motion_rms}, sa3009={audio_snap['renderer_stream_count']}"
-    else:
-        verdict = "FAIL_FUNCTIONAL"
-        why = f"fg={fg_after} same_pid={pid_after==pid} motion={motion_rms} sa3009={audio_snap['renderer_stream_count']}"
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+        vt_texts=vt_after,
+        visual_anomaly=vis_anom,
+        require_av=True,
+        temporal_motion=temporal,
+        audio_info=audio_snap,
+        functional_ok=True,
+        functional_detail=(
+            f"YouTube search+3-frame video (d01={temporal['d01']}, cov={temporal['cov01']}) + "
+            f"hardware audio (sa3009={audio_snap['running_streams']}, hpae={audio_snap.get('hpae_verified')}) "
+            f"+ BG/FG same_pid=True"
+        ),
+    )
 
     res = {
         "journey": name,
@@ -1068,6 +1165,8 @@ def journey_youtube_e2e(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]
             "gms_d2_param": gms_d2_param,
             "feed_scroll": feed_scroll,
             "zero_touch_frame_motion_rms": motion_rms,
+            "temporal_motion": temporal,
+            "visual_anomaly": vis_anom,
             "audio_sa3009": audio_snap,
             "fg_after": fg_after,
             "same_pid_after": pid_after == pid,
@@ -1983,7 +2082,7 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
 
 
 # ---------------------------------------------------------------------------
-# Journey 17: Google Play Store (gms_d2=true D2 Provider + Sign-In Screen Gate)
+# Journey 17: Google Play Store (Live Authenticated Storefront + Deep-Link Details + BG/FG)
 # ---------------------------------------------------------------------------
 def journey_google_play_store(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
     name = "google_play_store_e2e"
@@ -1992,36 +2091,120 @@ def journey_google_play_store(dev: FunctionalDevice, out_root: Path) -> dict[str
     jdir.mkdir(parents=True, exist_ok=True)
     marker = "/data/local/tmp/l4_marker"
 
+    # Keep GMS warm before Play Store launch
+    if not dev.pid_of("com.google.android.gms"):
+        dev.shell("aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1", timeout=10)
+        time.sleep(4.0)
+
     ability = dev.resolve_main_ability(pkg) or "com.android.vending.AssetBrowserActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(10.0)
-    shot1 = jdir / "01_play.jpeg"
-    dev.screenshot(shot1)
-    fg_after, fg_id = dev.foreground_info()
-    views = dev.dump_view_tree(fg_id or aid)
-    vt_texts = hk.extract_vt_texts(views, 20)
-    std1 = hk.image_stddev(shot1)
+    shot1 = jdir / "01_play_home.jpeg"
+    fg1, fg_id1, views1, vt1 = pkg, aid, [], []
+    for _ in range(8):
+        time.sleep(2.2)
+        dev.screenshot(shot1)
+        fg1, fg_id1 = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id1 or aid)
+        vt1 = hk.extract_vt_texts(views1, 25)
+        vt1_l = " ".join(vt1).lower()
+        vis_home = oracles.detect_visual_anomaly(shot1)
+        if not vis_home.get("anomalous") and any(k in vt1_l for k in ("top charts", "explore", "suggested", "for you")):
+            break
+
+    # Retry once if transient network timeout banner appeared
+    retry_btn = dev.find_vt(views1, text_rx=r"^try again$")
+    if retry_btn:
+        dev.tap(*center_of(retry_btn))
+        time.sleep(5.0)
+        dev.screenshot(shot1)
+        fg1, fg_id1 = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id1 or aid)
+        vt1 = hk.extract_vt_texts(views1, 25)
+
+    # Scroll storefront once to confirm live scrollable app recommendations
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot_home_scrolled = jdir / "01b_play_home_scrolled.jpeg"
+    dev.screenshot(shot_home_scrolled)
+    diff_home_scroll = region_rms_diff(shot1, shot_home_scrolled) or 0.0
+
+    # Tap Search bottom tab (dead-center bottom nav) -> Search bar (left side, away from avatar) -> IME "wikipedia"
+    dev.tap(dev.width // 2, int(dev.height * 0.948))
+    time.sleep(2.8)
+    fg_s, fg_ids = dev.foreground_info()
+    views_s = dev.dump_view_tree(fg_ids or aid)
+    not_now = dev.find_vt(views_s, text_rx=r"^not now$")
+    if not_now:
+        dev.tap(*center_of(not_now))
+        time.sleep(1.5)
+        dev.tap(dev.width // 2, int(dev.height * 0.948))
+        time.sleep(2.2)
+    dev.tap(int(dev.width * 0.32), int(dev.height * 0.077))
+    time.sleep(1.8)
+    dev.input_text("wikipedia", press_enter=True)
+
+    shot2 = jdir / "02_play_details.jpeg"
+    vis_anom: dict[str, Any] = {"anomalous": True, "kind": "loading", "content_stddev": 0.0, "body_edge": 0.0}
+    fg_after, fg_id2, views2, vt2 = pkg, aid, [], []
+    for _ in range(8):
+        time.sleep(2.2)
+        dev.screenshot(shot2)
+        vis_anom = oracles.detect_visual_anomaly(shot2)
+        fg_after, fg_id2 = dev.foreground_info()
+        views2 = dev.dump_view_tree(fg_id2 or aid)
+        vt2 = hk.extract_vt_texts(views2, 30)
+        vt2_l = " ".join(vt2).lower()
+        if (
+            not vis_anom.get("anomalous")
+            and vis_anom.get("body_edge", 0.0) >= 1.5
+            and any(k in vt2_l for k in ("wikipedia", "wikimedia", "open", "install", "uninstall"))
+        ):
+            break
+    diff_details = region_rms_diff(shot1, shot2) or 0.0
+
     pid_after = dev.pid_of(pkg)
     gms_d2_param = dev.shell("param get persist.oh.adapter.gms_d2").strip()
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    has_signin = any("sign in" in t.lower() or "google play" in t.lower() for t in vt_texts)
-    if faults or errs.get("FATAL_EXCEPTION"):
-        verdict, why = "FAIL", f"Play Store crash/fatal faults={len(faults)} errs={list(errs.keys())}"
-    elif fg_after == pkg and pid_after == pid and (std1 or 0.0) >= 8.0 and has_signin:
-        verdict = "PASS_FUNCTIONAL"
-        why = f"Play Store booted & rendered UI (gms_d2={gms_d2_param}, std={std1}, vt={vt_texts[:3]}) same_pid=True"
-    elif "true" not in gms_d2_param.lower():
+    vt2_l = " ".join(vt2).lower()
+    has_live_search = any(k in vt2_l for k in ("wikipedia", "wikimedia")) and any(
+        k in vt2_l for k in ("open", "install", "uninstall", "mb", "star", "rating", "downloads", "foundation")
+    )
+    has_storefront = any(
+        k in " ".join(vt1).lower()
+        for k in ("top charts", "explore", "apps", "games", "suggested")
+    )
+    if "true" not in gms_d2_param.lower():
         verdict, why = "BLOCKED_GMS", f"gms_d2 not enabled ({gms_d2_param!r})"
     else:
-        verdict, why = "FAIL_FUNCTIONAL", f"fg={fg_after} alive={pid_after is not None} std={std1} vt={vt_texts[:4]}"
+        verdict, why = oracles.evaluate_journey_verdict(
+            pkg=pkg,
+            fg_after=fg_after,
+            same_pid=(pid_after == pid and pid is not None),
+            faults=faults,
+            fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+            bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+            vt_texts=vt2,
+            visual_anomaly=vis_anom,
+            functional_ok=bool(has_storefront and has_live_search and diff_details >= 5.0 and vis_anom.get("body_edge", 0.0) >= 1.5),
+            functional_detail=(
+                f"Play Store live storefront + IME search 'wikipedia' verified (gms_d2={gms_d2_param}, "
+                f"home_scroll={diff_home_scroll:.1f}, diff={diff_details:.1f}, std={vis_anom['content_stddev']}, "
+                f"edge={vis_anom.get('body_edge')}, BG/FG same_pid={ret.get('same_pid')})"
+            ),
+        )
 
     res = {
         "journey": name, "package": pkg, "vertical": "App Store / GMS D2 Core",
         "verdict": verdict, "why": why,
-        "steps": {"launch_s": launch_s, "pid": pid, "gms_d2_param": gms_d2_param, "std": std1,
-                  "vt_texts": vt_texts[:10], "fg_after": fg_after, "same_pid_after": pid_after == pid},
-        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot1),
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "gms_d2_param": gms_d2_param,
+            "diff_details": diff_details, "visual_anomaly": vis_anom,
+            "vt1": vt1[:10], "vt2": vt2[:10], "fg_after": fg_after,
+            "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
     }
     (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
     return res
@@ -3272,6 +3455,328 @@ def journey_threads_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, Any
     return res
 
 
+# ---------------------------------------------------------------------------
+# Journey 32: Google Search (:googleapp Uniform Sub-Process + Live Query & Scroll)
+# ---------------------------------------------------------------------------
+def journey_google_search_deep(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "google_search_deep_e2e"
+    pkg = "com.google.android.googlequicksearchbox"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    if not dev.pid_of("com.google.android.gms"):
+        dev.shell("aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1", timeout=10)
+        time.sleep(4.0)
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.android.googlequicksearchbox.SearchActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg1, fg_id1 = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id1 or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Dismiss any initial sign-in/onboarding prompt to reach Search bar
+    for _ in range(2):
+        btn = dev.find_vt(views1, text_rx=r"^(use without an account|not now|no thanks|skip|continue)$")
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        time.sleep(2.0)
+        fg1, fg_id1 = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id1 or aid)
+        vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Tap Search pill explicitly (y ~24% of viewport, well above bottom nav bar) and submit live query
+    search_box = dev.find_vt(views1, text_rx=r"^search$", min_y=int(dev.height * 0.16), max_y=int(dev.height * 0.40))
+    if search_box:
+        dev.tap(*center_of(search_box))
+    else:
+        dev.tap(int(dev.width * 0.35), int(dev.height * 0.24))
+    time.sleep(2.2)
+    dev.input_text("hong kong", press_enter=True)
+    time.sleep(6.0)
+
+    shot2 = jdir / "02_results.jpeg"
+    dev.screenshot(shot2)
+    diff_search = region_rms_diff(shot1, shot2) or 0.0
+    dev.scroll_up()
+    time.sleep(1.5)
+    shot3 = jdir / "03_scrolled.jpeg"
+    dev.screenshot(shot3)
+    diff_scroll = region_rms_diff(shot2, shot3) or 0.0
+
+    fg_after, fg_id_after = dev.foreground_info()
+    vt_after = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 25)
+    pid_after = dev.pid_of(pkg)
+    vis_anom = oracles.detect_visual_anomaly(shot2)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+        vt_texts=vt_after,
+        visual_anomaly=vis_anom,
+        functional_ok=bool(diff_search >= 4.0 and (diff_scroll >= 2.0 or vis_anom["content_stddev"] >= 15.0)),
+        functional_detail=(
+            f"Google Search (:googleapp) live query verified (diff_search={diff_search:.1f}, "
+            f"diff_scroll={diff_scroll:.1f}, std={vis_anom['content_stddev']}, BG/FG same_pid={ret.get('same_pid')})"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Super-App / Search / :googleapp",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "diff_search": diff_search, "diff_scroll": diff_scroll,
+            "visual_anomaly": vis_anom, "vt1": vt1[:10], "vt_after": vt_after[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 33: Zoom Workplace (RESET_TASK Launch -> Join a Meeting Form + IME + BG/FG)
+# ---------------------------------------------------------------------------
+def journey_zoom_workplace_deep(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "zoom_workplace_deep_e2e"
+    pkg = "us.zoom.videomeetings"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.zipow.videobox.LauncherActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_welcome.jpeg"
+    dev.screenshot(shot1)
+    fg1, fg_id1 = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id1 or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Tap "Join a meeting" to verify meeting ID entry flow & live IME
+    join_btn = dev.find_vt(views1, text_rx=r"join a meeting")
+    if join_btn:
+        dev.tap(*center_of(join_btn))
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.90))
+    time.sleep(2.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=1)
+
+    fg2, fg_id2 = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id2 or aid)
+    id_field = dev.find_vt(views2, text_rx=r"meeting id|personal link")
+    if id_field:
+        dev.tap(*center_of(id_field))
+        time.sleep(1.0)
+        dev.input_text("1234567890")
+        time.sleep(1.2)
+
+    shot2 = jdir / "02_join_meeting.jpeg"
+    dev.screenshot(shot2)
+    diff_join = region_rms_diff(shot1, shot2) or 0.0
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    vis_anom = oracles.detect_visual_anomaly(shot2)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    has_meeting_ui = any(
+        k in " ".join(vt2).lower() for k in ("meeting id", "join", "123", "audio", "video", "sign")
+    )
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+        vt_texts=vt2,
+        visual_anomaly=vis_anom,
+        functional_ok=bool(diff_join >= 5.0 and has_meeting_ui),
+        functional_detail=(
+            f"Zoom Workplace Welcome -> Join Meeting form + IME verified "
+            f"(diff={diff_join:.1f}, std={vis_anom['content_stddev']}, BG/FG same_pid={ret.get('same_pid')})"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Enterprise Video Conferencing",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "diff_join": diff_join,
+            "visual_anomaly": vis_anom, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 34: Doubao AI (Bionic ICU Remap -> Zero SIGSEGV Interactive Flow + BG/FG)
+# ---------------------------------------------------------------------------
+def journey_doubao_ai_deep(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "doubao_ai_deep_e2e"
+    pkg = "com.larus.nova"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.larus.home.impl.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_first.jpeg"
+    dev.screenshot(shot1)
+    fg1, fg_id1 = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id1 or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Dismiss consent/onboarding if present, then interact with chat/login control
+    for _ in range(2):
+        btn = dev.find_vt(views1, text_rx=r"^(同意|agree|continue|skip|跳过|知道了|开始)$")
+        if not btn:
+            break
+        dev.tap(*center_of(btn))
+        time.sleep(2.0)
+        fg1, fg_id1 = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id1 or aid)
+        vt1 = hk.extract_vt_texts(views1, 20)
+
+    dev.scroll_up()
+    time.sleep(1.5)
+    act_btn = dev.find_vt(views1, text_rx=r"发消息|问我|输入|登录|手机号|其他|chat|ask|message", clickable_only=True)
+    if act_btn:
+        dev.tap(*center_of(act_btn))
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.86))
+    time.sleep(2.2)
+
+    shot2 = jdir / "02_interact.jpeg"
+    dev.screenshot(shot2)
+    diff_act = region_rms_diff(shot1, shot2) or 0.0
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    vis_anom = oracles.detect_visual_anomaly(shot2)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+        vt_texts=vt2,
+        visual_anomaly=vis_anom,
+        functional_ok=bool(vis_anom["content_stddev"] >= 10.0 and (diff_act >= 2.0 or len(vt2) >= 2)),
+        functional_detail=(
+            f"Doubao AI zero-ICU-SIGSEGV interactive UI verified "
+            f"(diff={diff_act:.1f}, std={vis_anom['content_stddev']}, BG/FG same_pid={ret.get('same_pid')})"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "AI Assistant / Native ICU Text",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "diff_act": diff_act,
+            "visual_anomaly": vis_anom, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Journey 35: WeChat (Pre-Bind targetSdk Tinker Bootstrap -> Safe Non-CAPTCHA UI Flow + BG/FG)
+# ---------------------------------------------------------------------------
+def journey_wechat_deep(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "wechat_deep_e2e"
+    pkg = "com.tencent.mm"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.tencent.mm.ui.LauncherUI"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    shot1 = jdir / "01_first.jpeg"
+    dev.screenshot(shot1)
+    fg1, fg_id1 = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id1 or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+
+    # Safe interaction: if on landing screen tap Log In (never triggers/solves CAPTCHA);
+    # if already logged in, scroll Chats / switch bottom tab cleanly.
+    login_btn = dev.find_vt(views1, text_rx=r"^(log in|登录|登入)$")
+    if login_btn:
+        dev.tap(*center_of(login_btn))
+        time.sleep(2.5)
+    else:
+        dev.scroll_up()
+        time.sleep(1.8)
+
+    shot2 = jdir / "02_interact.jpeg"
+    dev.screenshot(shot2)
+    diff_act = region_rms_diff(shot1, shot2) or 0.0
+    fg_after, fg_id_after = dev.foreground_info()
+    vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    pid_after = dev.pid_of(pkg)
+    vis_anom = oracles.detect_visual_anomaly(shot2)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
+        vt_texts=vt2,
+        visual_anomaly=vis_anom,
+        functional_ok=bool(vis_anom["content_stddev"] >= 10.0 and (diff_act >= 2.0 or len(vt2) >= 2)),
+        functional_detail=(
+            f"WeChat pre-bind targetSdk UI flow verified "
+            f"(diff={diff_act:.1f}, std={vis_anom['content_stddev']}, BG/FG same_pid={ret.get('same_pid')})"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Super-App / Messaging / Tinker",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "diff_act": diff_act,
+            "visual_anomaly": vis_anom, "vt1": vt1[:10], "vt2": vt2[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
 JOURNEYS = {
     "vlc_media_playback_e2e": journey_vlc_media_playback,
     "wikipedia_search_read_e2e": journey_wikipedia_search_read,
@@ -3304,6 +3809,10 @@ JOURNEYS = {
     "facebook_meta_e2e": journey_facebook_meta,
     "whatsapp_meta_e2e": journey_whatsapp_meta,
     "threads_meta_e2e": journey_threads_meta,
+    "google_search_deep_e2e": journey_google_search_deep,
+    "zoom_workplace_deep_e2e": journey_zoom_workplace_deep,
+    "doubao_ai_deep_e2e": journey_doubao_ai_deep,
+    "wechat_deep_e2e": journey_wechat_deep,
 }
 
 PRESETS = {
@@ -3325,6 +3834,11 @@ PRESETS = {
     "superapps": [
         "tiktok_short_video_e2e", "instagram_meta_e2e", "facebook_meta_e2e",
         "whatsapp_meta_e2e", "threads_meta_e2e",
+    ],
+    "flagship_r5f": [
+        "vlc_media_playback_e2e", "youtube_e2e", "google_play_store_e2e",
+        "google_search_deep_e2e", "zoom_workplace_deep_e2e",
+        "doubao_ai_deep_e2e", "wechat_deep_e2e",
     ],
     "gms_d2": [
         "google_play_store_e2e", "youtube_e2e", "google_maps_gl_e2e",

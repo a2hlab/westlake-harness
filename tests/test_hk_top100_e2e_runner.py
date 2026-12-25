@@ -85,6 +85,31 @@ class TestHkTop100Runner(unittest.TestCase):
             im.save(p, quality=95)
             self.assertLess(runner.content_stddev(p), 1.0)
 
+    def test_age_gate_consent_and_exit_tap_guard(self) -> None:
+        import re
+        self.assertIsNotNone(re.match(runner.CONSENT_RX, "Yes, I am 18 or older", re.I))
+        views = [
+            {"cls": "Button", "id": "under18", "x": 100, "y": 1300, "w": 300, "h": 100, "clickable": True, "text": "No,I am under 18"},
+            {"cls": "Button", "id": "over18", "x": 600, "y": 1300, "w": 300, "h": 100, "clickable": True, "text": "Yes, I am 18 or older"},
+        ]
+        picked = runner.pick_distinct_vt_targets(views, 1080, 2400, [])
+        labels = [p[2] for p in picked]
+        self.assertFalse(any("under 18" in l.lower() for l in labels))
+        self.assertTrue(any("18 or older" in l.lower() for l in labels))
+
+    def test_find_oh_permission_allow_button_vertical_location_card(self) -> None:
+        import l4_functional_journeys as l4j
+        layout = {
+            "attributes": {"bounds": "[0,0][1080,2400]"},
+            "children": [
+                {"attributes": {"type": "Text", "bounds": "[184,641][897,791]", "clickable": "false", "text": "Allow Uber to access your approximate location?"}},
+                {"attributes": {"type": "Button", "bounds": "[90,1542][990,1655]", "clickable": "true", "text": "Allow while using the app"}},
+                {"attributes": {"type": "Button", "bounds": "[90,1666][990,1779]", "clickable": "true", "text": "Allow this time only"}},
+                {"attributes": {"type": "Button", "bounds": "[90,1789][990,1902]", "clickable": "true", "text": "Cancel"}},
+            ],
+        }
+        self.assertEqual(l4j.FunctionalDevice.find_oh_permission_allow_button(layout), (540, 1598))
+
 
 if __name__ == "__main__":
     unittest.main()
