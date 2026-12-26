@@ -80,6 +80,8 @@ POLICY_BLOCK_RE = re.compile(
     r"widevine|drm error|not available in your (country|region)|unavailable in your region|"
     r"geo.?blocked|region (is )?not supported|service unavailable in your area|"
     r"update required|this version is no longer supported|please update .* to continue|"
+    r"update your .* app|please update app to latest version|version .* is out of date|"
+    r"your version is too old|the new version has been released|liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
     r"有新版本可用|請更新到最新版本|请更新到最新版本)",
     re.I,
@@ -744,7 +746,13 @@ def run_hk_app_e2e(
     fg_final = inter.get("tap2", {}).get("fg") or inter.get("tap1", {}).get("fg") or ""
     exited_launcher = fg_final in hk.LAUNCHER_BUNDLES
     external_handoff = bool(fg_final and fg_final != pkg and not exited_launcher)
-    ret_ok = bool(ret_s.get("in_front") and ret_s.get("alive") and ret_s.get("non_blank"))
+    ret_vis = (ret_s.get("visual_anomaly") or {}).get("kind", "")
+    ret_ok = bool(
+        ret_s.get("in_front")
+        and ret_s.get("alive")
+        and ret_s.get("non_blank")
+        and ret_vis != "blurred_wallpaper"
+    )
     ret_same_pid = bool(ret_s.get("same_pid"))
     same_pid_interact = bool(inter.get("same_pid"))
     alive_interact = bool(inter.get("alive"))
@@ -768,7 +776,7 @@ def run_hk_app_e2e(
         and float(ret_s.get("content_stddev", 99.0)) < 4.5
     ) or (
         (inter.get("visual_anomaly_post") or {}).get("kind") in {"dead_black_void", "dead_white_void"}
-        and (ret_s.get("visual_anomaly") or {}).get("kind") in {"dead_black_void", "dead_white_void"}
+        and ret_vis in {"dead_black_void", "dead_white_void"}
     ):
         res["verdict"] = "FAIL_BLANK"
         res["why"] = (
@@ -781,7 +789,10 @@ def run_hk_app_e2e(
         res["why"] = f"exited to launcher ({fg_final}) and failed BG/FG return"
     elif not ret_ok or not ret_same_pid or not same_pid_interact:
         res["verdict"] = "DEGRADED"
-        res["why"] = f"lifecycle continuity issue (ret_ok={ret_ok}, ret_same_pid={ret_same_pid}, interact_same_pid={same_pid_interact}, exited={exited_launcher})"
+        res["why"] = (
+            f"lifecycle continuity issue (ret_ok={ret_ok}, ret_vis={ret_vis or 'none'}, "
+            f"ret_same_pid={ret_same_pid}, interact_same_pid={same_pid_interact}, exited={exited_launcher})"
+        )
     elif av_ok and transitions >= 1:
         res["verdict"] = "PASS_L4_FULL_AV"
         res["why"] = f"full AV (3-frame motion + SA3009 RUNNING) + transitions={transitions} + BG/FG same_pid=True"

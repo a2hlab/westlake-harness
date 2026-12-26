@@ -164,6 +164,75 @@ class OhDevice:
                 return False, (self.width, self.height)
         return False, (self.width, self.height)
 
+    @staticmethod
+    def _pick_ability_from_bm_dump(pkg: str, data: dict[str, Any]) -> str:
+        """Select the launcher ability from OH 7.0 bm dump JSON.
+
+        Prefers explicit mainElementName/mainAbility, then launcher-skill abilities,
+        then app-owned entry activities (skipping third-party SDK helper activities
+        such as androidx.credentials.playservices.HiddenActivity when mainElementName
+        is empty, e.g. activity-alias launchers like com.pinterest).
+        """
+        for hm in data.get("hapModuleInfos", []) or []:
+            me = hm.get("mainElementName") or hm.get("mainAbility")
+            if me:
+                return me
+        all_abs: list[dict[str, Any]] = []
+        for hm in data.get("hapModuleInfos", []) or []:
+            all_abs.extend(hm.get("abilityInfos", []) or [])
+        all_abs.extend(data.get("abilityInfos", []) or [])
+        if not all_abs:
+            return ""
+        # 1. Explicit launcher flag or HOME skill
+        for ab in all_abs:
+            name = ab.get("name") or ""
+            if not name:
+                continue
+            if ab.get("isLauncherAbility"):
+                return name
+            for sk in ab.get("skills", []) or []:
+                acts = sk.get("actions", []) or []
+                ents = sk.get("entities", []) or []
+                if "action.system.home" in acts or "entity.system.home" in ents:
+                    return name
+        # 2. App-owned activity (skip third-party SDK helper activities)
+        sdk_prefixes = (
+            "androidx.",
+            "com.google.android.gms.",
+            "com.facebook.ads.",
+            "com.android.billingclient.",
+            "com.linecorp.",
+        )
+        pkg_prefix = f"{pkg}." if pkg else ""
+        app_owned = [
+            ab["name"]
+            for ab in all_abs
+            if ab.get("name") and (not pkg_prefix or ab["name"].startswith(pkg_prefix))
+            and not ab["name"].startswith(sdk_prefixes)
+        ]
+        if not app_owned:
+            app_owned = [
+                ab["name"]
+                for ab in all_abs
+                if ab.get("name") and not ab["name"].startswith(sdk_prefixes)
+            ]
+        if app_owned:
+            # Prefer common launcher/splash/main entry names over webhook/widget/share activities
+            def _score(n: str) -> tuple[int, int]:
+                low = n.rsplit(".", 1)[-1].lower()
+                if any(bad in low for bad in ("webhook", "widget", "pinit", "callback", "share", "auth")):
+                    return (3, len(n))
+                if low in ("mainactivity", "launcheractivity", "splashactivity", "launchactivity"):
+                    return (0, len(n))
+                if any(good in low for good in ("main", "launch", "splash", "home", "entry", "start")):
+                    return (1, len(n))
+                return (2, len(n))
+            return min(app_owned, key=_score)
+        for ab in all_abs:
+            if ab.get("name"):
+                return ab["name"]
+        return ""
+
     def resolve_main_ability(self, pkg: str) -> str:
         out = self.shell(f"bm dump -n {pkg}", timeout=15)
         if not out:
@@ -173,17 +242,9 @@ class OhDevice:
         if idx >= 0:
             try:
                 data = json.loads(out[idx:])
-                # OH 7.0 bm dump: hapModuleInfos[*].mainElementName or abilityInfos[0].name
-                for hm in data.get("hapModuleInfos", []) or []:
-                    me = hm.get("mainElementName") or hm.get("mainAbility")
-                    if me:
-                        return me
-                    for ab in hm.get("abilityInfos", []) or []:
-                        if ab.get("name"):
-                            return ab["name"]
-                for ab in data.get("abilityInfos", []) or []:
-                    if ab.get("name"):
-                        return ab["name"]
+                picked = self._pick_ability_from_bm_dump(pkg, data)
+                if picked:
+                    return picked
             except Exception:
                 pass
         m = re.search(r'"mainElementName"\s*:\s*"([^"]+)"', out)
