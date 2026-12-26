@@ -148,6 +148,49 @@ class TestHkTop100Runner(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(dev.bm_calls, 2)
 
+    def test_r5h_policy_walls_and_pinterest_ability_picker(self) -> None:
+        import hk1000_journey as hk
+        # 5 English force-update & LIAPP walls seen in HK Top 201-300
+        for msg in (
+            "Please update your HSBC HK app to continue.",
+            "Please update app to latest version",
+            "Version 4.2.1 is out of date",
+            "Your version is too old to use this service",
+            "The new version has been released. Update now.",
+            "LIAPP ALERT: Detected modified environment",
+        ):
+            self.assertIsNotNone(runner.POLICY_BLOCK_RE.search(msg), f"unmatched policy wall: {msg}")
+
+        # Pinterest-like bm dump: mainElementName == "" and SDK HiddenActivity first
+        bm_data = {
+            "hapModuleInfos": [{
+                "mainElementName": "",
+                "abilityInfos": [
+                    {"name": "androidx.credentials.playservices.HiddenActivity", "isLauncherAbility": False},
+                    {"name": "com.google.android.gms.auth.api.signin.internal.SignInHubActivity", "isLauncherAbility": False},
+                    {"name": "com.pinterest.activity.webhook.WebhookActivity", "isLauncherAbility": False},
+                    {"name": "com.pinterest.activity.PinterestActivity", "isLauncherAbility": False},
+                ],
+            }]
+        }
+        picked = hk.OhDevice._pick_ability_from_bm_dump("com.pinterest", bm_data)
+        self.assertEqual(picked, "com.pinterest.activity.PinterestActivity")
+
+        # When isLauncherAbility is True, prefer it directly
+        bm_launcher = {
+            "hapModuleInfos": [{
+                "mainElementName": "",
+                "abilityInfos": [
+                    {"name": "androidx.credentials.playservices.HiddenActivity", "isLauncherAbility": False},
+                    {"name": "com.example.app.EntryActivity", "isLauncherAbility": True},
+                ],
+            }]
+        }
+        self.assertEqual(
+            hk.OhDevice._pick_ability_from_bm_dump("com.example.app", bm_launcher),
+            "com.example.app.EntryActivity",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

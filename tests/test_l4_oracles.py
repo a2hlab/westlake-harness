@@ -266,6 +266,25 @@ Playback Streams
         check(va_clip["anomalous"] is True and v_va_clip == "FAIL_WINDOW_CLIP",
               f"visual anomaly propagates window_clip -> FAIL_WINDOW_CLIP ({va_clip})")
 
+        # 31-32: Blurred SceneBoard wallpaper (BG/FG LIFECYCLE_TIMEOUT scene loss) caught cleanly
+        h, w = 800, 360
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        wp = np.stack([
+            75.0 + 35.0 * np.sin(yy / 140.0) + 18.0 * np.cos(xx / 110.0),
+            120.0 + 32.0 * np.sin(yy / 130.0) + 22.0 * np.cos(xx / 100.0),
+            178.0 + 36.0 * np.sin(yy / 120.0) + 20.0 * np.cos(xx / 95.0),
+        ], axis=-1)
+        wp_p = _save_arr(tmp / "blurred_wallpaper.jpeg", wp)
+        va_wp = o.detect_visual_anomaly(wp_p)
+        check(va_wp["anomalous"] is True and va_wp["kind"] == "blurred_wallpaper",
+              f"blurred SceneBoard wallpaper detected ({va_wp})")
+        v_wp, _ = o.evaluate_journey_verdict(
+            pkg="com.video", fg_after="com.video", same_pid=True, faults=[], fatal_exception=False,
+            bg_fg_ok=True, visual_anomaly=va_wp, functional_ok=True,
+        )
+        check(v_wp == "FAIL_VISUAL_ANOMALY",
+              f"verdict fails closed on blurred_wallpaper -> {v_wp}")
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
 

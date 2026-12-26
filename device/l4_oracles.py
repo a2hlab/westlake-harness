@@ -394,6 +394,14 @@ def detect_visual_anomaly(
         kind = "blank_low_stddev"
     elif (black_frac >= max_solid_frac or white_frac >= max_solid_frac) and body_edge < min_solid_edge_escape:
         kind = "dead_black_void" if black_frac >= max_solid_frac else "dead_white_void"
+    elif (
+        content_std >= 15.0
+        and body_edge < 0.60
+        and black_frac <= 0.005
+        and white_frac <= 0.005
+    ):
+        # Smooth full-screen OH SceneBoard blurred wallpaper (lost app surface after BG->FG)
+        kind = "blurred_wallpaper"
 
     return {
         "anomalous": bool(kind),
