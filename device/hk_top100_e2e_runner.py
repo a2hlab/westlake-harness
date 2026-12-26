@@ -74,18 +74,37 @@ LOGIN_GATE_RE = re.compile(
 
 POLICY_BLOCK_RE = re.compile(
     r"(play integrity|device is not certified|uncertified device|rooted device|"
+    r"rootdetectionsecurityexception|security policy violation:\s*s=root|"
     r"your device is not supported|device is not supported|"
     r"check that google play is enabled|google play is (not )?enabled|"
     r"get .* from google play|install .* from google play|app not licensed|google play licensing|"
+    r"download failed because the resources could not be found|"
     r"widevine|drm error|not available in your (country|region)|unavailable in your region|"
     r"geo.?blocked|region (is )?not supported|service unavailable in your area|"
     r"update required|this version is no longer supported|please update .* to continue|"
     r"update your .* app|please update app to latest version|version .* is out of date|"
-    r"your version is too old|the new version has been released|liapp alert|"
+    r"your version is too old|the new version has been released|the new version is now available|"
+    r"released a major new update|update needed!|version outdated|update to continue playing|"
+    r"liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
     r"有新版本可用|請更新到最新版本|请更新到最新版本)",
     re.I,
 )
+
+RASP_POLICY_CRASH_RE = re.compile(
+    r"(RootDetectionSecurityException|Security policy violation:\s*s=root)",
+    re.I,
+)
+
+
+def has_visual_interaction(inter: dict[str, Any], min_rms: float = 1.5) -> bool:
+    """Return True when at least one of scroll/tap1/tap2 produced a visible frame delta."""
+    diffs = [
+        float(inter.get("diff_scroll") or 0.0),
+        float((inter.get("tap1") or {}).get("rms_diff") or 0.0),
+        float((inter.get("tap2") or {}).get("rms_diff") or 0.0),
+    ]
+    return max(diffs) >= min_rms
 
 EXIT_TAP_RE = re.compile(
     r"^(close|exit|quit|cancel|no,?\s*i\s*am\s*under\s*18|under\s*18|關閉|关闭|退出|取消|未滿18|未满18)$",
@@ -724,14 +743,20 @@ def run_hk_app_e2e(
     res["faults"] = faults
 
     # 7. Honest, fail-closed L4 verdict adjudication
+    fatal_blob = "\n".join(hilog_errs.get("FATAL_EXCEPTION") or [])
+    rasp_m = RASP_POLICY_CRASH_RE.search(fatal_blob) or RASP_POLICY_CRASH_RE.search(app_log_text)
     if early_crash_why:
-        res["verdict"] = "FAIL_CRASH"
-        detail = ""
-        if hilog_errs.get("FATAL_EXCEPTION"):
-            detail = f" | {hilog_errs['FATAL_EXCEPTION'][0][:120]}"
-        elif faults:
-            detail = f" | {faults[0][:120]}"
-        res["why"] = early_crash_why + detail
+        if rasp_m:
+            res["verdict"] = "BLOCKED_POLICY"
+            res["why"] = f"RASP anti-root policy block: {rasp_m.group(0)[:80]}"
+        else:
+            res["verdict"] = "FAIL_CRASH"
+            detail = ""
+            if hilog_errs.get("FATAL_EXCEPTION"):
+                detail = f" | {hilog_errs['FATAL_EXCEPTION'][0][:120]}"
+            elif faults:
+                detail = f" | {faults[0][:120]}"
+            res["why"] = early_crash_why + detail
         (app_dir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
         return res
 
@@ -746,6 +771,7 @@ def run_hk_app_e2e(
     fg_final = inter.get("tap2", {}).get("fg") or inter.get("tap1", {}).get("fg") or ""
     exited_launcher = fg_final in hk.LAUNCHER_BUNDLES
     external_handoff = bool(fg_final and fg_final != pkg and not exited_launcher)
+    post_vis = (inter.get("visual_anomaly_post") or {}).get("kind", "")
     ret_vis = (ret_s.get("visual_anomaly") or {}).get("kind", "")
     ret_ok = bool(
         ret_s.get("in_front")
@@ -757,9 +783,13 @@ def run_hk_app_e2e(
     same_pid_interact = bool(inter.get("same_pid"))
     alive_interact = bool(inter.get("alive"))
     transitions = int(inter.get("transitions") or 0)
+    visual_interactive = has_visual_interaction(inter)
     av_ok = bool((inter.get("av_info") or {}).get("motion", {}).get("moving") and (inter.get("av_info") or {}).get("audio", {}).get("active"))
 
-    if has_fatal or not alive_interact:
+    if (has_fatal or not alive_interact) and rasp_m:
+        res["verdict"] = "BLOCKED_POLICY"
+        res["why"] = f"RASP anti-root policy block: {rasp_m.group(0)[:80]}"
+    elif has_fatal or not alive_interact:
         res["verdict"] = "FAIL_CRASH"
         res["why"] = f"crash/fatal faults={len(faults)} fatal={bool(hilog_errs.get('FATAL_EXCEPTION'))} alive={alive_interact}"
     elif clipped:
@@ -775,23 +805,24 @@ def run_hk_app_e2e(
         float(inter.get("post_content_stddev", 99.0)) < 4.5
         and float(ret_s.get("content_stddev", 99.0)) < 4.5
     ) or (
-        (inter.get("visual_anomaly_post") or {}).get("kind") in {"dead_black_void", "dead_white_void"}
+        post_vis in {"dead_black_void", "dead_white_void"}
         and ret_vis in {"dead_black_void", "dead_white_void"}
     ):
         res["verdict"] = "FAIL_BLANK"
         res["why"] = (
             f"blank/dead-void content area (first_std={fd_s.get('stddev')}, "
             f"post_std={inter.get('post_content_stddev')}, bg_fg_std={ret_s.get('content_stddev')}, "
-            f"post_vis={(inter.get('visual_anomaly_post') or {}).get('kind', '')})"
+            f"post_vis={post_vis})"
         )
     elif exited_launcher and not ret_ok:
         res["verdict"] = "FAIL_EXITED"
         res["why"] = f"exited to launcher ({fg_final}) and failed BG/FG return"
-    elif not ret_ok or not ret_same_pid or not same_pid_interact:
+    elif not ret_ok or not ret_same_pid or not same_pid_interact or post_vis == "blurred_wallpaper":
         res["verdict"] = "DEGRADED"
         res["why"] = (
-            f"lifecycle continuity issue (ret_ok={ret_ok}, ret_vis={ret_vis or 'none'}, "
-            f"ret_same_pid={ret_same_pid}, interact_same_pid={same_pid_interact}, exited={exited_launcher})"
+            f"lifecycle continuity issue (ret_ok={ret_ok}, post_vis={post_vis or 'none'}, "
+            f"ret_vis={ret_vis or 'none'}, ret_same_pid={ret_same_pid}, "
+            f"interact_same_pid={same_pid_interact}, exited={exited_launcher})"
         )
     elif av_ok and transitions >= 1:
         res["verdict"] = "PASS_L4_FULL_AV"
@@ -799,12 +830,19 @@ def run_hk_app_e2e(
     elif is_login_gated and (transitions >= 1 or external_handoff):
         res["verdict"] = "PASS_L4_LOGIN_GATED"
         res["why"] = f"login/auth-gated UI verified (transitions={transitions}, handoff={external_handoff}, std={fd_s.get('stddev')}) + BG/FG same_pid=True"
-    elif transitions >= 1 or external_handoff:
+    elif (transitions >= 1 and visual_interactive) or external_handoff:
         res["verdict"] = "PASS_L4_INTERACTIVE"
         res["why"] = f"interactive E2E verified (transitions={transitions}, scroll={inter.get('diff_scroll')}, tap1={inter.get('tap1', {}).get('rms_diff')}, tap2={inter.get('tap2', {}).get('rms_diff')}) + BG/FG same_pid=True"
     elif is_login_gated:
         res["verdict"] = "PASS_L4_LOGIN_GATED"
         res["why"] = f"clean auth gate rendered (std={fd_s.get('stddev')}, vt={fd_s.get('vt_count')}) + BG/FG same_pid=True"
+    elif transitions >= 1 and not visual_interactive:
+        res["verdict"] = "DEGRADED"
+        res["why"] = (
+            f"zero visual response across scroll+2 taps (scroll={inter.get('diff_scroll')}, "
+            f"tap1={inter.get('tap1', {}).get('rms_diff')}, tap2={inter.get('tap2', {}).get('rms_diff')}); "
+            f"possible stuck splash/loader"
+        )
     else:
         res["verdict"] = "DEGRADED"
         res["why"] = f"rendered (std={fd_s.get('stddev')}) but 0 UI state transitions across scroll+2 taps"

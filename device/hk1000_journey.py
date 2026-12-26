@@ -314,8 +314,9 @@ class OhDevice:
         return views
 
     def home(self) -> None:
-        cx = self.width // 2
-        self.shell(f"uinput -T -m {cx} {self.height - 12} {cx} {int(self.height * 0.55)} 300 >/dev/null 2>&1", timeout=10)
+        # OHOS KEYCODE_HOME (1) works identically in both portrait and landscape;
+        # portrait bottom-edge swipe coordinates (y=2388) fall off-screen in 2400x1080 landscape.
+        self.shell("uinput -K -d 1 -u 1 >/dev/null 2>&1", timeout=10)
 
     def scroll_up(self) -> None:
         cx = self.width // 2

@@ -191,6 +191,46 @@ class TestHkTop100Runner(unittest.TestCase):
             "com.example.app.EntryActivity",
         )
 
+    def test_r5j_home_keycode_rasp_policy_and_stuck_splash_oracle(self) -> None:
+        import hk1000_journey as hk
+
+        # 1. dev.home() uses OHOS KEYCODE_HOME (1), never portrait-only swipe coords
+        cmds: list[str] = []
+        dev = hk.OhDevice.__new__(hk.OhDevice)
+        dev.width = 1080
+        dev.height = 2400
+        dev.shell = lambda cmd, timeout=10: cmds.append(cmd) or ""
+        dev.home()
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("uinput -K -d 1 -u 1", cmds[0])
+        self.assertNotIn("uinput -T", cmds[0])
+
+        # 2. PayPal RASP anti-root + missing OBB + game force-update walls
+        for msg in (
+            "com.paypal.android.p2pmobile.RootDetectionSecurityException: Security policy violation: s=root",
+            "Download failed because the resources could not be found",
+            "We have released a major new update! Update needed!",
+            "Version outdated. Please update to continue playing.",
+            "The new version is now available on Google Play.",
+        ):
+            self.assertIsNotNone(runner.POLICY_BLOCK_RE.search(msg), f"unmatched r5j policy wall: {msg}")
+        self.assertIsNotNone(
+            runner.RASP_POLICY_CRASH_RE.search("Caused by: RootDetectionSecurityException: Security policy violation: s=root")
+        )
+        self.assertIsNone(runner.RASP_POLICY_CRASH_RE.search("java.lang.NullPointerException: boom"))
+
+        # 3. Stuck splash/loader (scroll=0, tap1=0, tap2=0) rejected by has_visual_interaction
+        self.assertFalse(runner.has_visual_interaction({
+            "diff_scroll": 0.0,
+            "tap1": {"rms_diff": 0.0},
+            "tap2": {"rms_diff": 0.4},
+        }))
+        self.assertTrue(runner.has_visual_interaction({
+            "diff_scroll": 0.0,
+            "tap1": {"rms_diff": 4.2},
+            "tap2": {"rms_diff": 0.0},
+        }))
+
 
 if __name__ == "__main__":
     unittest.main()
