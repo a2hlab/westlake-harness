@@ -374,12 +374,20 @@ def detect_visual_anomaly(
         return {"anomalous": True, "kind": "missing_file", "content_stddev": 0.0}
     try:
         with Image.open(img_path) as im:
-            rgb = np.asarray(im.convert("RGB").resize((180, 400)), dtype=np.float32)
+            rgb_im = im.convert("RGB")
+            w, h = rgb_im.size
+            if w > h:
+                # Preserve landscape aspect ratio so horizontal edges are not compressed 13x
+                rgb = np.asarray(rgb_im.resize((400, 180)), dtype=np.float32)
+                # Exclude top status bar (~5.5%) and bottom gesture bar (~7.5%)
+                body = rgb[10:166, :, :]
+            else:
+                rgb = np.asarray(rgb_im.resize((180, 400)), dtype=np.float32)
+                # Exclude top status bar (~5.5%) and bottom gesture bar (~4.5%)
+                body = rgb[22:382, :, :]
     except Exception as exc:
         return {"anomalous": True, "kind": f"open_error:{exc}", "content_stddev": 0.0}
 
-    # Exclude top status bar (~5.5%) and bottom gesture bar (~4.5%)
-    body = rgb[22:382, :, :]
     content_std = round(float(body.std()), 2)
     gray = 0.299 * body[:, :, 0] + 0.587 * body[:, :, 1] + 0.114 * body[:, :, 2]
     body_edge = round(_edge_energy(gray), 2)

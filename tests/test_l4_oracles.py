@@ -285,6 +285,29 @@ Playback Streams
         check(v_wp == "FAIL_VISUAL_ANOMALY",
               f"verdict fails closed on blurred_wallpaper -> {v_wp}")
 
+        # 33-34: Landscape (2400x1080) blurred SceneBoard wallpaper vs landscape sharp UI
+        lh, lw = 360, 800
+        lyy, lxx = np.mgrid[0:lh, 0:lw].astype(np.float32)
+        lwp = np.stack([
+            72.0 + 34.0 * np.sin(lyy / 110.0) + 20.0 * np.cos(lxx / 180.0),
+            118.0 + 30.0 * np.sin(lyy / 100.0) + 24.0 * np.cos(lxx / 160.0),
+            174.0 + 38.0 * np.sin(lyy / 95.0) + 22.0 * np.cos(lxx / 150.0),
+        ], axis=-1)
+        lwp_p = _save_arr(tmp / "landscape_blurred_wallpaper.jpeg", lwp)
+        va_lwp = o.detect_visual_anomaly(lwp_p)
+        check(va_lwp["anomalous"] is True and va_lwp["kind"] == "blurred_wallpaper",
+              f"landscape blurred SceneBoard wallpaper detected ({va_lwp})")
+
+        lim = Image.new("RGB", (800, 360), (28, 36, 48))
+        ld = ImageDraw.Draw(lim)
+        for x in range(40, 740, 120):
+            ld.rectangle([x, 50, x + 90, 290], fill=(220, 170, 50), outline=(10, 10, 10), width=3)
+            ld.text((x + 12, 140), f"LVL {x}", fill=(20, 20, 20))
+        lui_p = tmp / "landscape_ui.jpeg"
+        lim.save(lui_p, quality=92)
+        va_lui = o.detect_visual_anomaly(lui_p)
+        check(va_lui["anomalous"] is False, f"sharp landscape game UI passes visual anomaly check ({va_lui})")
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
 
