@@ -256,14 +256,16 @@ class OhDevice:
         return ""
 
     def pid_of(self, pkg: str) -> int | None:
-        out = self.shell(f"ps -ef | grep '{pkg}' | grep -v grep", timeout=10)
-        # Prefer exact process name == pkg (main process) over sub-processes (:push, :remote)
+        # OHOS `ps -ef` can truncate ultra-long (>64-char) package names in the CMD column.
+        needle = pkg[:48] if len(pkg) > 48 else pkg
+        out = self.shell(f"ps -ef | grep '{needle}' | grep -v grep", timeout=10)
+        # Prefer exact process name == pkg (or truncated prefix of pkg) over sub-processes (:push, :remote)
         fallback = None
         for ln in out.splitlines():
             parts = ln.split()
             if len(parts) >= 2 and parts[1].isdigit():
                 proc = parts[-1]
-                if proc == pkg:
+                if proc == pkg or (len(pkg) > 48 and len(proc) >= 48 and pkg.startswith(proc)):
                     return int(parts[1])
                 if proc.startswith(pkg + ":") and fallback is None:
                     fallback = int(parts[1])
