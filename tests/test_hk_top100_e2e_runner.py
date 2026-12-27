@@ -231,6 +231,86 @@ class TestHkTop100Runner(unittest.TestCase):
             "tap2": {"rms_diff": 0.0},
         }))
 
+    def test_r5k_zygote_gms_d2_preflight_and_update_walls(self) -> None:
+        class FakeDev:
+            def __init__(self, pidof_out: str, stat_out: str) -> None:
+                self.pidof_out = pidof_out
+                self.stat_out = stat_out
+                self.cmds: list[str] = []
+
+            def shell(self, cmd: str, timeout: int = 10) -> str:
+                self.cmds.append(cmd)
+                return self.pidof_out if cmd.strip() == "pidof zygote" else self.stat_out
+
+        # Matching bound inode + size + gms_d2=true (including transient fork child PID) -> PASS
+        dev_ok = FakeDev("22983 17457\n", "670 133849\n670 133849\nPROP=true\n")
+        ok, detail = runner.check_zygote_gms_d2_ready(dev_ok)
+        self.assertTrue(ok, detail)
+        self.assertIn("17457", detail)
+        self.assertIn("/proc/17457/exe", dev_ok.cmds[1])
+
+        # Post-reboot stale zygote (stock 133729B vs bound 133849B) -> FAIL FAST!
+        ok_stale, detail_stale = runner.check_zygote_gms_d2_ready(
+            FakeDev("585\n", "123 133729\n670 133849\nPROP=true\n")
+        )
+        self.assertFalse(ok_stale)
+        self.assertIn("stale zygote", detail_stale)
+
+        # Missing gms_d2 prop -> FAIL FAST!
+        ok_prop, detail_prop = runner.check_zygote_gms_d2_ready(
+            FakeDev("8344\n", "670 133849\n670 133849\nPROP=false\n")
+        )
+        self.assertFalse(ok_prop)
+        self.assertIn("gms_d2", detail_prop)
+
+        # Top 401-600 force-update walls matched cleanly
+        for msg in (
+            "Version update found. Please download the latest version.",
+            "NEW VERSION UPDATE: A new update is now available!",
+            "New update available! Go to Store.",
+            "UPGRADE ALERT: This version is no longer supported.",
+            "A new version of the game is available!",
+            "Please update the game to continue playing.",
+            "Please update to the latest version to continue.",
+            "Update the app to continue using our service.",
+        ):
+            self.assertIsNotNone(runner.POLICY_BLOCK_RE.search(msg), f"unmatched r5k update wall: {msg}")
+
+    def test_r5k_sceneboard_snapshot_recovery(self) -> None:
+        class SnapDev:
+            def __init__(self, responses: list[str]) -> None:
+                self.responses = list(responses)
+                self.cmds: list[str] = []
+
+            def shell(self, cmd: str, timeout: int = 10) -> str:
+                self.cmds.append(cmd)
+                if "snapshot_display" in cmd:
+                    return self.responses.pop(0) if self.responses else "SNAP_FAIL\n"
+                if cmd.strip() == "pidof com.ohos.sceneboard":
+                    return "16764\n"
+                return ""
+
+        # 1. Healthy display -> immediate SNAP_OK without touching sceneboard
+        d_ok = SnapDev(["SNAP_OK\n"])
+        ok, detail = runner.ensure_display_snapshot_ready(d_ok, sleep_fn=lambda _: None)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "snapshot_ok")
+        self.assertEqual(len(d_ok.cmds), 1)
+
+        # 2. Corrupted RSLogicalDisplayNode -> kill sceneboard + unlock -> SNAP_OK
+        d_rec = SnapDev(["SNAP_FAIL\n", "SNAP_OK\n"])
+        ok_r, detail_r = runner.ensure_display_snapshot_ready(d_rec, sleep_fn=lambda _: None)
+        self.assertTrue(ok_r, detail_r)
+        self.assertIn("recovered_after_1", detail_r)
+        self.assertTrue(any("kill -9 16764" in c for c in d_rec.cmds))
+        self.assertTrue(any("uinput -T -m 540 2000 540 500 200" in c for c in d_rec.cmds))
+
+        # 3. Persistent failure -> fails closed after max_recoveries
+        d_fail = SnapDev(["SNAP_FAIL\n", "SNAP_FAIL\n", "SNAP_FAIL\n"])
+        ok_f, detail_f = runner.ensure_display_snapshot_ready(d_fail, max_recoveries=2, sleep_fn=lambda _: None)
+        self.assertFalse(ok_f)
+        self.assertIn("after 2", detail_f)
+
 
 if __name__ == "__main__":
     unittest.main()
