@@ -422,6 +422,79 @@ def detect_visual_anomaly(
     }
 
 
+def detect_periodic_stipple(
+    img_path: Path,
+    min_col_psr: float = 115.0,
+    min_tiles: int = 32,
+    min_pixels: int = 3000,
+) -> dict[str, Any]:
+    """Detect periodic GPU tiling / Mesa-Adreno stipple (isolated dark dashes repeating at fixed stride).
+
+    Distinguishes periodic GPU cache-line stipple (e.g. 16px/32px horizontal stride across
+    >50% of 8x8 tiles) from dense arbitrary natural text using 1D FFT peak-to-median
+    spectral concentration ratio (PSR) on locally isolated dark-spike projections.
+    """
+    if not img_path.exists():
+        return {"stippled": False, "reason": "missing_file"}
+    try:
+        with Image.open(img_path) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
+    except Exception as exc:
+        return {"stippled": False, "reason": f"open_error:{exc}"}
+
+    h, w, _ = rgb.shape
+    if h < 64 or w < 64:
+        return {"stippled": False, "reason": "too_small"}
+
+    body = rgb[int(h * 0.06) : int(h * 0.94), int(w * 0.03) : int(w * 0.97), :]
+    gray = 0.299 * body[:, :, 0] + 0.587 * body[:, :, 1] + 0.114 * body[:, :, 2]
+
+    # Isolated 1-3px dark spot surrounded by brighter, locally smooth pixels above/below and left/right
+    c = gray[3:-3, 8:-8]
+    u, d = gray[0:-6, 8:-8], gray[6:, 8:-8]
+    l, r = gray[3:-3, 0:-16], gray[3:-3, 16:]
+    iso = (
+        ((np.minimum(u, d) - c) >= 22.0)
+        & (np.abs(u - d) <= 16.0)
+        & ((np.minimum(l, r) - c) >= 18.0)
+        & (np.abs(l - r) <= 22.0)
+    )
+    px = int(iso.sum())
+    if px < 60:
+        return {"stippled": False, "px": px, "tiles": 0, "col_psr": 0.0, "col_period_px": 0}
+
+    gh, gw = iso.shape
+    th, tw = max(1, gh // 8), max(1, gw // 8)
+    tiles = sum(
+        1
+        for rr in range(8)
+        for cc in range(8)
+        if int(iso[rr * th : (rr + 1) * th, cc * tw : (cc + 1) * tw].sum()) >= 5
+    )
+
+    col_proj = iso.sum(axis=0).astype(np.float64)
+    sig = col_proj - col_proj.mean()
+    spec = np.abs(np.fft.rfft(sig)) ** 2
+    freqs = np.fft.rfftfreq(len(sig))
+    mask = (freqs >= 1.0 / 160.0) & (freqs <= 1.0 / 10.0)
+    if not mask.any():
+        return {"stippled": False, "px": px, "tiles": tiles, "col_psr": 0.0, "col_period_px": 0}
+
+    sub = spec[mask]
+    med = float(np.median(sub)) + 1e-9
+    idx = int(np.argmax(sub))
+    col_psr = round(float(sub[idx]) / med, 1)
+    col_period = int(round(1.0 / freqs[mask][idx]))
+    stippled = bool(col_psr >= min_col_psr and tiles >= min_tiles and px >= min_pixels)
+    return {
+        "stippled": stippled,
+        "px": px,
+        "tiles": tiles,
+        "col_psr": col_psr,
+        "col_period_px": col_period,
+    }
+
+
 def evaluate_journey_verdict(
     *,
     pkg: str,

@@ -42,6 +42,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hk1000_journey as hk  # noqa: E402
 import l4_functional_journeys as l4j  # noqa: E402
+import l4_ocr  # noqa: E402
 import l4_oracles as oracles  # noqa: E402
 
 CORPUS_DIR = Path("/home/dspfac/a2hlab/source-closure/inputs/corpus-hk")
@@ -182,12 +183,16 @@ def ensure_display_snapshot_ready(
 
 
 def has_visual_interaction(inter: dict[str, Any], min_rms: float = 1.5) -> bool:
-    """Return True when at least one of scroll/tap1/tap2 produced a visible frame delta."""
+    """Return True when scroll/tap1/tap2 produced a visible frame delta above idle drift."""
     diffs = [
         float(inter.get("diff_scroll") or 0.0),
         float((inter.get("tap1") or {}).get("rms_diff") or 0.0),
         float((inter.get("tap2") or {}).get("rms_diff") or 0.0),
     ]
+    idle_drift = float(inter.get("idle_drift_rms") or 0.0)
+    vt_changed = bool(inter.get("vt_changed"))
+    if idle_drift >= 3.0 and not vt_changed:
+        return max(diffs) >= max(min_rms, idle_drift * 1.35)
     return max(diffs) >= min_rms
 
 EXIT_TAP_RE = re.compile(
@@ -500,6 +505,8 @@ def run_hk_app_e2e(
     out_root: Path,
     *,
     auto_install: bool = True,
+    use_ocr: bool = True,
+    ocr_url: str = "",
 ) -> dict[str, Any]:
     rank = int(row["rank"])
     pkg = row["appId"].strip()
@@ -662,16 +669,23 @@ def run_hk_app_e2e(
                 std2 = content_stddev(shot2)
                 diff_consent = l4j.region_rms_diff(shot1, shot2) or 0.0
                 vt2 = hk.extract_vt_texts(cur_views, 25)
+                # Idle-drift baseline (1.6s no-input check to distinguish self-animating loaders/progress bars)
+                time.sleep(1.6)
+                shot2b = app_dir / "02b_idle.jpeg"
+                dev.screenshot(shot2b)
+                idle_drift_rms = l4j.region_rms_diff(shot2, shot2b) or 0.0
                 res["steps"]["consent"] = {
                     "dismissed": dismissed,
                     "stddev": std2,
                     "rms_diff": diff_consent,
+                    "idle_drift_rms": idle_drift_rms,
                     "vt_texts": vt2[:12],
                 }
 
                 # 4. Multi-step L4 interaction
                 used_xy: list[tuple[int, int]] = []
                 transitions = 0
+                vt_changed = False
                 if diff_consent >= 3.0:
                     transitions += 1
 
@@ -681,12 +695,14 @@ def run_hk_app_e2e(
                 dev.allow_oh_permission_dialogs(max_dialogs=1)
                 shot3 = app_dir / "03_after_scroll.jpeg"
                 dev.screenshot(shot3)
-                diff_scroll = l4j.region_rms_diff(shot2, shot3) or 0.0
+                diff_scroll = l4j.region_rms_diff(shot2b if shot2b.exists() else shot2, shot3) or 0.0
                 fg_s, aid_s = dev.foreground_info()
                 if fg_s == pkg and aid_s:
                     aid = aid_s
                 views3 = dev.dump_view_tree(aid) if fg_s == pkg else []
                 vt3 = hk.extract_vt_texts(views3, 25)
+                if fg_s == pkg and set(vt3) != set(vt2):
+                    vt_changed = True
                 if fg_s == pkg and (diff_scroll >= 3.0 or set(vt3) != set(vt2)):
                     transitions += 1
 
@@ -716,6 +732,8 @@ def run_hk_app_e2e(
                     aid = aid_t1
                 views4 = dev.dump_view_tree(aid) if fg_t1 == pkg else []
                 vt4 = hk.extract_vt_texts(views4, 25)
+                if fg_t1 == pkg and set(vt4) != set(vt3):
+                    vt_changed = True
                 if fg_t1 == pkg and (diff_tap1 >= 3.0 or set(vt4) != set(vt3)):
                     transitions += 1
 
@@ -744,6 +762,8 @@ def run_hk_app_e2e(
                         aid = aid_t2
                     views5 = dev.dump_view_tree(aid) if fg_t2 == pkg else []
                     vt5 = hk.extract_vt_texts(views5, 25)
+                    if fg_t2 == pkg and set(vt5) != set(vt4):
+                        vt_changed = True
                     if fg_t2 == pkg and (diff_tap2 >= 3.0 or set(vt5) != set(vt4)):
                         transitions += 1
 
@@ -776,6 +796,8 @@ def run_hk_app_e2e(
                 clip_post = vis_post.get("clip") or oracles.detect_window_clip(post_shot)
                 res["steps"]["interact"] = {
                     "transitions": transitions,
+                    "idle_drift_rms": idle_drift_rms,
+                    "vt_changed": vt_changed,
                     "diff_scroll": diff_scroll,
                     "tap1": {"xy": [tx1, ty1], "src": tap1_src, "rms_diff": diff_tap1, "fg": fg_t1},
                     "tap2": {"src": tap2_src, "rms_diff": diff_tap2, "fg": fg_t2},
@@ -942,6 +964,36 @@ def run_hk_app_e2e(
         res["verdict"] = "DEGRADED"
         res["why"] = f"rendered (std={fd_s.get('stddev')}) but 0 UI state transitions across scroll+2 taps"
 
+    # 7b. GPU/Remote PaddleOCR fail-closed refinement on PASS_L4_* candidates + periodic stipple telemetry
+    shot6_p = app_dir / "06_bg_fg.jpeg"
+    shot5_p = app_dir / "05_interact2.jpeg"
+    if not shot5_p.exists():
+        shot5_p = app_dir / "04_interact1.jpeg"
+    if shot6_p.exists():
+        res["visual_quality"] = {"stipple": oracles.detect_periodic_stipple(shot6_p)}
+    if use_ocr and str(res.get("verdict", "")).startswith("PASS_L4_"):
+        ocr5_txt, ocr5_be = l4_ocr.extract_ocr_text(shot5_p, ocr_url=ocr_url)
+        ocr6_txt, ocr6_be = l4_ocr.extract_ocr_text(shot6_p, ocr_url=ocr_url)
+        res["ocr_audit"] = {
+            "backend": ocr6_be or ocr5_be,
+            "post_text": ocr5_txt[:350],
+            "bg_fg_text": ocr6_txt[:350],
+        }
+        ov_verdict, ov_reason = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict=res["verdict"],
+            ocr_post=ocr5_txt,
+            ocr_bg_fg=ocr6_txt,
+            inter=inter,
+            transitions=transitions,
+            vt_count=int(fd_s.get("vt_count") or 0),
+            external_handoff=external_handoff,
+        )
+        if ov_verdict:
+            res["ocr_audit"]["raw_verdict_before_ocr"] = res["verdict"]
+            res["ocr_audit"]["downgrade_reason"] = ov_reason
+            res["verdict"] = ov_verdict
+            res["why"] = f"{ov_reason} (raw={res['ocr_audit']['raw_verdict_before_ocr']})"
+
     # Choose best hero screenshot for contact sheet (highest content richness among captured frames)
     best_cand: Path | None = None
     best_std = -1.0
@@ -1055,6 +1107,8 @@ def main() -> int:
     ap.add_argument("--no-install", action="store_true")
     ap.add_argument("--resume", action="store_true", help="Skip packages already PASS_L4_* in out/hk_top100_scorecard.json")
     ap.add_argument("--keep-gms", action="store_true", help="Ensure com.google.android.gms stays alive before wave")
+    ap.add_argument("--ocr-url", default="", help="Optional remote PaddleOCR HTTP JSON endpoint (default: WESTLAKE_OCR_URL)")
+    ap.add_argument("--no-ocr", action="store_true", help="Disable OCR verdict refinement gate")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -1136,7 +1190,16 @@ def main() -> int:
         wait_system_ready()
         ensure_gms_alive()
         print(f"[{idx}/{len(rows)}] #{r['rank']} {r['title']} ({pkg}) ...", flush=True)
-        res = run_hk_app_e2e(dev, r, dl_meta, args.dl_dir, args.out, auto_install=not args.no_install)
+        res = run_hk_app_e2e(
+            dev,
+            r,
+            dl_meta,
+            args.dl_dir,
+            args.out,
+            auto_install=not args.no_install,
+            use_ocr=not args.no_ocr,
+            ocr_url=args.ocr_url,
+        )
         existing_by_pkg[pkg] = res
         ordered = sorted(existing_by_pkg.values(), key=lambda x: x["rank"])
         n_pass = sum(1 for x in ordered if str(x.get("verdict", "")).startswith("PASS_L4_"))

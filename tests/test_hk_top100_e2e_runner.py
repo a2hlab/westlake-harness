@@ -311,6 +311,120 @@ class TestHkTop100Runner(unittest.TestCase):
         self.assertFalse(ok_f)
         self.assertIn("after 2", detail_f)
 
+    def test_phase_a_ocr_verdict_gate_and_idle_drift(self) -> None:
+        import l4_ocr
+
+        # 1. GLES forced update walls -> BLOCKED_POLICY
+        for txt in (
+            "UPGRADE ALERT | This version is no longer supported. Unlock the latest features by updating your game",
+            "News | New Update Available! | A new version of the game is available!",
+            "Please update the game to continue-playing. | UPDATE NOW",
+            "Download | Let's go to the store to start the download.",
+            "Tip | Version update found. Press the button below to download the latest version.",
+            "OB56 | PATCH NOTES | UPDATE",
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=txt,
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 12.0, "tap1": {"rms_diff": 8.0}, "tap2": {"rms_diff": 14.0}},
+                transitions=3,
+                vt_count=0,
+            )
+            self.assertEqual(v, "BLOCKED_POLICY", f"missed policy wall: {txt} -> {v} ({why})")
+
+        # 2. Active resource downloaders & stuck ad loaders -> DEGRADED
+        for txt5, txt6 in (
+            ("正在下载資源(759.13KB/11.42MB)", "正在下载資源(1.39MB/11.42MB)"),
+            ("正在檢查資源", "正在檢查資源"),
+            ("Downloading resources... 9.66% (101.34M/1.02G)", "Downloading resources... 12%"),
+            ("FAST | 62%", "FAST | 96%"),
+            ("Quick File Share | This action may contain ads, please wait..", "Quick File Share | This action may contain ads, please wait.."),
+        ):
+            v, _ = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=txt5,
+                ocr_bg_fg=txt6,
+                inter={"diff_scroll": 6.4, "tap1": {"rms_diff": 6.5}, "tap2": {"rms_diff": 5.8}},
+                transitions=4,
+                vt_count=1,
+            )
+            self.assertEqual(v, "DEGRADED", f"missed loader: {txt5}")
+
+        # 3. Splash -> paywall / consent wall with tap2=0 -> DEGRADED
+        v_pw, _ = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="START LIKE A PRO | Unlock All Features | PREMIUM | BASIC | START FREE TRIAL",
+            ocr_bg_fg="START LIKE A PRO | Unlock All Features | PREMIUM | BASIC | START FREE TRIAL",
+            inter={"diff_scroll": 1.1, "tap1": {"rms_diff": 180.0}, "tap2": {"rms_diff": 0.0}},
+            transitions=2,
+            vt_count=3,
+        )
+        self.assertEqual(v_pw, "DEGRADED")
+
+        # 4. Ad-only interstitial handoff -> DEGRADED
+        v_ad, _ = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Browser | 百度",
+            ocr_bg_fg="Beauty Camera | Continue to app | Advertisement | For US audiences only",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 68.6}, "tap2": {"rms_diff": 0.0}},
+            transitions=0,
+            vt_count=0,
+            external_handoff=True,
+        )
+        self.assertEqual(v_ad, "DEGRADED")
+
+        # 5. Genuine interactive game & genuine login screen MUST NOT be downgraded
+        v_ok, _ = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Piano Kids | Instruments | Songs | Play | Sounds",
+            ocr_bg_fg="Piano Kids | Instruments | Songs | Play | Sounds",
+            inter={"diff_scroll": 19.8, "tap1": {"rms_diff": 22.9}, "tap2": {"rms_diff": 19.0}},
+            transitions=4,
+            vt_count=0,
+        )
+        self.assertIsNone(v_ok)
+
+        v_login, _ = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_LOGIN_GATED",
+            ocr_post="Hi new friend, welcome to Reddit | Continue with Google | Email",
+            ocr_bg_fg="Hi new friend, welcome to Reddit | Continue with Google | Email",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 40.0}, "tap2": {"rms_diff": 0.0}},
+            transitions=1,
+            vt_count=10,
+        )
+        self.assertIsNone(v_login)
+
+        # 6. Idle-drift baseline rejects self-animating progress bars without stronger response or VT change
+        self.assertFalse(runner.has_visual_interaction({
+            "idle_drift_rms": 6.0,
+            "vt_changed": False,
+            "diff_scroll": 6.2,
+            "tap1": {"rms_diff": 6.5},
+            "tap2": {"rms_diff": 5.8},
+        }))
+        self.assertTrue(runner.has_visual_interaction({
+            "idle_drift_rms": 6.0,
+            "vt_changed": False,
+            "diff_scroll": 6.2,
+            "tap1": {"rms_diff": 42.0},
+            "tap2": {"rms_diff": 5.8},
+        }))
+        self.assertTrue(runner.has_visual_interaction({
+            "idle_drift_rms": 6.0,
+            "vt_changed": True,
+            "diff_scroll": 6.2,
+            "tap1": {"rms_diff": 6.5},
+            "tap2": {"rms_diff": 5.8},
+        }))
+
+        # 7. Long (>64-char) package names truncated by OHOS `ps -ef` still resolve PID cleanly (#513)
+        import hk1000_journey as hk
+        long_pkg = "com.blood.sugar.tracker.glucometer.Diary.test.diabetes.checker.info.glucose.convert.logger.health.fitness.monitor.history"
+        dev_long = hk.OhDevice.__new__(hk.OhDevice)
+        dev_long.shell = lambda cmd, timeout=10: f"20010652 28234 17457 0 07:30 ? 00:00:01 {long_pkg[:80]}\n"
+        self.assertEqual(dev_long.pid_of(long_pkg), 28234)
+
 
 if __name__ == "__main__":
     unittest.main()

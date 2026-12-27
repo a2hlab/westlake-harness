@@ -308,6 +308,26 @@ Playback Streams
         va_lui = o.detect_visual_anomaly(lui_p)
         check(va_lui["anomalous"] is False, f"sharp landscape game UI passes visual anomaly check ({va_lui})")
 
+        # 35-36: Periodic Mesa/Adreno GPU stipple detector (synthetic 16px periodic dashes vs dense clean text)
+        stip = np.full((600, 960, 3), 210.0, dtype=np.float32)
+        for yy in range(40, 560, 16):
+            for xx in range(32, 930, 16):
+                stip[yy : yy + 2, xx : xx + 4, :] = 10.0
+        stip_p = _save_arr(tmp / "gpu_stipple.jpeg", stip)
+        st_hit = o.detect_periodic_stipple(stip_p)
+        check(
+            st_hit["stippled"] is True and st_hit["col_period_px"] in (15, 16, 17),
+            f"periodic 16px GPU stipple detected ({st_hit})",
+        )
+        txt_im = Image.new("RGB", (600, 960), (248, 248, 248))
+        td = ImageDraw.Draw(txt_im)
+        for row in range(60, 880, 26):
+            td.text((28, row), "The quick brown fox jumps over the lazy dog 1234567890", fill=(20, 20, 20))
+        txt_p = tmp / "dense_clean_text.jpeg"
+        txt_im.save(txt_p, quality=92)
+        st_clean = o.detect_periodic_stipple(txt_p)
+        check(st_clean["stippled"] is False, f"dense clean article text not falsely flagged as stipple ({st_clean})")
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
 
