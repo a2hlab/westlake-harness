@@ -85,6 +85,9 @@ POLICY_BLOCK_RE = re.compile(
     r"update your .* app|please update app to latest version|version .* is out of date|"
     r"your version is too old|the new version has been released|the new version is now available|"
     r"released a major new update|update needed!|version outdated|update to continue playing|"
+    r"version update found|new version update|a new update is now available|new update available|"
+    r"upgrade alert|a new version of the game is available|please update the game|"
+    r"please update to the latest version|update the app to continue|please download the latest version|"
     r"liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
     r"有新版本可用|請更新到最新版本|请更新到最新版本)",
@@ -95,6 +98,87 @@ RASP_POLICY_CRASH_RE = re.compile(
     r"(RootDetectionSecurityException|Security policy violation:\s*s=root)",
     re.I,
 )
+
+
+def check_zygote_gms_d2_ready(dev: l4j.FunctionalDevice) -> tuple[bool, str]:
+    """Verify running zygote matches the bound /system/bin/app_process64 and has gms_d2=true.
+
+    Guards against silent post-reboot drift where overlay files are re-bound on disk
+    while an older pre-overlay zygote process is still alive (running with gms_d2=false).
+    """
+    z_raw = dev.shell("pidof zygote", timeout=10)
+    zpids = [int(tok) for tok in z_raw.split() if tok.isdigit()]
+    if not zpids:
+        return False, "zygote not running"
+    # Parent zygote always has the lowest PID even if a transient fork child briefly shares its name.
+    zpid = min(zpids)
+    raw = dev.shell(
+        f"stat -L -c '%i %s' /proc/{zpid}/exe /system/bin/app_process64 2>&1; "
+        "echo PROP=$(cat /data/service/el1/public/zygote/props/persist.oh.adapter.gms_d2 2>/dev/null)",
+        timeout=10,
+    )
+    prop = ""
+    stats: list[tuple[str, str]] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("PROP="):
+            prop = s[5:].strip().lower()
+        else:
+            parts = s.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                stats.append((parts[0], parts[1]))
+    if prop != "true":
+        return False, f"persist.oh.adapter.gms_d2 prop={prop!r} (expected 'true')"
+    if len(stats) < 2:
+        return False, f"unable to stat zygote exe vs /system/bin/app_process64 (zpid={zpid})"
+    if stats[0] != stats[1]:
+        return (
+            False,
+            f"stale zygote pid={zpid} exe={stats[0][0]}/{stats[0][1]}B != "
+            f"bound /system/bin/app_process64={stats[1][0]}/{stats[1][1]}B (restart zygote!)",
+        )
+    return True, f"zpid={zpid} inode={stats[0][0]} size={stats[0][1]}B gms_d2=true"
+
+
+def ensure_display_snapshot_ready(
+    dev: l4j.FunctionalDevice,
+    max_recoveries: int = 2,
+    sleep_fn: Any = time.sleep,
+) -> tuple[bool, str]:
+    """Verify OHOS RenderService snapshot_display works and screen is awake.
+
+    After mid-wave com.ohos.sceneboard crashes/restarts under heavy bundle churn,
+    OHOS RenderService can leave RSLogicalDisplayNode contentRect uninitialized
+    (GetRowDataSizeByPixelFormat rowDataSize overflowed), causing every subsequent
+    snapshot_display call to fail (missing_file). Restarting com.ohos.sceneboard
+    and waking/unlocking the display cleanly re-initializes the logical display node.
+    """
+    probe_cmd = (
+        "power-shell wakeup >/dev/null 2>&1; "
+        "power-shell timeout -o 86400000 >/dev/null 2>&1; "
+        "rm -f /data/local/tmp/wl_snap_probe.jpeg; "
+        "snapshot_display -f /data/local/tmp/wl_snap_probe.jpeg >/dev/null 2>&1 && "
+        "rm -f /data/local/tmp/wl_snap_probe.jpeg && echo SNAP_OK || echo SNAP_FAIL"
+    )
+    for attempt in range(max_recoveries + 1):
+        out = dev.shell(probe_cmd, timeout=15)
+        if "SNAP_OK" in out:
+            return True, "snapshot_ok" if attempt == 0 else f"recovered_after_{attempt}_sceneboard_restart"
+        if attempt >= max_recoveries:
+            break
+        scb_raw = dev.shell("pidof com.ohos.sceneboard", timeout=10)
+        scb_pids = [tok for tok in scb_raw.split() if tok.isdigit()]
+        if scb_pids:
+            dev.shell(f"kill -9 {' '.join(scb_pids)} >/dev/null 2>&1", timeout=10)
+        sleep_fn(5.0)
+        dev.shell(
+            "power-shell wakeup >/dev/null 2>&1; "
+            "power-shell timeout -o 86400000 >/dev/null 2>&1; "
+            "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1",
+            timeout=15,
+        )
+        sleep_fn(1.5)
+    return False, f"snapshot_display failed after {max_recoveries} sceneboard recovery attempts"
 
 
 def has_visual_interaction(inter: dict[str, Any], min_rms: float = 1.5) -> bool:
@@ -482,6 +566,17 @@ def run_hk_app_e2e(
         # 2. Cold launch + permission auto-grant + wait for non-blank first render
         t0 = time.monotonic()
         start_out = dev.shell(f"aa start -b '{pkg}' -a '{ability}' 2>&1", timeout=15)
+        if ("10106102" in start_out) or ("10108101" in start_out):
+            # Screen locked or transient com.ohos.sceneboard restart: wake/unlock & retry launch once.
+            dev.shell(
+                "power-shell wakeup >/dev/null 2>&1; "
+                "power-shell timeout -o 86400000 >/dev/null 2>&1; "
+                "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1",
+                timeout=15,
+            )
+            time.sleep(2.5)
+            ensure_display_snapshot_ready(dev, max_recoveries=1)
+            start_out = dev.shell(f"aa start -b '{pkg}' -a '{ability}' 2>&1", timeout=15)
         in_front = False
         for _ in range(14):
             time.sleep(1.2)
@@ -999,6 +1094,11 @@ def main() -> int:
             if len(pids) >= 2:
                 if attempt > 0:
                     time.sleep(3.0)
+                snap_ok, snap_detail = ensure_display_snapshot_ready(dev)
+                if not snap_ok:
+                    print(f"  [health] WARNING: {snap_detail}", flush=True)
+                elif snap_detail != "snapshot_ok":
+                    print(f"  [health] display snapshot healed: {snap_detail}", flush=True)
                 return
             print(f"  [health] waiting for foundation/render_service recovery (attempt {attempt + 1})...", flush=True)
             time.sleep(2.0)
@@ -1006,6 +1106,9 @@ def main() -> int:
     def ensure_gms_alive() -> None:
         if not args.keep_gms:
             return
+        z_ok, z_detail = check_zygote_gms_d2_ready(dev)
+        if not z_ok:
+            raise RuntimeError(f"GMS D2 preflight failed before wave: {z_detail}")
         if dev.pid_of("com.google.android.gms"):
             return
         dev.shell(
