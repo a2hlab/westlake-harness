@@ -41,9 +41,12 @@ def normalize_nospace(text: str) -> str:
 # 1. Forced update / store redirect / licensing / geo-block dialogs rendered in GLES textures
 OCR_POLICY_WALL_RE = re.compile(
     r"(anewupdateisnowavailable|newupdateavailable|newversionupdate|versionupdatefound|"
-    r"anewversionofthegame|anewversionofthisapp|thisversionisnolongersupported|"
+    r"anewversionofthegame|anewversionofthisapp|anewversionof[a-z0-9]{1,32}isavailable|"
+    r"thisversionisnolongersupported|"
     r"pleaseupdatetocontinue|pleaseupdatethegame|downloadthelatestversiontoenjoy|"
-    r"gotothestoretostartthedownload|upgradealert|updaterequired|"
+    r"pleaseupdatetothelatestversi[oc]n|tocontinueplayingpleaseupdate|"
+    r"gotothestoretostartthedownload|upgradealert|updatere[qo]uired|"
+    r"needsanupdate|appneedsanupdate|gotoupdate|updatetoplay|"
     r"checkthatgoogleplayisenabled|googleplayisnotenabled|playintegrity|"
     r"notavailableinyourcountry|notavailableinyourregion|unavailableinyourregion|"
     r"patchn[go]tes?.*up[do]ate|up[do]atenow|ob\d{2}.*patchn[go]tes?|"
@@ -56,16 +59,42 @@ OCR_LOADER_RE = re.compile(
     r"(downloadingresources|downloadingupdateresources|正在下载资源|正在下載資源|"
     r"正在下载資源|正在下載资源|正在检查资?源|正在檢查資?源|checkingresources|updatingresources|"
     r"thisactionmaycontains?adspleasewait|loadingadspleasewait|"
-    r"\d+(?:\.\d+)?[kmgt]?b/\d+(?:\.\d+)?[kmgt]?b|"
-    r"\(\d+(?:\.\d+)?[kmgt]?/\d+(?:\.\d+)?[kmgt]?[cgmb]?\))",
+    r"(?:下载|下載)[\u4e00-\u9fffa-z0-9]{0,6}\d{1,2}(?:\.\d+)?%)",
+    re.I,
+)
+
+# 2b. Raw-text byte-ratio loader pattern matched BEFORE stripping '/' and '.' (e.g. '2.8/32.8MB', '101.34M/1.02G')
+OCR_RAW_LOADER_RE = re.compile(
+    r"(?:\b|\()\d+(?:\.\d+)?\s*[kmgt]?i?b?\s*/\s*\d+(?:\.\d+)?\s*[kmgt]i?b\b",
+    re.I,
+)
+
+# 2c. Explicit in-app request/connection failure walls rendered outside ViewTree or post-splash
+OCR_ERROR_WALL_RE = re.compile(
+    r"(failedtoperformarequest|connectionissueonyourside|"
+    r"somethingwentwrong.*tryagain|unabletoconnect.*tryagain|"
+    r"failedtoconnect.*tryagain|connectionfailed.*(?:retry|tryagain)|"
+    r"networkerror.*(?:retry|tryagain)|servererror.*(?:retry|tryagain)|"
+    r"nointernetconnection.*(?:retry|tryagain)|checkyourinternetconnection.*(?:retry|tryagain))",
     re.I,
 )
 
 # 3. Single-step splash -> paywall / consent / age-gate walls (only when no post-wall interaction occurred)
 OCR_SINGLE_STEP_GATE_RE = re.compile(
     r"(startlikeapro.*unlockallfeatures|unlockallfeatures.*startfreetrial|"
+    r"gopremium.*unlockallfeatures|unlockallfeaturesandremoveads.*openlimitedversion|"
+    r"onlyafteragreeingto.*termsofservice|"
+    r"acceptandagreetothetermsofserviceandprivacypolicy.*acceptandcontinue|"
     r"pleasereadandacceptourterms|bychoosingacceptyouconfirm|"
     r"pleaseenteryourbirthmonthandyear|agreetoourtermsandconditionsandprivacypolicy)",
+    re.I,
+)
+
+# 4. Persistent paywall-only screen (both post-interact and BG/FG remain on subscription terms without follow-up tap2)
+OCR_PAYWALL_ONLY_RE = re.compile(
+    r"(getfullaccess.*cancelanytimeautorenewable.*subscriptionterms|"
+    r"cancelanytimeautorenewable.*subscriptionterms.*billed|"
+    r"startfreetrial.*subscriptionisbilledafterthetrialends)",
     re.I,
 )
 
@@ -236,16 +265,25 @@ def evaluate_ocr_verdict_gate(
     if m_pol:
         return "BLOCKED_POLICY", f"ocr policy/update wall: {m_pol.group(0)[:60]}"
 
-    # 2. Active resource downloader / resource check / ad-wait loader
+    # 2. Active resource downloader / resource check / ad-wait loader (normalized + raw byte-ratio)
+    raw_all = f"{ocr_post or ''} | {ocr_bg_fg or ''}"
+    m_raw_load = OCR_RAW_LOADER_RE.search(raw_all)
+    if m_raw_load:
+        return "DEGRADED", f"ocr active loader/resource download: {m_raw_load.group(0)[:60]}"
     m_load = OCR_LOADER_RE.search(ns_all)
     if m_load:
         return "DEGRADED", f"ocr active loader/resource download: {m_load.group(0)[:60]}"
 
     # Detect rising standalone percentage progress bar between post-interact and BG/FG frames
-    p5 = re.findall(r"\b(\d{1,2})%", ocr_post or "")
-    p6 = re.findall(r"\b(\d{1,2})%", ocr_bg_fg or "")
-    if p5 and p6 and int(p6[0]) > int(p5[0]) and len(ns5) <= 30 and len(ns6) <= 30:
+    p5 = re.findall(r"\b(\d{1,2})(?:\.\d+)?%", ocr_post or "")
+    p6 = re.findall(r"\b(\d{1,2})(?:\.\d+)?%", ocr_bg_fg or "")
+    if p5 and p6 and int(p6[0]) > int(p5[0]) and len(ns5) <= 60 and len(ns6) <= 60:
         return "DEGRADED", f"ocr rising download progress: {p5[0]}% -> {p6[0]}%"
+
+    # 2b. Explicit in-app request/connection failure dialog
+    m_err = OCR_ERROR_WALL_RE.search(ns_all)
+    if m_err:
+        return "DEGRADED", f"ocr error/connection failure dialog: {m_err.group(0)[:60]}"
 
     # Remaining heuristics apply strictly to PASS_L4_INTERACTIVE (never downgrade genuine PASS_L4_LOGIN_GATED)
     if raw_verdict != "PASS_L4_INTERACTIVE":
@@ -270,6 +308,13 @@ def evaluate_ocr_verdict_gate(
         return (
             "DEGRADED",
             f"ocr splash-to-paywall/consent gate without follow-up interaction (steps={active_steps}, tap2={t2})",
+        )
+
+    # 4b. Persistent subscription paywall (post and BG/FG remain on Subscription Terms with tap2 static)
+    if t2 < 2.5 and OCR_PAYWALL_ONLY_RE.search(ns5) and OCR_PAYWALL_ONLY_RE.search(ns6):
+        return (
+            "DEGRADED",
+            f"ocr persistent paywall-only screen without app entry (steps={active_steps}, tap2={t2})",
         )
 
     # 5. Pure stretched promo/splash backdrop with zero readable text & zero ViewTree across <=1 step

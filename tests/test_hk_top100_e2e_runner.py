@@ -425,6 +425,93 @@ class TestHkTop100Runner(unittest.TestCase):
         dev_long.shell = lambda cmd, timeout=10: f"20010652 28234 17457 0 07:30 ? 00:00:01 {long_pkg[:80]}\n"
         self.assertEqual(dev_long.pid_of(long_pkg), 28234)
 
+    def test_phase_a_v2_unseen_top700_fp_guards(self) -> None:
+        import l4_ocr
+
+        # 1. Raw byte-ratio loader + decimal rising % (#609 Dreamscape Island)
+        v609, why609 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Dreamscape | Island | Notice | Clear | Cache | Support | 30.0%",
+            ocr_bg_fg="Dreamscape | Island | Notice | Clear | Cache | Support | 下载地L原35%(2.8/32.8MB)",
+            inter={"diff_scroll": 5.67, "tap1": {"rms_diff": 81.55}, "tap2": {"rms_diff": 3.86}},
+            transitions=3,
+            vt_count=1,
+        )
+        self.assertEqual(v609, "DEGRADED", why609)
+
+        # 2. Stipple-distorted UPDATE REOUIRED (#621) & NFL NEEDS AN UPDATE (#688) -> BLOCKED_POLICY
+        for txt in (
+            "UPDATE REOUIRED | A NEW VERSION OF | CASHMAN CASINO IS AVAILABLE! | To continue playing, please update to the latest versicn",
+            "NFL | THE NFL APP | NEEDS AN | UPDATE | Go to update",
+            "UPDATE TO PLAY | Please update now to play!",
+        ):
+            v_pol, why_pol = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post="https://m.example.com/",
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 220.4}, "tap2": {"rms_diff": 0.0}},
+                transitions=0,
+                vt_count=1,
+                external_handoff=True,
+            )
+            self.assertEqual(v_pol, "BLOCKED_POLICY", f"{txt} -> {v_pol} ({why_pol})")
+            self.assertIsNotNone(
+                runner.POLICY_BLOCK_RE.search("THE NFL APP NEEDS AN UPDATE")
+            )
+
+        # 3. Post-splash request/connection failure dialog (#660 Car Play Sync) -> DEGRADED
+        v660, why660 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="",
+            ocr_bg_fg="WARNING | The app failed to perform a request | Try again | Contact support",
+            inter={"diff_scroll": 7.24, "tap1": {"rms_diff": 5.28}, "tap2": {"rms_diff": 5.35}},
+            transitions=3,
+            vt_count=0,
+        )
+        self.assertEqual(v660, "DEGRADED", why660)
+
+        # 4. Persistent paywall-only (#635), GO PREMIUM (#689), and consent-only (#645) -> DEGRADED
+        v635, why635 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Get Full Access | Built on GPT-4 | Cancel Anytime, Auto Renewable | Subscription Terms",
+            ocr_bg_fg="Get Full Access | Built on GPT-4 | Cancel Anytime, Auto Renewable | Subscription Terms",
+            inter={"diff_scroll": 51.62, "tap1": {"rms_diff": 51.5}, "tap2": {"rms_diff": 0.0}},
+            transitions=2,
+            vt_count=6,
+        )
+        self.assertEqual(v635, "DEGRADED", why635)
+
+        v689, why689 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="GO PREMIUM | Unlock All Features and Remove Ads | GET IT NOW | OPEN LIMITED VERSION",
+            ocr_bg_fg="GO PREMIUM | Unlock All Features and Remove Ads | GET IT NOW | OPEN LIMITED VERSION",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 138.37}, "tap2": {"rms_diff": 0.0}},
+            transitions=2,
+            vt_count=4,
+        )
+        self.assertEqual(v689, "DEGRADED", why689)
+
+        v645, why645 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Welcome to Wink | You can start using Wink only after agreeing to: | I accept and agree to the Terms of Service and Privacy Policy. | Accept and continue",
+            ocr_bg_fg="Welcome to Wink | You can start using Wink only after agreeing to: | I accept and agree to the Terms of Service and Privacy Policy. | Accept and continue",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 6.48}},
+            transitions=1,
+            vt_count=5,
+        )
+        self.assertEqual(v645, "DEGRADED", why645)
+
+        # 5. True pass with promo sheet + active tap2 (#622 Moovit) MUST NOT be downgraded
+        v622, why622 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="moovit | Where do you want to go? | SALE 66% OFF | Claim now",
+            ocr_bg_fg="moovit | Where do you want to go? | SALE 66% OFF | Claim now",
+            inter={"diff_scroll": 0.55, "tap1": {"rms_diff": 9.27}, "tap2": {"rms_diff": 9.28}},
+            transitions=4,
+            vt_count=8,
+        )
+        self.assertIsNone(v622, why622)
+
 
 if __name__ == "__main__":
     unittest.main()

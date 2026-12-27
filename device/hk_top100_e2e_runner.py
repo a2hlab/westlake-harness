@@ -89,6 +89,7 @@ POLICY_BLOCK_RE = re.compile(
     r"version update found|new version update|a new update is now available|new update available|"
     r"upgrade alert|a new version of the game is available|please update the game|"
     r"please update to the latest version|update the app to continue|please download the latest version|"
+    r"needs an update|go to update|update to play|"
     r"liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
     r"有新版本可用|請更新到最新版本|请更新到最新版本)",
@@ -669,11 +670,21 @@ def run_hk_app_e2e(
                 std2 = content_stddev(shot2)
                 diff_consent = l4j.region_rms_diff(shot1, shot2) or 0.0
                 vt2 = hk.extract_vt_texts(cur_views, 25)
-                # Idle-drift baseline (1.6s no-input check to distinguish self-animating loaders/progress bars)
+                # Idle-drift baseline (1.6s no-input check to distinguish self-animating loaders/progress bars).
+                # If the first check catches a large one-time splash->home transition (rms>=20), take one
+                # post-settle idle pair (02b_idle -> 02c_idle2) so settled apps aren't penalized by load-in.
                 time.sleep(1.6)
                 shot2b = app_dir / "02b_idle.jpeg"
                 dev.screenshot(shot2b)
                 idle_drift_rms = l4j.region_rms_diff(shot2, shot2b) or 0.0
+                idle_ref_shot = shot2b if shot2b.exists() else shot2
+                if idle_drift_rms >= 20.0:
+                    time.sleep(1.5)
+                    shot2c = app_dir / "02c_idle2.jpeg"
+                    dev.screenshot(shot2c)
+                    if shot2c.exists():
+                        idle_drift_rms = l4j.region_rms_diff(shot2b, shot2c) or 0.0
+                        idle_ref_shot = shot2c
                 res["steps"]["consent"] = {
                     "dismissed": dismissed,
                     "stddev": std2,
@@ -695,7 +706,7 @@ def run_hk_app_e2e(
                 dev.allow_oh_permission_dialogs(max_dialogs=1)
                 shot3 = app_dir / "03_after_scroll.jpeg"
                 dev.screenshot(shot3)
-                diff_scroll = l4j.region_rms_diff(shot2b if shot2b.exists() else shot2, shot3) or 0.0
+                diff_scroll = l4j.region_rms_diff(idle_ref_shot, shot3) or 0.0
                 fg_s, aid_s = dev.foreground_info()
                 if fg_s == pkg and aid_s:
                     aid = aid_s
