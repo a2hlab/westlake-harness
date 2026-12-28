@@ -90,9 +90,11 @@ POLICY_BLOCK_RE = re.compile(
     r"upgrade alert|a new version of the game is available|please update the game|"
     r"please update to the latest version|update the app to continue|please download the latest version|"
     r"needs an update|go to update|update to play|"
+    r"will be shut down on|has been shut down|service has been discontinued|"
     r"liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
-    r"有新版本可用|請更新到最新版本|请更新到最新版本)",
+    r"有新版本可用|請更新到最新版本|请更新到最新版本|"
+    r"새로운 버전의 앱이 있습니다|업데이트 후 이용)",
     re.I,
 )
 

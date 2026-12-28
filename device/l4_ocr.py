@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -34,11 +35,18 @@ _LOCAL_OCR_INIT_TRIED: bool = False
 
 
 def normalize_nospace(text: str) -> str:
-    """Lowercase and strip whitespace/punctuation for OCR spacing-resilient matching."""
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
+    """Lowercase, fold Latin diacritics, and strip whitespace/punctuation for OCR matching."""
+    raw = (text or "").lower()
+    folded = "".join(
+        "".join(c for c in unicodedata.normalize("NFD", ch) if unicodedata.category(c) != "Mn")
+        if "\u00c0" <= ch <= "\u024f"
+        else ch
+        for ch in raw
+    )
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff\uac00-\ud7a3\u3040-\u30ff]+", "", folded)
 
 
-# 1. Forced update / store redirect / licensing / geo-block dialogs rendered in GLES textures
+# 1. Forced update / store redirect / app sunset / licensing / geo-block dialogs rendered in GLES textures
 OCR_POLICY_WALL_RE = re.compile(
     r"(anewupdateisnowavailable|newupdateavailable|newversionupdate|versionupdatefound|"
     r"anewversionofthegame|anewversionofthisapp|anewversionof[a-z0-9]{1,32}isavailable|"
@@ -47,35 +55,63 @@ OCR_POLICY_WALL_RE = re.compile(
     r"pleaseupdatetothelatestversi[oc]n|tocontinueplayingpleaseupdate|"
     r"gotothestoretostartthedownload|upgradealert|updatere[qo]uired|"
     r"needsanupdate|appneedsanupdate|gotoupdate|updatetoplay|"
+    r"willbeshutdownon|hasbeenshutdown|servicewillbeshutdown|servicehasbeendiscontinued|"
+    r"appisnolongeravailable|appwillbediscontinued|"
     r"checkthatgoogleplayisenabled|googleplayisnotenabled|playintegrity|"
     r"notavailableinyourcountry|notavailableinyourregion|unavailableinyourregion|"
     r"patchn[go]tes?.*up[do]ate|up[do]atenow|ob\d{2}.*patchn[go]tes?|"
-    r"版本過舊|版本过旧|需要更新|請更新到最新版本|请更新到最新版本|當前地區不支援|当前地区不支持)",
+    r"版本過舊|版本过旧|需要更新|請更新到最新版本|请更新到最新版本|當前地區不支援|当前地区不支持|"
+    r"새로운버전의앱이있습니다|업데이트후이용|업데이트가필요합니다|최신버전으로업데이트)",
     re.I,
 )
 
-# 2. Active resource downloaders / resource checkers / stuck ad-wait loaders
+# 2. Active resource downloaders / resource checkers / stuck ad-wait or slow-server loaders
 OCR_LOADER_RE = re.compile(
     r"(downloadingresources|downloadingupdateresources|正在下载资源|正在下載資源|"
     r"正在下载資源|正在下載资源|正在检查资?源|正在檢查資?源|checkingresources|updatingresources|"
     r"thisactionmaycontains?adspleasewait|loadingadspleasewait|"
+    r"connectiontakeslongerthanusual|detectingthecurrentserver|"
     r"(?:下载|下載)[\u4e00-\u9fffa-z0-9]{0,6}\d{1,2}(?:\.\d+)?%)",
     re.I,
 )
 
-# 2b. Raw-text byte-ratio loader pattern matched BEFORE stripping '/' and '.' (e.g. '2.8/32.8MB', '101.34M/1.02G')
+# 2b. Raw-text byte-ratio & ad-wait loader pattern matched BEFORE stripping punctuation/spaces
+# (e.g. '2.8/32.8MB', '101.34M/1.02G', 'Showing ad...')
 OCR_RAW_LOADER_RE = re.compile(
-    r"(?:\b|\()\d+(?:\.\d+)?\s*[kmgt]?i?b?\s*/\s*\d+(?:\.\d+)?\s*[kmgt]i?b\b",
+    r"(?:(?:\b|\()\d+(?:\.\d+)?\s*[kmgt]?i?b?\s*/\s*\d+(?:\.\d+)?\s*[kmgt]i?b\b|"
+    r"\bshowing\s+ads?\b)",
     re.I,
 )
 
-# 2c. Explicit in-app request/connection failure walls rendered outside ViewTree or post-splash
+# 2c. Explicit in-app request/connection, hardware capability, or GMS updating error dialogs
 OCR_ERROR_WALL_RE = re.compile(
-    r"(failedtoperformarequest|connectionissueonyourside|"
+    r"(failedtoperformarequest|connectionissueonyourside|cannotopenthisfile|"
+    r"unabletoinitialize(?:vulkan)?graphics|requiresfullvulkan|"
+    r"opencamerafailed|failedtoopencamera|pleasegrantcamerapermission|cameranotavailable|"
+    r"googleplayservicesupdating|updatinggoogleplayservices|"
     r"somethingwentwrong.*tryagain|unabletoconnect.*tryagain|"
     r"failedtoconnect.*tryagain|connectionfailed.*(?:retry|tryagain)|"
     r"networkerror.*(?:retry|tryagain)|servererror.*(?:retry|tryagain)|"
     r"nointernetconnection.*(?:retry|tryagain)|checkyourinternetconnection.*(?:retry|tryagain))",
+    re.I,
+)
+
+# 2d. Permission-rationale-only and cookie-consent-only walls (for stuck INTERACTIVE paths)
+OCR_PERMISSION_WALL_RE = re.compile(
+    r"(needspermissionto|allow(?:calendar|camera|location|contacts|storage|microphone|notification)access|"
+    r"grant(?:calendar|camera|location|contacts)permission|"
+    r"ativesualocaliza|precisaremosdepermiss)",
+    re.I,
+)
+
+OCR_COOKIE_CONSENT_RE = re.compile(
+    r"(nosusamoscookies|weusecookiesand(?:other)?similartechnologies|"
+    r"politicadeprivacidade.*prosseguir|acceptcookies.*privacypolicy)",
+    re.I,
+)
+
+OCR_FEEDBACK_DEADEND_RE = re.compile(
+    r"(thankyouforhelpingusimproveourproducts)",
     re.I,
 )
 
@@ -315,6 +351,29 @@ def evaluate_ocr_verdict_gate(
         return (
             "DEGRADED",
             f"ocr persistent paywall-only screen without app entry (steps={active_steps}, tap2={t2})",
+        )
+
+    # 4c. Undismissed privacy-policy screen (both post and BG/FG start with Privacy Policy, tap2 static)
+    if t2 < 2.5 and ns5.startswith("privacypolicy") and ns6.startswith("privacypolicy"):
+        return (
+            "DEGRADED",
+            f"ocr persistent privacy-policy gate without dismissal (steps={active_steps}, tap2={t2})",
+        )
+
+    # 4d. Persistent permission-rationale-only screen (or permission rationale -> cookie consent wall)
+    if OCR_PERMISSION_WALL_RE.search(ns5) and (
+        OCR_PERMISSION_WALL_RE.search(ns6) or OCR_COOKIE_CONSENT_RE.search(ns6)
+    ):
+        return (
+            "DEGRADED",
+            f"ocr permission/cookie gate without app content entry (steps={active_steps}, tap2={t2})",
+        )
+
+    # 4e. Feedback-only dead-end toast after hardware/compatibility error dialog (#736 NBA 2K Mobile)
+    if t2 < 2.5 and len(ns5) <= 64 and len(ns6) <= 64 and OCR_FEEDBACK_DEADEND_RE.search(ns6):
+        return (
+            "DEGRADED",
+            f"ocr feedback-only dead-end dialog without app entry (steps={active_steps}, tap2={t2})",
         )
 
     # 5. Pure stretched promo/splash backdrop with zero readable text & zero ViewTree across <=1 step
