@@ -328,6 +328,23 @@ Playback Streams
         st_clean = o.detect_periodic_stipple(txt_p)
         check(st_clean["stippled"] is False, f"dense clean article text not falsely flagged as stipple ({st_clean})")
 
+        # 37: Bright-chromatic periodic 16px GPU stipple (#621 blue dots on dark purple) detected
+        bstip = np.full((600, 960, 3), 24.0, dtype=np.float32)
+        bstip[:, :, 2] = 68.0
+        for yy in range(40, 560, 16):
+            for xx in range(32, 930, 16):
+                bstip[yy : yy + 2, xx : xx + 3, 0] = 20.0
+                bstip[yy : yy + 2, xx : xx + 3, 1] = 130.0
+                bstip[yy : yy + 2, xx : xx + 3, 2] = 255.0
+        bstip_p = _save_arr(tmp / "gpu_bright_stipple.jpeg", bstip)
+        st_bhit = o.detect_periodic_stipple(bstip_p)
+        check(
+            st_bhit["stippled"] is True
+            and st_bhit.get("mode") == "bright_chromatic"
+            and st_bhit["col_period_px"] in (15, 16, 17),
+            f"bright-chromatic 16px GPU stipple detected ({st_bhit})",
+        )
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
 

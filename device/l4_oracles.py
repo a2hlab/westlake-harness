@@ -427,12 +427,15 @@ def detect_periodic_stipple(
     min_col_psr: float = 115.0,
     min_tiles: int = 32,
     min_pixels: int = 3000,
+    min_bright_pixels: int = 1800,
+    max_bright_period_px: int = 64,
 ) -> dict[str, Any]:
-    """Detect periodic GPU tiling / Mesa-Adreno stipple (isolated dark dashes repeating at fixed stride).
+    """Detect periodic GPU tiling / Mesa-Adreno stipple (isolated dark or bright-chromatic dots at fixed stride).
 
     Distinguishes periodic GPU cache-line stipple (e.g. 16px/32px horizontal stride across
-    >50% of 8x8 tiles) from dense arbitrary natural text using 1D FFT peak-to-median
-    spectral concentration ratio (PSR) on locally isolated dark-spike projections.
+    >50% of 8x8 tiles, whether dark Mesa dashes or bright-blue Adreno dots) from dense
+    arbitrary natural text or wide UI grids using 1D FFT peak-to-median spectral
+    concentration ratio (PSR) on locally isolated spike projections.
     """
     if not img_path.exists():
         return {"stippled": False, "reason": "missing_file"}
@@ -449,49 +452,77 @@ def detect_periodic_stipple(
     body = rgb[int(h * 0.06) : int(h * 0.94), int(w * 0.03) : int(w * 0.97), :]
     gray = 0.299 * body[:, :, 0] + 0.587 * body[:, :, 1] + 0.114 * body[:, :, 2]
 
-    # Isolated 1-3px dark spot surrounded by brighter, locally smooth pixels above/below and left/right
+    def _eval_mask(iso: np.ndarray) -> tuple[float, int, int, int]:
+        px = int(iso.sum())
+        if px < 60:
+            return 0.0, 0, px, 0
+        gh, gw = iso.shape
+        th, tw = max(1, gh // 8), max(1, gw // 8)
+        tiles = sum(
+            1
+            for rr in range(8)
+            for cc in range(8)
+            if int(iso[rr * th : (rr + 1) * th, cc * tw : (cc + 1) * tw].sum()) >= 5
+        )
+        col_proj = iso.sum(axis=0).astype(np.float64)
+        sig = col_proj - col_proj.mean()
+        spec = np.abs(np.fft.rfft(sig)) ** 2
+        freqs = np.fft.rfftfreq(len(sig))
+        mask = (freqs >= 1.0 / 160.0) & (freqs <= 1.0 / 10.0)
+        if not mask.any():
+            return 0.0, tiles, px, 0
+        sub = spec[mask]
+        med = float(np.median(sub)) + 1e-9
+        idx = int(np.argmax(sub))
+        return round(float(sub[idx]) / med, 1), tiles, px, int(round(1.0 / freqs[mask][idx]))
+
+    # Mode 1: Isolated 1-3px dark spot surrounded by brighter, locally smooth pixels
     c = gray[3:-3, 8:-8]
     u, d = gray[0:-6, 8:-8], gray[6:, 8:-8]
     l, r = gray[3:-3, 0:-16], gray[3:-3, 16:]
-    iso = (
+    iso_dark = (
         ((np.minimum(u, d) - c) >= 22.0)
         & (np.abs(u - d) <= 16.0)
         & ((np.minimum(l, r) - c) >= 18.0)
         & (np.abs(l - r) <= 22.0)
     )
-    px = int(iso.sum())
-    if px < 60:
-        return {"stippled": False, "px": px, "tiles": 0, "col_psr": 0.0, "col_period_px": 0}
+    dk_psr, dk_tiles, dk_px, dk_per = _eval_mask(iso_dark)
+    dk_hit = bool(dk_psr >= min_col_psr and dk_tiles >= min_tiles and dk_px >= min_pixels)
 
-    gh, gw = iso.shape
-    th, tw = max(1, gh // 8), max(1, gw // 8)
-    tiles = sum(
-        1
-        for rr in range(8)
-        for cc in range(8)
-        if int(iso[rr * th : (rr + 1) * th, cc * tw : (cc + 1) * tw].sum()) >= 5
+    # Mode 2: Isolated bright/chromatic GPU stipple dot (e.g. bright-blue 16px columns on dark bg)
+    cb = body[3:-3, 8:-8, :]
+    ub, db = body[0:-6, 8:-8, :], body[6:, 8:-8, :]
+    lb, rb = body[3:-3, 0:-16, :], body[3:-3, 16:, :]
+    iso_bright = (
+        ((cb - np.maximum(ub, db)).max(axis=2) >= 40.0)
+        & (np.abs(ub - db).max(axis=2) <= 22.0)
+        & ((cb - np.maximum(lb, rb)).max(axis=2) >= 40.0)
+        & (np.abs(lb - rb).max(axis=2) <= 26.0)
+    )
+    br_psr, br_tiles, br_px, br_per = _eval_mask(iso_bright)
+    br_hit = bool(
+        br_psr >= min_col_psr
+        and br_tiles >= min_tiles
+        and br_px >= min_bright_pixels
+        and 0 < br_per <= max_bright_period_px
     )
 
-    col_proj = iso.sum(axis=0).astype(np.float64)
-    sig = col_proj - col_proj.mean()
-    spec = np.abs(np.fft.rfft(sig)) ** 2
-    freqs = np.fft.rfftfreq(len(sig))
-    mask = (freqs >= 1.0 / 160.0) & (freqs <= 1.0 / 10.0)
-    if not mask.any():
-        return {"stippled": False, "px": px, "tiles": tiles, "col_psr": 0.0, "col_period_px": 0}
-
-    sub = spec[mask]
-    med = float(np.median(sub)) + 1e-9
-    idx = int(np.argmax(sub))
-    col_psr = round(float(sub[idx]) / med, 1)
-    col_period = int(round(1.0 / freqs[mask][idx]))
-    stippled = bool(col_psr >= min_col_psr and tiles >= min_tiles and px >= min_pixels)
+    if br_hit and (not dk_hit or br_psr >= dk_psr):
+        return {
+            "stippled": True,
+            "mode": "bright_chromatic",
+            "px": br_px,
+            "tiles": br_tiles,
+            "col_psr": br_psr,
+            "col_period_px": br_per,
+        }
     return {
-        "stippled": stippled,
-        "px": px,
-        "tiles": tiles,
-        "col_psr": col_psr,
-        "col_period_px": col_period,
+        "stippled": dk_hit,
+        "mode": "dark" if dk_hit else "none",
+        "px": dk_px,
+        "tiles": dk_tiles,
+        "col_psr": dk_psr,
+        "col_period_px": dk_per,
     }
 
 
