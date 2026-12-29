@@ -91,6 +91,7 @@ POLICY_BLOCK_RE = re.compile(
     r"please update to the latest version|update the app to continue|please download the latest version|"
     r"needs an update|go to update|update to play|"
     r"will be shut down on|has been shut down|service has been discontinued|"
+    r"confirm you are a human|verify you are a human|press\s*&\s*hold to confirm.*human|human verification|"
     r"liapp alert|"
     r"當前地區不支援|当前地区不支持|暫不支援您所在的地區|版本過舊|需要更新|"
     r"有新版本可用|請更新到最新版本|请更新到最新版本|"
@@ -989,8 +990,8 @@ def run_hk_app_e2e(
         ocr6_txt, ocr6_be = l4_ocr.extract_ocr_text(shot6_p, ocr_url=ocr_url)
         res["ocr_audit"] = {
             "backend": ocr6_be or ocr5_be,
-            "post_text": ocr5_txt[:350],
-            "bg_fg_text": ocr6_txt[:350],
+            "post_text": ocr5_txt[:1200],
+            "bg_fg_text": ocr6_txt[:1200],
         }
         ov_verdict, ov_reason = l4_ocr.evaluate_ocr_verdict_gate(
             raw_verdict=res["verdict"],
