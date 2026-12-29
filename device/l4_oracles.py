@@ -422,6 +422,85 @@ def detect_visual_anomaly(
     }
 
 
+def detect_shimmer_skeleton(
+    img_path: Path,
+    ocr_text: str = "",
+    max_ocr_chars: int = 24,
+) -> dict[str, Any]:
+    """Detect monochrome skeleton/shimmer placeholder loading screens (e.g. unloaded YouTube/feed).
+
+    A genuine feed/article has either colorful thumbnails/icons OR dense dark/bright body text.
+    A shimmer skeleton screen consists almost entirely of a uniform light/dark background plus
+    large flat monochrome placeholder rectangles and sparse header text (e.g. 'YouTube | Q').
+    """
+    if not img_path.exists():
+        return {"shimmer": False, "reason": "missing_file"}
+    try:
+        with Image.open(img_path) as im:
+            rgb_im = im.convert("RGB")
+            w, h = rgb_im.size
+            if w > h:
+                rgb = np.asarray(rgb_im.resize((400, 180)), dtype=np.float32)
+                body = rgb[12:164, 12:388, :]
+            else:
+                rgb = np.asarray(rgb_im.resize((180, 400)), dtype=np.float32)
+                # Exclude top header bar (12%) and bottom nav bar (10%) to focus on feed content
+                body = rgb[48:356, 6:174, :]
+    except Exception as exc:
+        return {"shimmer": False, "reason": f"open_error:{exc}"}
+
+    gray = 0.299 * body[:, :, 0] + 0.587 * body[:, :, 1] + 0.114 * body[:, :, 2]
+    sat = body.max(axis=2) - body.min(axis=2)
+    mean_sat = round(float(sat.mean()), 2)
+    color_frac = round(float((sat >= 20.0).mean()), 4)
+    body_edge = round(_edge_energy(gray), 2)
+
+    white_frac = round(float((gray >= 242.0).mean()), 3)
+    light_gray_frac = round(float(((gray >= 185.0) & (gray <= 238.0)).mean()), 3)
+    dark_ink_frac = round(float((gray < 120.0).mean()), 3)
+
+    dark_bg_frac = round(float((gray <= 28.0).mean()), 3)
+    dark_gray_frac = round(float(((gray >= 32.0) & (gray <= 88.0)).mean()), 3)
+    bright_ink_frac = round(float((gray > 165.0).mean()), 3)
+
+    ocr_compact = re.sub(r"[^a-z0-9\u4e00-\u9fff\uac00-\ud7a3\u3040-\u30ff]+", "", (ocr_text or "").lower())
+    ocr_sparse = len(ocr_compact) <= max_ocr_chars
+
+    light_shimmer = (
+        mean_sat < 6.0
+        and color_frac < 0.025
+        and body_edge < 2.2
+        and white_frac >= 0.15
+        and light_gray_frac >= 0.28
+        and (white_frac + light_gray_frac) >= 0.85
+        and dark_ink_frac <= 0.04
+        and ocr_sparse
+    )
+    dark_shimmer = (
+        mean_sat < 6.0
+        and color_frac < 0.025
+        and body_edge < 2.2
+        and dark_bg_frac >= 0.15
+        and dark_gray_frac >= 0.28
+        and (dark_bg_frac + dark_gray_frac) >= 0.85
+        and bright_ink_frac <= 0.04
+        and ocr_sparse
+    )
+    mode = "light_shimmer" if light_shimmer else ("dark_shimmer" if dark_shimmer else "none")
+    return {
+        "shimmer": bool(light_shimmer or dark_shimmer),
+        "mode": mode,
+        "mean_sat": mean_sat,
+        "color_frac": color_frac,
+        "body_edge": body_edge,
+        "white_frac": white_frac,
+        "light_gray_frac": light_gray_frac,
+        "dark_bg_frac": dark_bg_frac,
+        "dark_gray_frac": dark_gray_frac,
+        "ocr_len": len(ocr_compact),
+    }
+
+
 def detect_periodic_stipple(
     img_path: Path,
     min_col_psr: float = 115.0,

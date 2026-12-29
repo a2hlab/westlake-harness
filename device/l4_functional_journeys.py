@@ -35,6 +35,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 # Reuse hardened device primitives & blocker classifiers from hk1000_journey.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hk1000_journey as hk  # noqa: E402
+import l4_ocr  # noqa: E402
 import l4_oracles as oracles  # noqa: E402
 
 KEYCODE_ENTER = 2054
@@ -277,6 +278,58 @@ class FunctionalDevice(hk.OhDevice):
                 continue
             return v
         return None
+
+    def find_vt_or_ocr(
+        self,
+        views: list[dict[str, Any]],
+        shot_path: Path | None,
+        text_rx: str,
+        *,
+        min_y: int = 60,
+        max_y: int | None = None,
+        prefer: str = "bottom",
+        deny_rx: str | None = None,
+    ) -> tuple[int, int, str] | None:
+        """Locate a UI button via Android ViewTree first, then RapidOCR bounding-box fallback."""
+        max_y_eff = max_y or (self.height - 30)
+        btn = self.find_vt(views, text_rx=text_rx, min_y=min_y, max_y=max_y_eff)
+        if btn:
+            cx, cy = center_of(btn)
+            return cx, cy, f"vt:{(btn.get('text') or '')[:28]}"
+        if shot_path and shot_path.exists():
+            box = l4_ocr.find_ocr_box(
+                shot_path,
+                text_rx,
+                deny_pattern=deny_rx,
+                min_x=16,
+                max_x=self.width - 16,
+                min_y=min_y,
+                max_y=max_y_eff,
+                prefer=prefer,
+            )
+            if box:
+                return int(box["cx"]), int(box["cy"]), f"ocr:{box['text'][:28]}"
+        return None
+
+    def wait_gms_d2_ready(self, timeout_s: float = 14.0) -> dict[str, Any]:
+        """Ensure com.google.android.gms is running AND its D2 IPC socket is accepting connections."""
+        if not self.pid_of("com.google.android.gms"):
+            self.shell(
+                "aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1",
+                timeout=12,
+            )
+        t0 = time.monotonic()
+        gms_pid: int | None = None
+        d2_sock = False
+        while time.monotonic() - t0 < timeout_s:
+            gms_pid = self.pid_of("com.google.android.gms")
+            if gms_pid:
+                socks = self.shell("grep -m 1 '@nhp.d2.v2.' /proc/net/unix 2>/dev/null || true", timeout=8)
+                d2_sock = "@nhp.d2.v2." in socks
+                if d2_sock:
+                    break
+            time.sleep(1.2)
+        return {"gms_pid": gms_pid, "d2_socket_ready": d2_sock, "waited_s": round(time.monotonic() - t0, 1)}
 
 
 def center_of(v: dict[str, Any]) -> tuple[int, int]:
@@ -563,43 +616,67 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     shot_init = jdir / "01_init.jpeg"
     dev.screenshot(shot_init)
 
-    # Step A: Dismiss onboarding ONLY if dark welcome pager is displayed (mean_luma < 90)
+    # Step A: Dismiss onboarding regardless of light or dark theme (ViewTree + OCR-box fallback)
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     onboarding_taps = []
-    luma_init = image_mean_luma(shot_init) or 255.0
-    if luma_init < 95.0:
-        for step_i in range(6):
-            vt_texts_now = hk.extract_vt_texts(views, 15)
-            if any("search wikipedia" in t.lower() or "explore" in t.lower() for t in vt_texts_now):
-                break
-            btn = dev.find_vt(views, text_rx=r"^(skip|get started|got it|continue|no thanks|not now)$")
-            if btn:
-                dev.tap(*center_of(btn))
-                onboarding_taps.append(btn.get("text", ""))
-            else:
-                dev.tap(int(dev.width * 0.91), int(dev.height * 0.955))
-                onboarding_taps.append(f"compose-arrow-{step_i+1}")
-                if step_i >= 3:
-                    time.sleep(0.8)
-                    dev.tap(dev.width // 2, int(dev.height * 0.93))
-                    onboarding_taps.append("compose-get-started")
-            time.sleep(1.8)
-            dev.screenshot(shot_init)
-            if (image_mean_luma(shot_init) or 0.0) >= 140.0:
-                break
-            fg_pkg, fg_id = dev.foreground_info()
-            views = dev.dump_view_tree(fg_id or aid)
+    wiki_onboard_re = re.compile(
+        r"(the free encyclopedia|all the world'?s knowledge|free online encyclopedia|"
+        r"read in more than \d+ languages|data\s*&\s*privacy|add or edit languages|"
+        r"new ways to explore|reading lists with sync)",
+        re.I,
+    )
+    for step_i in range(6):
+        vt_texts_now = hk.extract_vt_texts(views, 20)
+        vt_joined = " | ".join(vt_texts_now)
+        if any("search wikipedia" in t.lower() or "explore" in t.lower() for t in vt_texts_now):
+            break
+        ocr_init_txt, _ = l4_ocr.extract_ocr_text(shot_init)
+        combined_init = f"{vt_joined} | {ocr_init_txt}"
+        is_onboard = bool(
+            wiki_onboard_re.search(combined_init)
+            or (image_mean_luma(shot_init) or 255.0) < 95.0
+        )
+        if not is_onboard:
+            break
+        hit = dev.find_vt_or_ocr(
+            views,
+            shot_init,
+            r"^(skip|get started|got it|continue|no thanks|not now|accept|reject|done|跳過|跳过|開始|开始|繼續|继续)$",
+            min_y=80,
+            prefer="bottom",
+        )
+        if hit:
+            dev.tap(hit[0], hit[1])
+            onboarding_taps.append(hit[2])
+        else:
+            dev.tap(int(dev.width * 0.91), int(dev.height * 0.955))
+            onboarding_taps.append(f"compose-arrow-{step_i+1}")
+            if step_i >= 3:
+                time.sleep(0.8)
+                dev.tap(dev.width // 2, int(dev.height * 0.93))
+                onboarding_taps.append("compose-get-started")
+        time.sleep(1.8)
+        dev.screenshot(shot_init)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
 
     shot_feed = jdir / "02_feed.jpeg"
     dev.screenshot(shot_feed)
     vt_feed = hk.extract_vt_texts(views, 20)
 
-    # Step B: Tap exact ViewTree 'Search' tab (fallback ~50% W, 93% H), tap 'Search Wikipedia' pill (~50% W, 15.2% H), type 'hong kong' via real OHOS IME!
-    search_tab = dev.find_vt(views, text_rx=r"^Search$", min_y=int(dev.height * 0.80))
-    dev.tap(*(center_of(search_tab) if search_tab else (dev.width // 2, int(dev.height * 0.91))))
+    # Step B: Locate 'Search' tab via ViewTree/OCR, then 'Search Wikipedia' pill, and type 'hong kong' via IME
+    search_tab_hit = dev.find_vt_or_ocr(views, shot_feed, r"^(search|搜尋|搜索)$", min_y=int(dev.height * 0.78), prefer="bottom")
+    dev.tap(*(search_tab_hit[:2] if search_tab_hit else (dev.width // 2, int(dev.height * 0.91))))
     time.sleep(2.0)
-    dev.tap(dev.width // 2, int(dev.height * 0.152))
+    shot_search_box = jdir / "02b_search_box.jpeg"
+    dev.screenshot(shot_search_box)
+    fg_pkg, fg_id = dev.foreground_info()
+    views_sb = dev.dump_view_tree(fg_id or aid)
+    search_pill_hit = dev.find_vt_or_ocr(
+        views_sb, shot_search_box, r"(search wikipedia|搜尋維基百科|搜索维基百科)", min_y=60, max_y=int(dev.height * 0.35), prefer="top"
+    )
+    dev.tap(*(search_pill_hit[:2] if search_pill_hit else (dev.width // 2, int(dev.height * 0.152))))
     time.sleep(1.8)
     dev.input_text("hong kong", xy=None, press_enter=True)
     time.sleep(4.0)
@@ -609,14 +686,21 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     fg_pkg, fg_id = dev.foreground_info()
     views_res = dev.dump_view_tree(fg_id or aid)
     vt_search = hk.extract_vt_texts(views_res, 20)
-    has_hk_result = any("hong kong" in t.lower() for t in vt_search)
+    ocr_search_txt, _ = l4_ocr.extract_ocr_text(shot_search)
+    has_hk_result = any("hong kong" in t.lower() for t in vt_search) or ("hong kong" in ocr_search_txt.lower())
 
-    # Step C: Tap first search result (~50% W, 22% H) -> verify ObservableWebView article opens & scrolls!
+    # Step C: Tap first search result -> verify ObservableWebView article opens & scrolls (never onboarding!)
     in_article_already = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_res)
     if not in_article_already and fg_pkg == pkg:
-        res_node = dev.find_vt(views_res, text_rx=r"^Hong Kong$", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.65)) or \
-            dev.find_vt(views_res, text_rx=r"special administrative region|hong kong", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.65))
-        tap_res_xy = center_of(res_node) if res_node else (dev.width // 2, int(dev.height * 0.22))
+        res_hit = dev.find_vt_or_ocr(
+            views_res,
+            shot_search,
+            r"^(hong kong|special administrative region)",
+            min_y=int(dev.height * 0.14),
+            max_y=int(dev.height * 0.65),
+            prefer="top",
+        )
+        tap_res_xy = res_hit[:2] if res_hit else (dev.width // 2, int(dev.height * 0.22))
         dev.tap(*tap_res_xy)
         time.sleep(4.5)
 
@@ -641,6 +725,10 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     shot_art2 = jdir / "05_article_scrolled.jpeg"
     dev.screenshot(shot_art2)
     scroll_diff = region_rms_diff(shot_art1, shot_art2)
+    ocr_art_txt, _ = l4_ocr.extract_ocr_text(shot_art1)
+    ocr_art2_txt, _ = l4_ocr.extract_ocr_text(shot_art2)
+    stuck_on_onboarding = bool(wiki_onboard_re.search(f"{ocr_art_txt} | {ocr_art2_txt}"))
+    ocr_art_has_hk = "hong kong" in f"{ocr_art_txt} {ocr_art2_txt}".lower()
 
     fg_art, _ = dev.foreground_info()
     pid_art = dev.pid_of(pkg)
@@ -648,15 +736,24 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     errs, faults = finalize_app(dev, pkg, pid_art or pid, marker, jdir)
 
     search_diff = region_rms_diff(shot_feed, shot_search)
-    ok_article = (article_vt_confirmed or (art_diff or 0.0) >= 8.0) and (scroll_diff or 0.0) >= 3.0 and fg_art == pkg and pid_art == pid
+    ok_article = (
+        not stuck_on_onboarding
+        and (article_vt_confirmed or (ocr_art_has_hk and (art_diff or 0.0) >= 8.0))
+        and (scroll_diff or 0.0) >= 3.0
+        and fg_art == pkg
+        and pid_art == pid
+    )
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
 
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict = "FAIL"
         why = f"crash/fatal faults={len(faults)}"
+    elif stuck_on_onboarding:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"stuck on Wikipedia onboarding/privacy screen (taps={onboarding_taps}, ocr={ocr_art_txt[:80]!r})"
     elif ok_article and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"live article opened (vt_webview={article_vt_confirmed}, hk_search={has_hk_result}, art_diff={art_diff}, scroll_diff={scroll_diff}) same_pid=True"
+        why = f"live article opened (vt_webview={article_vt_confirmed}, hk_search={has_hk_result}, ocr_hk={ocr_art_has_hk}, art_diff={art_diff}, scroll_diff={scroll_diff}) same_pid=True"
     elif (search_diff or 0.0) >= 6.0 and fg_art == pkg and ok_ret:
         verdict = "PARTIAL_FUNCTIONAL"
         why = f"search/feed ok (vt_hit={has_hk_result}, search_diff={search_diff}) but art_vt={article_vt_confirmed} scroll_diff={scroll_diff}"
@@ -1043,20 +1140,25 @@ def journey_youtube_e2e(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]
     jdir.mkdir(parents=True, exist_ok=True)
     marker = "/data/local/tmp/l4_marker"
 
-    # Keep GMS warm before YouTube launch
-    if not dev.pid_of("com.google.android.gms"):
-        dev.shell("aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1", timeout=10)
-        time.sleep(4.0)
+    # Ensure GMS D2 socket is live before YouTube launch
+    gms_ready = dev.wait_gms_d2_ready(timeout_s=14.0)
 
     ability = dev.resolve_main_ability(pkg) or "com.google.android.youtube.app.honeycomb.Shell$HomeActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(8.0)
-
     shot1 = jdir / "01_first.jpeg"
-    dev.screenshot(shot1)
-    fg_pkg, fg_id = dev.foreground_info()
-    views = dev.dump_view_tree(fg_id or aid)
-    vt_texts = hk.extract_vt_texts(views, 20)
+    views: list[dict[str, Any]] = []
+    vt_texts: list[str] = []
+    shimmer_init: dict[str, Any] = {"shimmer": False}
+    for attempt in range(5):
+        time.sleep(3.5 if attempt == 0 else 2.5)
+        dev.screenshot(shot1)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        vt_texts = hk.extract_vt_texts(views, 20)
+        ocr1_txt, _ = l4_ocr.extract_ocr_text(shot1)
+        shimmer_init = oracles.detect_shimmer_skeleton(shot1, ocr1_txt)
+        if not shimmer_init.get("shimmer"):
+            break
     blocker, blocker_match = hk.classify_vt_blockers(views)
     gms_d2_param = dev.shell("param get persist.oh.adapter.gms_d2").strip()
 
@@ -1465,13 +1567,27 @@ def journey_scmp_hk_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     dismissed = dev.dismiss_common_modals(views, max_taps=4)
-    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
-    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    # Use OCR bounding-box fallback for ViewTree-blind EN/TC/SC onboarding ('Skip', '下一步', '同意')
     if not hk.extract_vt_texts(views, 5):
-        for _ in range(2):
-            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
-            dismissed.append("coord:skip_top_right")
+        for o_i in range(2):
+            tmp_s = jdir / f"00_onboard_{o_i + 1}.jpeg"
+            dev.screenshot(tmp_s)
+            hit = dev.find_vt_or_ocr(
+                views,
+                tmp_s,
+                r"^(skip|next|continue|agree|accept|got it|allow|跳過|跳过|下一步|同意|繼續|继续)$",
+                min_y=60,
+                prefer="top",
+            )
+            if hit:
+                dev.tap(hit[0], hit[1])
+                dismissed.append(hit[2])
+            else:
+                dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+                dismissed.append("coord:skip_top_right")
             time.sleep(2.5)
+            _, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
     time.sleep(2.0)
 
     # Dismiss SCMP bottom app-tracking banner ("We use app tracking... [NEXT]") at (0.85, 0.935)
@@ -1643,13 +1759,27 @@ def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     dismissed = dev.dismiss_common_modals(views, max_taps=4)
-    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
-    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    # Use OCR bounding-box fallback for ViewTree-blind EN/TC/SC onboarding ('Skip', '下一步', '同意')
     if not hk.extract_vt_texts(views, 5):
-        for _ in range(2):
-            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
-            dismissed.append("coord:skip_top_right")
+        for o_i in range(2):
+            tmp_s = jdir / f"00_onboard_{o_i + 1}.jpeg"
+            dev.screenshot(tmp_s)
+            hit = dev.find_vt_or_ocr(
+                views,
+                tmp_s,
+                r"^(skip|next|continue|agree|accept|got it|allow|跳過|跳过|下一步|同意|繼續|继续)$",
+                min_y=60,
+                prefer="top",
+            )
+            if hit:
+                dev.tap(hit[0], hit[1])
+                dismissed.append(hit[2])
+            else:
+                dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+                dismissed.append("coord:skip_top_right")
             time.sleep(2.5)
+            _, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
     time.sleep(2.0)
 
     shot1 = jdir / "01_home.jpeg"
@@ -1724,13 +1854,27 @@ def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     dismissed = dev.dismiss_common_modals(views, max_taps=4)
-    # SCMP first-launch notification onboarding ("Skip" at top-right 0.91, 0.088)
-    # may not expose Android ViewTree nodes (RN/Flutter); tap Skip if no text views found.
+    # Use OCR bounding-box fallback for ViewTree-blind EN/TC/SC onboarding ('Skip', '下一步', '同意')
     if not hk.extract_vt_texts(views, 5):
-        for _ in range(2):
-            dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
-            dismissed.append("coord:skip_top_right")
+        for o_i in range(2):
+            tmp_s = jdir / f"00_onboard_{o_i + 1}.jpeg"
+            dev.screenshot(tmp_s)
+            hit = dev.find_vt_or_ocr(
+                views,
+                tmp_s,
+                r"^(skip|next|continue|agree|accept|got it|allow|跳過|跳过|下一步|同意|繼續|继续)$",
+                min_y=60,
+                prefer="top",
+            )
+            if hit:
+                dev.tap(hit[0], hit[1])
+                dismissed.append(hit[2])
+            else:
+                dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
+                dismissed.append("coord:skip_top_right")
             time.sleep(2.5)
+            _, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
     time.sleep(2.0)
 
     shot1 = jdir / "01_home.jpeg"
@@ -2049,8 +2193,24 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
 
     fg_after, fg_id2 = dev.foreground_info()
     views2 = dev.dump_view_tree(fg_id2 or aid)
-    vt_after = hk.extract_vt_texts(views2, 20)
-    typed_seen = any("good morning" in t.lower() for t in vt_after)
+    vt_after = hk.extract_vt_texts(views2, 25)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot2)
+    combined_after = " | ".join(vt_after) + " | " + ocr_after
+    typed_seen = ("good morning" in combined_after.lower())
+    translate_err_m = re.search(
+        r"(can'?t translate|cannot translate|check your connection|couldn'?t connect|"
+        r"network error|no internet|something went wrong|offline|unable to translate|"
+        r"無法翻譯|无法翻译|檢查你的連線|检查网络连接)",
+        combined_after,
+        re.I,
+    )
+    has_cjk_or_translated = bool(
+        re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7a3]", combined_after)
+        or any(
+            tok in combined_after.lower()
+            for tok in ("buenos", "bonjour", "guten morgen", "おはよう", "早安", "早上好", "早晨")
+        )
+    )
 
     pid_after = dev.pid_of(pkg)
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
@@ -2059,9 +2219,12 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif translate_err_m:
+        verdict = "FAIL_FUNCTIONAL"
+        why = f"Google Translate error banner detected ({translate_err_m.group(0)!r}); refusing false pass"
     elif typed_seen and (trans_diff or 0.0) >= 5.0 and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"Google Translate input verified ('good morning' in ViewTree, diff={trans_diff}) same_pid=True"
+        why = f"Google Translate live output verified ('good morning', translated={has_cjk_or_translated}, diff={trans_diff}) same_pid=True"
     elif fg_after == pkg and (trans_diff or 0.0) >= 5.0 and ok_ret:
         verdict = "PARTIAL_FUNCTIONAL"
         why = f"UI responded (diff={trans_diff}) typed_seen={typed_seen}"
@@ -2091,10 +2254,8 @@ def journey_google_play_store(dev: FunctionalDevice, out_root: Path) -> dict[str
     jdir.mkdir(parents=True, exist_ok=True)
     marker = "/data/local/tmp/l4_marker"
 
-    # Keep GMS warm before Play Store launch
-    if not dev.pid_of("com.google.android.gms"):
-        dev.shell("aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1", timeout=10)
-        time.sleep(4.0)
+    # Ensure GMS D2 socket is live before Play Store launch
+    dev.wait_gms_d2_ready(timeout_s=14.0)
 
     ability = dev.resolve_main_ability(pkg) or "com.android.vending.AssetBrowserActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
@@ -2121,25 +2282,56 @@ def journey_google_play_store(dev: FunctionalDevice, out_root: Path) -> dict[str
         views1 = dev.dump_view_tree(fg_id1 or aid)
         vt1 = hk.extract_vt_texts(views1, 25)
 
-    # Scroll storefront once to confirm live scrollable app recommendations
+    # Scroll storefront once to confirm live scrollable app recommendations, then scroll back slightly
+    # so the bottom navigation bar stays revealed (prevents tapping a promo card at y=0.948!).
     dev.scroll_up()
-    time.sleep(2.0)
+    time.sleep(1.8)
     shot_home_scrolled = jdir / "01b_play_home_scrolled.jpeg"
     dev.screenshot(shot_home_scrolled)
     diff_home_scroll = region_rms_diff(shot1, shot_home_scrolled) or 0.0
+    dev.swipe(dev.width // 2, int(dev.height * 0.35), dev.width // 2, int(dev.height * 0.65), ms=280)
+    time.sleep(1.2)
+    shot_nav = jdir / "01c_play_nav.jpeg"
+    dev.screenshot(shot_nav)
+    fg_n, fg_idn = dev.foreground_info()
+    views_n = dev.dump_view_tree(fg_idn or aid)
 
-    # Tap Search bottom tab (dead-center bottom nav) -> Search bar (left side, away from avatar) -> IME "wikipedia"
-    dev.tap(dev.width // 2, int(dev.height * 0.948))
-    time.sleep(2.8)
+    # Locate 'Search' bottom tab or top search bar strictly via ViewTree/OCR (never blind ad-card taps)
+    search_tab_hit = dev.find_vt_or_ocr(
+        views_n, shot_nav, r"^(search|搜尋|搜索)$", min_y=int(dev.height * 0.80), prefer="bottom"
+    )
+    if search_tab_hit:
+        dev.tap(search_tab_hit[0], search_tab_hit[1])
+        time.sleep(2.4)
+    else:
+        top_bar_hit = dev.find_vt_or_ocr(
+            views_n, shot_nav, r"(search apps|search for apps|搜尋應用程式|搜索应用)", min_y=50, max_y=int(dev.height * 0.25), prefer="top"
+        )
+        if top_bar_hit:
+            dev.tap(top_bar_hit[0], top_bar_hit[1])
+            time.sleep(2.0)
+        else:
+            dev.tap(dev.width // 2, int(dev.height * 0.948))
+            time.sleep(2.4)
+    shot_s = jdir / "01d_play_search_screen.jpeg"
+    dev.screenshot(shot_s)
     fg_s, fg_ids = dev.foreground_info()
     views_s = dev.dump_view_tree(fg_ids or aid)
     not_now = dev.find_vt(views_s, text_rx=r"^not now$")
     if not_now:
         dev.tap(*center_of(not_now))
         time.sleep(1.5)
-        dev.tap(dev.width // 2, int(dev.height * 0.948))
-        time.sleep(2.2)
-    dev.tap(int(dev.width * 0.32), int(dev.height * 0.077))
+        dev.screenshot(shot_s)
+        views_s = dev.dump_view_tree(fg_ids or aid)
+    search_bar_hit = dev.find_vt_or_ocr(
+        views_s,
+        shot_s,
+        r"(search apps|search for apps|search games|搜尋應用程式|搜索应用)",
+        min_y=50,
+        max_y=int(dev.height * 0.22),
+        prefer="top",
+    )
+    dev.tap(*(search_bar_hit[:2] if search_bar_hit else (int(dev.width * 0.36), int(dev.height * 0.085))))
     time.sleep(1.8)
     dev.input_text("wikipedia", press_enter=True)
 
@@ -2230,14 +2422,18 @@ def journey_bbc_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     dismissed = []
+    cur_shot = shot1
     for attempt in range(4):
-        btn = dev.find_vt(
+        hit = dev.find_vt_or_ocr(
             views,
-            text_rx=r"(continue without account|skip|not now|accept|continue|maybe later|allow|ok)",
+            cur_shot,
+            r"(continue without account|skip|not now|accept|continue|maybe later|allow|ok|繼續|跳过|跳過)",
+            min_y=80,
+            prefer="bottom",
         )
-        if btn:
-            dev.tap(*center_of(btn))
-            dismissed.append(btn.get("text", "")[:28])
+        if hit:
+            dev.tap(hit[0], hit[1])
+            dismissed.append(hit[2])
         elif attempt == 0:
             # BBC welcome screen places "Continue without account" at bottom center (y~0.965)
             dev.tap(dev.width // 2, int(dev.height * 0.965))
@@ -2247,6 +2443,8 @@ def journey_bbc_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
         time.sleep(3.5)
         fg_pkg, fg_id = dev.foreground_info()
         views = dev.dump_view_tree(fg_id or aid)
+        cur_shot = jdir / f"01b_dismiss_{attempt + 1}.jpeg"
+        dev.screenshot(cur_shot)
 
     shot2 = jdir / "02_feed.jpeg"
     dev.screenshot(shot2)

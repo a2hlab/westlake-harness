@@ -44,6 +44,8 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 PROBES_DIR = REPO_ROOT / "probes"
+sys.path.insert(0, str(HERE))
+import l4_confidence as l4_conf  # noqa: E402
 
 # Presets for L2 white-box suites:
 # - `wire_core`: the exact 7 suites needed to populate 9/9 L1 behavioral contracts + security/provider gates.
@@ -242,6 +244,14 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     """Delegate L2 white-box contract verification directly to probes/run_suite.py --mode bms."""
     l2_dir = out_dir / "l2"
     l2_dir.mkdir(parents=True, exist_ok=True)
+    # Wake and keep display on so WMS focus/draw contract probes (e.g. rc54/rc72) never flake on a sleeping screen.
+    hdc_shell(
+        args.hdc,
+        args.serial,
+        "power-shell wakeup >/dev/null 2>&1; power-shell timeout -o 86400000 >/dev/null 2>&1; "
+        "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1",
+        timeout=15,
+    )
     results_json = l2_dir / "probe-results.json"
     if results_json.exists():
         results_json.unlink()
@@ -389,6 +399,75 @@ def compute_overall_passed(card: dict[str, Any]) -> bool:
     return bool(checks) and all(checks)
 
 
+def compute_suite_cake_confidence(card: dict[str, Any]) -> dict[str, Any]:
+    """Compute per-layer L1-L4 Cake Confidence telemetry strictly over executed layers."""
+    executed: dict[str, float] = {}
+    layer_status: dict[str, str] = {}
+
+    if "L1" in card:
+        l1_s = l4_conf.score_l1_layer(card.get("L1"))
+        executed["L1"] = float(l1_s.get("score", 0.0))
+        layer_status["L1"] = f"{executed['L1'] * 100.0:.1f}%"
+        l1_base_ok = bool(l1_s.get("passed", False))
+    else:
+        layer_status["L1"] = "not_run"
+        l1_base_ok = True
+
+    if "L2" in card:
+        l2_s = l4_conf.score_l2_layer(card.get("L2"))
+        executed["L2"] = float(l2_s.get("score", 0.0))
+        layer_status["L2"] = f"{executed['L2'] * 100.0:.1f}%"
+        l2_zero_fail = int(l2_s.get("contracts_fail", 0)) == 0 and bool(l2_s.get("passed", False))
+    else:
+        layer_status["L2"] = "not_run"
+        l2_zero_fail = True
+
+    l3_counts = (card.get("L3") or {}).get("counts") or {}
+    l3_total = sum(int(v) for v in l3_counts.values())
+    if "L3" in card and l3_total > 0:
+        l3_clean = sum(int(v) for k, v in l3_counts.items() if not str(k).startswith("FAIL"))
+        l3_s = l4_conf.score_l3_layer(apps_audited=l3_total, lifecycle_integrity_passed=l3_clean)
+        executed["L3"] = float(l3_s.get("score", 0.0))
+        layer_status["L3"] = f"{executed['L3'] * 100.0:.1f}%"
+    else:
+        layer_status["L3"] = "not_run"
+
+    l4_counts = (card.get("L4") or {}).get("counts") or {}
+    l4_pass = sum(int(v) for k, v in l4_counts.items() if str(k).startswith("PASS_"))
+    l4_fail = sum(int(v) for k, v in l4_counts.items() if str(k).startswith(("FAIL", "PARTIAL")))
+    if "L4" in card and (l4_pass + l4_fail) > 0:
+        l4_conf_m = l4_conf.compute_confusion_metrics(tp=l4_pass, fp=0, tn=0, fn=l4_fail)
+        executed["L4"] = float(l4_conf_m["f1"]) / 100.0
+        layer_status["L4"] = f"{executed['L4'] * 100.0:.1f}%"
+    else:
+        l4_conf_m = l4_conf.compute_confusion_metrics(tp=0, fp=0, tn=0, fn=0)
+        layer_status["L4"] = "not_run"
+
+    total_w = sum(l4_conf.CAKE_WEIGHTS[k] for k in executed)
+    base_gate_ok = bool(l1_base_ok and l2_zero_fail)
+    if total_w > 0.0:
+        raw_weighted = sum(l4_conf.CAKE_WEIGHTS[k] * executed[k] for k in executed) / total_w
+    else:
+        raw_weighted = 0.0
+    capped = raw_weighted if base_gate_ok else min(raw_weighted, 0.50)
+    cake_pct = round(capped * 100.0, 2)
+    meets_target = bool(
+        executed
+        and base_gate_ok
+        and all(v >= 0.95 for v in executed.values())
+        and cake_pct >= 95.0
+    )
+    return {
+        "cake_confidence_pct": cake_pct,
+        "meets_target": meets_target,
+        "target_pct": 95.0,
+        "base_gate_ok": base_gate_ok,
+        "executed_layers": sorted(executed.keys()),
+        "layer_status": layer_status,
+        "l4_confusion": l4_conf_m,
+    }
+
+
 def render_markdown(card: dict[str, Any]) -> str:
     lines = [
         f"# Westlake v2 Unified L1–L4 Verification Report ({card['label']})",
@@ -402,6 +481,23 @@ def render_markdown(card: dict[str, Any]) -> str:
     if "harness_selftest" in card:
         hs = card["harness_selftest"]
         lines.append(f"- **Pre-Flight Adversarial Oracle Self-Test:** `{'PASS' if hs['passed'] else 'FAIL'}` (`{hs['summary']}`)")
+        lines.append("")
+    if "cake_confidence" in card:
+        ck = card["cake_confidence"]
+        ls = ck.get("layer_status") or {}
+        lines.append("## L1–L4 Cake Confidence Summary")
+        lines.append(
+            f"- **Composite Cake Confidence (Executed Layers={','.join(ck.get('executed_layers') or [])}):** "
+            f"`{ck.get('cake_confidence_pct', 0.0):.2f}%` "
+            f"(target `>={ck.get('target_pct', 95.0):.1f}%`, base_gate_ok=`{ck.get('base_gate_ok')}`, "
+            f"meets_target=`{ck.get('meets_target')}`)"
+        )
+        lines.append(
+            f"- **Layer Scores:** L1=`{ls.get('L1', 'not_run')}` (w=0.15) | "
+            f"L2=`{ls.get('L2', 'not_run')}` (w=0.15) | "
+            f"L3=`{ls.get('L3', 'not_run')}` (w=0.25) | "
+            f"L4=`{ls.get('L4', 'not_run')}` (w=0.45)"
+        )
         lines.append("")
     if "L1" in card:
         l1 = card["L1"]
@@ -497,6 +593,7 @@ def main() -> int:
         card["SOAK"] = run_soak(args, args.out)
 
     card["overall_passed"] = compute_overall_passed(card)
+    card["cake_confidence"] = compute_suite_cake_confidence(card)
     card["elapsed_s"] = round(time.monotonic() - t0, 1)
     (args.out / "l1_l4_scorecard.json").write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n")
     (args.out / "L1_L4_REPORT.md").write_text(render_markdown(card), encoding="utf-8")

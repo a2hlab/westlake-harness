@@ -41,6 +41,7 @@ from PIL import Image, ImageDraw
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hk1000_journey as hk  # noqa: E402
+import l4_confidence as l4_conf  # noqa: E402
 import l4_functional_journeys as l4j  # noqa: E402
 import l4_ocr  # noqa: E402
 import l4_oracles as oracles  # noqa: E402
@@ -64,10 +65,34 @@ CONSENT_RX = (
     r"先逛逛|遊客模式|游客模式|同意並繼續|同意并继续|我同意|已滿18|已满18)$"
 )
 
+# Safe OCR bounding-box CTA patterns for ViewTree-blind onboarding/consent/permission dialogs
+# (Flutter, RN, Compose, GLES, CJK privacy modals, OHOS permission cards).
+# Strictly excludes login bypass, CAPTCHA, subscriptions/trials, and destructive actions.
+OCR_CTA_DISMISS_RX = (
+    r"^(agree|accept|accept all|accept\s*&\s*continue|agree\s*&\s*continue|agree and continue|"
+    r"allow|allow all|while using the app|only while using the app|continue|continue without account|"
+    r"continue as guest|browse as guest|get started|got it|next|skip|skip for now|not now|"
+    r"no thanks|maybe later|later|ok|okay|let'?s go|start now|confirm|"
+    r"同意并继续|同意並繼續|同意|接受|允许|允許|仅使用期间允许|僅使用期間允許|始终允许|始終允許|"
+    r"继续|繼續|下一步|跳过|跳過|知道了|好的|立即体验|立即體驗|先逛逛|暂不|暫不|稍后|稍後|开始|開始)$"
+)
+
+OCR_CTA_DENY_RX = (
+    r"(free trial|subscribe|premium|upgrade|pro|buy|purchase|pay|billing|per week|per month|"
+    r"sign in|log in|login|register|sign up|create account|delete|uninstall|logout|log out|"
+    r"human|captcha|robot|verify|cancel|decline|reject|don'?t allow|deny|禁止|取消|退出|关闭|關閉)"
+)
+
+OCR_NAV_CTA_RX = (
+    r"^(search|explore|discover|home|browse|trending|popular|categories|library|news|shop|"
+    r"play|games|videos|shorts|music|maps|settings|menu|"
+    r"搜索|搜尋|发现|發現|首页|首頁|分类|分類|热门|熱門|推荐|推薦|广场|廣場|我的|设置|設定)$"
+)
+
 LOGIN_GATE_RE = re.compile(
     r"\b(sign in|log in|login|create account|create new account|register|sign up|"
     r"continue with google|continue with email|continue with phone|enter your phone|"
-    r"enter your email|phone number|password|verification code|agree and continue|"
+    r"enter your email|phone number|password|verification code|"
     r"log in with instagram|use without a profile|welcome to whatsapp|welcome to discord)\b|"
     r"登錄|登录|登入|註冊|注册|手機號碼|手机号码|驗證碼|验证码|密碼|密码|建立帳戶|创建账号|使用手機號|微信登錄|微信登录",
     re.I,
@@ -196,11 +221,21 @@ def has_visual_interaction(inter: dict[str, Any], min_rms: float = 1.5) -> bool:
     idle_drift = float(inter.get("idle_drift_rms") or 0.0)
     vt_changed = bool(inter.get("vt_changed"))
     if idle_drift >= 3.0 and not vt_changed:
-        return max(diffs) >= max(min_rms, idle_drift * 1.35)
+        # Cap idle_drift baseline at 18.0 so rich auto-playing hero carousels/video feeds
+        # (idle_drift ~30-50, real scroll ~25-35) are not misclassified as tiny spinners.
+        return max(diffs) >= max(min_rms, min(idle_drift, 18.0) * 1.35)
     return max(diffs) >= min_rms
 
 EXIT_TAP_RE = re.compile(
     r"^(close|exit|quit|cancel|no,?\s*i\s*am\s*under\s*18|under\s*18|關閉|关闭|退出|取消|未滿18|未满18)$",
+    re.I,
+)
+
+LEGAL_OR_CMP_LINK_RE = re.compile(
+    r"(privacy\s*policy|terms\s+of\s+(?:use|service)|terms\s*&\s*conditions|user\s*agreement|"
+    r"manage\s+(?:our\s+)?partners|learn\s+more|do\s+not\s+(?:share\s+or\s+)?sell|"
+    r"管理(?:我们|我們)?的合作商|选择合作商|選擇合作商|隐私政策|隱私政策|隐私权政策|隱私權政策|"
+    r"用户协议|用戶協議|服务条款|服務條款|《[^》]{1,12}(?:协议|協議|条款|條款|隐私|隱私)》)",
     re.I,
 )
 
@@ -406,7 +441,7 @@ def pick_distinct_vt_targets(
     for v in views:
         txt = (v.get("text") or "").strip()
         vid = (v.get("id") or "").strip()
-        if hk.DENY_RE.search(txt) or hk.DENY_RE.search(vid) or EXIT_TAP_RE.match(txt):
+        if hk.DENY_RE.search(txt) or hk.DENY_RE.search(vid) or EXIT_TAP_RE.match(txt) or LEGAL_OR_CMP_LINK_RE.search(txt):
             continue
         cx = v["x"] + v["w"] // 2
         cy = v["y"] + v["h"] // 2
@@ -416,7 +451,7 @@ def pick_distinct_vt_targets(
             continue
         if not v.get("clickable") and not txt:
             continue
-        # Score: prefer navigation tabs / search / explore / content cards / login CTAs
+        # Score: prefer navigation tabs / search / explore / primary action CTAs / content cards
         score = 10
         if v.get("clickable"):
             score += 30
@@ -424,12 +459,16 @@ def pick_distinct_vt_targets(
             score += 40
         elif re.search(r"(edittext|search)", v.get("cls", ""), re.I):
             score += 35
+        elif re.match(r"^(get started|continue|start|next|skip|agree|accept|ok|got it|开始|開始|继续|繼續|下一步|跳过|跳過)$", txt, re.I):
+            score += 32
         elif cy >= int(height * 0.80):
             # Bottom nav tab!
             score += 25
         elif int(height * 0.22) <= cy <= int(height * 0.72) and v["w"] >= 180 and v["h"] >= 60:
             # Main content card or CTA button
             score += 20
+        if not v.get("clickable") and (re.search(r"\blogo\b", txt, re.I) or len(txt) > 40):
+            score -= 20
         label = f"vt:{(txt or vid or v.get('cls', ''))[:28]}"
         cands.append((score, cx, cy, label))
 
@@ -649,24 +688,65 @@ def run_hk_app_e2e(
             if not alive_draw:
                 early_crash_why = "process died before first draw"
             else:
-                # 3. Consent / onboarding dismissal (EN + TC + SC)
+                # 3. Consent / onboarding / permission dismissal (EN + TC + SC; ViewTree first, RapidOCR bbox fallback)
                 dismissed: list[str] = []
                 cur_views = views1
-                for _ in range(3):
+                cur_shot_for_consent = shot1
+                for c_step in range(4):
                     cur_vt_joined = " | ".join(hk.extract_vt_texts(cur_views, 25))
                     if POLICY_BLOCK_RE.search(cur_vt_joined):
                         break
                     btn = dev.find_vt(cur_views, text_rx=CONSENT_RX, min_y=80)
-                    if not btn:
+                    if btn:
+                        dev.tap(*l4j.center_of(btn))
+                        dismissed.append((btn.get("text") or "")[:24])
+                    elif use_ocr and cur_shot_for_consent.exists():
+                        ocr_boxes, _ = l4_ocr.extract_ocr_boxes(cur_shot_for_consent, ocr_url=ocr_url)
+                        ocr_joined = l4_ocr.normalize_nospace(" | ".join(b["text"] for b in ocr_boxes))
+                        if l4_ocr.OCR_POLICY_WALL_RE.search(ocr_joined) or l4_ocr.OCR_PAYWALL_ONLY_RE.search(ocr_joined):
+                            break
+                        # If a privacy/terms checkbox sits directly above the consent button, tick it first
+                        chk_box = l4_ocr.find_ocr_box(
+                            None,
+                            r"(本人同意|i have read and agree|i agree to the|read and agree)",
+                            deny_pattern=OCR_CTA_DENY_RX,
+                            min_y=int(dev.height * 0.45),
+                            max_y=int(dev.height * 0.90),
+                            prefer="bottom",
+                            boxes=ocr_boxes,
+                        )
+                        if chk_box and c_step == 0:
+                            # Tap near left edge of the checkbox row (checkbox circle/box)
+                            chk_x = max(48, int(chk_box["bbox"][0]) - 28)
+                            dev.tap(chk_x, chk_box["cy"])
+                            time.sleep(0.5)
+                        ocr_btn = l4_ocr.find_ocr_box(
+                            None,
+                            OCR_CTA_DISMISS_RX,
+                            deny_pattern=OCR_CTA_DENY_RX,
+                            min_x=24,
+                            max_x=dev.width - 24,
+                            min_y=int(dev.height * 0.12),
+                            max_y=int(dev.height * 0.95),
+                            prefer="bottom",
+                            boxes=ocr_boxes,
+                        )
+                        if not ocr_btn:
+                            break
+                        dev.tap(ocr_btn["cx"], ocr_btn["cy"])
+                        dismissed.append(f"ocr:{ocr_btn['text'][:20]}")
+                    else:
                         break
-                    dev.tap(*l4j.center_of(btn))
-                    dismissed.append((btn.get("text") or "")[:24])
                     time.sleep(1.8)
                     dev.allow_oh_permission_dialogs(max_dialogs=2)
                     fg_c, aid_c = dev.foreground_info()
                     if fg_c == pkg and aid_c:
                         aid = aid_c
                     cur_views = dev.dump_view_tree(aid)
+                    if use_ocr:
+                        step_shot = app_dir / f"01c_consent_{c_step + 1}.jpeg"
+                        dev.screenshot(step_shot)
+                        cur_shot_for_consent = step_shot
 
                 shot2 = app_dir / "02_ready.jpeg"
                 dev.screenshot(shot2)
@@ -720,20 +800,43 @@ def run_hk_app_e2e(
                 if fg_s == pkg and (diff_scroll >= 3.0 or set(vt3) != set(vt2)):
                     transitions += 1
 
-                # Action 2: Safe ViewTree-guided tap (or visual CTA button / safe center tap)
+                # Action 2: Safe ViewTree-guided tap (or OCR nav/dismiss CTA, visual CTA button, or safe center tap)
                 targets = pick_distinct_vt_targets(views3 or cur_views, dev.width, dev.height, used_xy)
                 if targets:
                     tx1, ty1, tap1_src = targets[0]
                 else:
-                    vis = (
-                        l4j.find_visual_button(shot3, "blue")
-                        or l4j.find_visual_button(shot3, "green")
-                        or l4j.find_visual_button(shot3, "orange")
-                    )
-                    if vis:
-                        tx1, ty1, tap1_src = vis[0], vis[1], "visual-cta"
+                    ocr_nav1 = None
+                    if use_ocr and shot3.exists():
+                        ocr_boxes3, _ = l4_ocr.extract_ocr_boxes(shot3, ocr_url=ocr_url)
+                        ocr_nav1 = l4_ocr.find_ocr_box(
+                            None,
+                            OCR_CTA_DISMISS_RX,
+                            deny_pattern=OCR_CTA_DENY_RX,
+                            min_x=24, max_x=dev.width - 24,
+                            min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.95),
+                            prefer="bottom",
+                            boxes=ocr_boxes3,
+                        ) or l4_ocr.find_ocr_box(
+                            None,
+                            OCR_NAV_CTA_RX,
+                            deny_pattern=OCR_CTA_DENY_RX,
+                            min_x=24, max_x=dev.width - 24,
+                            min_y=int(dev.height * 0.12), max_y=int(dev.height * 0.96),
+                            prefer="bottom",
+                            boxes=ocr_boxes3,
+                        )
+                    if ocr_nav1:
+                        tx1, ty1, tap1_src = ocr_nav1["cx"], ocr_nav1["cy"], f"ocr:{ocr_nav1['text'][:22]}"
                     else:
-                        tx1, ty1, tap1_src = dev.width // 2, int(dev.height * 0.50), "fallback-mid"
+                        vis = (
+                            l4j.find_visual_button(shot3, "blue")
+                            or l4j.find_visual_button(shot3, "green")
+                            or l4j.find_visual_button(shot3, "orange")
+                        )
+                        if vis:
+                            tx1, ty1, tap1_src = vis[0], vis[1], "visual-cta"
+                        else:
+                            tx1, ty1, tap1_src = dev.width // 2, int(dev.height * 0.50), "fallback-mid"
                 used_xy.append((tx1, ty1))
                 dev.tap(tx1, ty1)
                 time.sleep(2.4)
@@ -766,9 +869,40 @@ def run_hk_app_e2e(
                         time.sleep(2.2)
                         dev.allow_oh_permission_dialogs(max_dialogs=1)
                     else:
-                        tx2, ty2, tap2_src = int(dev.width * 0.72), int(dev.height * 0.90), "fallback-tab"
-                        dev.tap(tx2, ty2)
-                        time.sleep(2.0)
+                        ocr_nav2 = None
+                        if use_ocr and shot4.exists():
+                            ocr_boxes4, _ = l4_ocr.extract_ocr_boxes(shot4, ocr_url=ocr_url)
+                            cand_boxes4 = [
+                                b for b in ocr_boxes4
+                                if all(abs(b["cx"] - ux) >= 70 or abs(b["cy"] - uy) >= 70 for ux, uy in used_xy)
+                            ]
+                            ocr_nav2 = l4_ocr.find_ocr_box(
+                                None,
+                                OCR_CTA_DISMISS_RX,
+                                deny_pattern=OCR_CTA_DENY_RX,
+                                min_x=24, max_x=dev.width - 24,
+                                min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.95),
+                                prefer="bottom",
+                                boxes=cand_boxes4,
+                            ) or l4_ocr.find_ocr_box(
+                                None,
+                                OCR_NAV_CTA_RX,
+                                deny_pattern=OCR_CTA_DENY_RX,
+                                min_x=24, max_x=dev.width - 24,
+                                min_y=int(dev.height * 0.12), max_y=int(dev.height * 0.96),
+                                prefer="bottom",
+                                boxes=cand_boxes4,
+                            )
+                        if ocr_nav2:
+                            tx2, ty2, tap2_src = ocr_nav2["cx"], ocr_nav2["cy"], f"ocr:{ocr_nav2['text'][:22]}"
+                            used_xy.append((tx2, ty2))
+                            dev.tap(tx2, ty2)
+                            time.sleep(2.2)
+                            dev.allow_oh_permission_dialogs(max_dialogs=1)
+                        else:
+                            tx2, ty2, tap2_src = int(dev.width * 0.72), int(dev.height * 0.90), "fallback-tab"
+                            dev.tap(tx2, ty2)
+                            time.sleep(2.0)
                     dev.screenshot(shot5)
                     diff_tap2 = l4j.region_rms_diff(shot4, shot5) or 0.0
                     fg_t2, aid_t2 = dev.foreground_info()
@@ -961,7 +1095,7 @@ def run_hk_app_e2e(
     elif is_login_gated and (transitions >= 1 or external_handoff):
         res["verdict"] = "PASS_L4_LOGIN_GATED"
         res["why"] = f"login/auth-gated UI verified (transitions={transitions}, handoff={external_handoff}, std={fd_s.get('stddev')}) + BG/FG same_pid=True"
-    elif (transitions >= 1 and visual_interactive) or external_handoff:
+    elif (transitions >= 1 and visual_interactive) or (external_handoff and transitions >= 1):
         res["verdict"] = "PASS_L4_INTERACTIVE"
         res["why"] = f"interactive E2E verified (transitions={transitions}, scroll={inter.get('diff_scroll')}, tap1={inter.get('tap1', {}).get('rms_diff')}, tap2={inter.get('tap2', {}).get('rms_diff')}) + BG/FG same_pid=True"
     elif is_login_gated:
@@ -978,18 +1112,25 @@ def run_hk_app_e2e(
         res["verdict"] = "DEGRADED"
         res["why"] = f"rendered (std={fd_s.get('stddev')}) but 0 UI state transitions across scroll+2 taps"
 
-    # 7b. GPU/Remote PaddleOCR fail-closed refinement on PASS_L4_* candidates + periodic stipple telemetry
+    # 7b. GPU/Remote PaddleOCR Phase A v6 fail-closed refinement on PASS_L4_* candidates + stipple/shimmer telemetry
+    shot4_p = app_dir / "04_interact1.jpeg"
     shot6_p = app_dir / "06_bg_fg.jpeg"
     shot5_p = app_dir / "05_interact2.jpeg"
     if not shot5_p.exists():
-        shot5_p = app_dir / "04_interact1.jpeg"
+        shot5_p = shot4_p
     if shot6_p.exists():
         res["visual_quality"] = {"stipple": oracles.detect_periodic_stipple(shot6_p)}
     if use_ocr and str(res.get("verdict", "")).startswith("PASS_L4_"):
+        ocr4_txt, _ = l4_ocr.extract_ocr_text(shot4_p, ocr_url=ocr_url) if shot4_p.exists() else ("", "")
         ocr5_txt, ocr5_be = l4_ocr.extract_ocr_text(shot5_p, ocr_url=ocr_url)
         ocr6_txt, ocr6_be = l4_ocr.extract_ocr_text(shot6_p, ocr_url=ocr_url)
+        shimmer5 = oracles.detect_shimmer_skeleton(shot5_p, ocr5_txt) if shot5_p.exists() else {"shimmer": False}
+        shimmer6 = oracles.detect_shimmer_skeleton(shot6_p, ocr6_txt) if shot6_p.exists() else {"shimmer": False}
+        res.setdefault("visual_quality", {})["shimmer_post"] = shimmer5
+        res["visual_quality"]["shimmer_bg_fg"] = shimmer6
         res["ocr_audit"] = {
             "backend": ocr6_be or ocr5_be,
+            "prev_text": ocr4_txt[:600],
             "post_text": ocr5_txt[:1200],
             "bg_fg_text": ocr6_txt[:1200],
         }
@@ -1001,6 +1142,9 @@ def run_hk_app_e2e(
             transitions=transitions,
             vt_count=int(fd_s.get("vt_count") or 0),
             external_handoff=external_handoff,
+            ocr_prev=ocr4_txt,
+            shimmer_post=bool(shimmer5.get("shimmer")),
+            shimmer_bg_fg=bool(shimmer6.get("shimmer")),
         )
         if ov_verdict:
             res["ocr_audit"]["raw_verdict_before_ocr"] = res["verdict"]
@@ -1074,6 +1218,7 @@ def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elap
     for r in results:
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     passed = sum(v for k, v in counts.items() if k.startswith("PASS_L4_"))
+    conf_telemetry = l4_conf.summarize_scorecard_confidence(results)
     card = {
         "label": label,
         "updated_utc": utc_now(),
@@ -1081,6 +1226,7 @@ def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elap
         "total_passed": passed,
         "elapsed_s": round(elapsed_s, 1),
         "counts": counts,
+        "confidence_telemetry": conf_telemetry,
         "apps": results,
     }
     (out_dir / "hk_top100_scorecard.json").write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n")
@@ -1091,6 +1237,11 @@ def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elap
         f"- **Updated (UTC):** {card['updated_utc']}",
         f"- **Tested:** {len(results)} | **Passed (`PASS_L4_*`):** {passed}",
         f"- **Counts:** `{json.dumps(counts)}`",
+        f"- **L3+L4 Oracle Telemetry:** OCR audited=`{conf_telemetry['ocr_audited_candidates']}` "
+        f"(coverage=`{conf_telemetry['ocr_coverage_pct']}%`, downgraded=`{conf_telemetry['ocr_downgraded']}`, "
+        f"shimmer=`{conf_telemetry['shimmer_downgraded']}`), "
+        f"L3 same-PID=`{conf_telemetry['l3_same_pid_pass_ratio_pct']}%`, "
+        f"non-blank=`{conf_telemetry['l3_non_blank_pass_ratio_pct']}%`",
         "",
         "| Rank | Package | Title | Verdict | Transitions | SamePID | Evidence |",
         "| ---: | :--- | :--- | :--- | ---: | :--- | :--- |",
