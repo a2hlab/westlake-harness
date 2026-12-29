@@ -608,6 +608,131 @@ class TestHkTop100Runner(unittest.TestCase):
         )
         self.assertIsNone(v_safe, why_safe)
 
+    def test_phase_a_v4_unseen_top900_fp_guards(self) -> None:
+        import l4_ocr
+
+        # 1. PerimeterX / anti-bot human verification even on LOGIN_GATED (#814 Quizlet) -> BLOCKED_POLICY
+        v814, why814 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_LOGIN_GATED",
+            ocr_post="The best way to study | Sign up for free | Continue with Google",
+            ocr_bg_fg="Before we continue... | Press & Hold to confirm you are a human (and not a bot). | Press & Hold",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 0.0}},
+            transitions=0,
+            vt_count=6,
+        )
+        self.assertEqual(v814, "BLOCKED_POLICY", why814)
+        self.assertIsNotNone(runner.POLICY_BLOCK_RE.search("Press & Hold to confirm you are a human"))
+
+        # 2. Offline error modal (#827 mySugr) -> DEGRADED
+        v827, why827 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="mySugr | Oops, you're offline | Please go online and try again. | Cancel | Try again",
+            ocr_bg_fg="mySugr | Oops, you're offline | Please go online and try again. | Cancel | Try again",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 1.5}, "tap2": {"rms_diff": 0.0}},
+            transitions=1,
+            vt_count=3,
+        )
+        self.assertEqual(v827, "DEGRADED", why827)
+
+        # 3. Persistent CCPA / legal ToS / GDPR / IAB TCF v2 consent walls (#806, #816, #842, #844, #853) -> DEGRADED
+        for txt in (
+            "My data preferences | Allow the sale or sharing of my data | Don't sell or share my data | Save and close",
+            "Terms of Service Privacy Policy | TERMS OF SERVICE | PLEASE READ THESE TERMS CAREFULLY BECAUSE THEY ARE A LEGAL AGREEMENT BETWEEN YOU AND RIVER GAME",
+            "Please accept our Terms of use and Privacy policy to play | By pressing Accept you confirm that you have read and agreed",
+            "weather24 | Free with ads | Storage and processing of data for personalized advertising | Privacy Center | We and our partners need your consent",
+            "This app will process personal and device data which may be shared with 35 third-party vendors | Store and/or access information on a device | Create profiles for personalised advertising | ACCEPT ALL",
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=txt,
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 12.0, "tap1": {"rms_diff": 40.0}, "tap2": {"rms_diff": 15.0}},
+                transitions=3,
+                vt_count=2,
+            )
+            self.assertEqual(v, "DEGRADED", f"{txt[:40]} -> {v} ({why})")
+
+        # 4. Scareware / countdown ad (#826), DoorDash external ad (#851), OHOS browser escape (#819, #857) -> DEGRADED
+        for t5, t6, inter, vt in (
+            (
+                "Phone Cleanup: AI Cleaner",
+                "Your Android device is severely compromised by 92 viruses. | 30 seconds to clean up. | OK",
+                {"diff_scroll": 20.4, "tap1": {"rms_diff": 7.7}, "tap2": {"rms_diff": 22.4}},
+                1,
+            ),
+            (
+                "输入网址... | OHOS | OH移植 | 百度 | 必应",
+                "WHEN WERE YOU BORN? | 2008 | START | BY TAPPING START YOU AGREE THE TERMS OF SERVICE",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 120.3}},
+                1,
+            ),
+            (
+                "输入网址... | OHOS | OH移植 | 百度 | 必应",
+                "Your time. Your goals. | Sign up to become a Dasher",
+                {"diff_scroll": 144.4, "tap1": {"rms_diff": 112.7}, "tap2": {"rms_diff": 0.0}},
+                2,
+            ),
+            (
+                "输入网址... | OHOS | OH移植 | 百度 | 必应",
+                "CARROM | Login with Facebook | Play as Guest | By playing our game, you confirm you accept our privacy policy and terms and conditions.",
+                {"diff_scroll": 0.14, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 149.4}},
+                0,
+            ),
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=t5,
+                ocr_bg_fg=t6,
+                inter=inter,
+                transitions=2,
+                vt_count=vt,
+                external_handoff=True,
+            )
+            self.assertEqual(v, "DEGRADED", f"{t6[:40]} -> {v} ({why})")
+
+        # 5. Persistent animated paywall carousel (#847), stuck LOADING splash (#870), static single-label splash (#804) -> DEGRADED
+        v847, why847 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="GEOTRACK360 | Privacy Policy and Terms and Conditions | Auto-renewal. Cancel anytime.",
+            ocr_bg_fg="Type a number | Privacy Policy and Terms and Conditions | Auto-renewal. Cancel anytime.",
+            inter={"diff_scroll": 49.8, "tap1": {"rms_diff": 67.0}, "tap2": {"rms_diff": 68.1}},
+            transitions=4,
+            vt_count=15,
+        )
+        self.assertEqual(v847, "DEGRADED", why847)
+
+        v870, why870 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="LOADING..",
+            ocr_bg_fg="LOADING",
+            inter={"diff_scroll": 11.3, "tap1": {"rms_diff": 9.3}, "tap2": {"rms_diff": 10.2}},
+            transitions=4,
+            vt_count=1,
+        )
+        self.assertEqual(v870, "DEGRADED", why870)
+
+        v804, why804 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="G GlobalComix",
+            ocr_bg_fg="G GlobalComix",
+            inter={"diff_scroll": 24.2, "tap1": {"rms_diff": 24.2}, "tap2": {"rms_diff": 11.3}},
+            transitions=4,
+            vt_count=0,
+        )
+        self.assertEqual(v804, "DEGRADED", why804)
+
+        # 6. Genuine interactive app with browser OAuth handoff even at vt=0 (#756 Veeka) MUST NOT be downgraded
+        v_veeka, why_veeka = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="输入网址.. | OHOS | OH移植 | 百度 | 必应",
+            ocr_bg_fg="Veeka | User cancelled | Login via Facebook | Login via Google | By continuing you agree to the User Services Agreement",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 69.89}},
+            transitions=1,
+            vt_count=0,
+            external_handoff=True,
+        )
+        self.assertIsNone(v_veeka, why_veeka)
+
 
 if __name__ == "__main__":
     unittest.main()

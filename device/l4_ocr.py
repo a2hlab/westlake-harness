@@ -58,6 +58,8 @@ OCR_POLICY_WALL_RE = re.compile(
     r"willbeshutdownon|hasbeenshutdown|servicewillbeshutdown|servicehasbeendiscontinued|"
     r"appisnolongeravailable|appwillbediscontinued|"
     r"checkthatgoogleplayisenabled|googleplayisnotenabled|playintegrity|"
+    r"confirmyouareahuman|verifyyouarehuman|pressandholdtoconfirm.*human|"
+    r"areyouahuman.*notabot|humanverification|"
     r"notavailableinyourcountry|notavailableinyourregion|unavailableinyourregion|"
     r"patchn[go]tes?.*up[do]ate|up[do]atenow|ob\d{2}.*patchn[go]tes?|"
     r"版本過舊|版本过旧|需要更新|請更新到最新版本|请更新到最新版本|當前地區不支援|当前地区不支持|"
@@ -92,7 +94,8 @@ OCR_ERROR_WALL_RE = re.compile(
     r"somethingwentwrong.*tryagain|unabletoconnect.*tryagain|"
     r"failedtoconnect.*tryagain|connectionfailed.*(?:retry|tryagain)|"
     r"networkerror.*(?:retry|tryagain)|servererror.*(?:retry|tryagain)|"
-    r"nointernetconnection.*(?:retry|tryagain)|checkyourinternetconnection.*(?:retry|tryagain))",
+    r"nointernetconnection.*(?:retry|tryagain)|checkyourinternetconnection.*(?:retry|tryagain)|"
+    r"oopsyoureoffline|pleasegoonlineandtryagain|youreoffline.*tryagain|youareoffline.*tryagain)",
     re.I,
 )
 
@@ -131,6 +134,43 @@ OCR_PAYWALL_ONLY_RE = re.compile(
     r"(getfullaccess.*cancelanytimeautorenewable.*subscriptionterms|"
     r"cancelanytimeautorenewable.*subscriptionterms.*billed|"
     r"startfreetrial.*subscriptionisbilledafterthetrialends)",
+    re.I,
+)
+
+# 4b. Persistent subscription paywall even with an animated/carousel backdrop (both post and BG/FG keep auto-renewal + legal footer)
+OCR_CAROUSEL_PAYWALL_RE = re.compile(
+    r"(autorenewalcancelanytime.*privacypolicyandtermsandconditions|"
+    r"privacypolicyandtermsandconditions.*autorenewalcancelanytime)",
+    re.I,
+)
+
+# 4c. Persistent CCPA / GDPR / IAB TCF v2 / full-screen legal ToS consent walls (matched on BOTH post & BG/FG)
+OCR_PERSISTENT_CONSENT_RE = re.compile(
+    r"(mydatapreferences.*(?:dontsellorsharemydata|allowthesaleorsharingofmydata)|"
+    r"pleasereadthesetermscarefully.*legalagreementbetweenyou|"
+    r"^termsofserviceprivacypolicy|^termsofservice.*pleasereadthesetermscarefully|"
+    r"pleaseacceptourtermsofuseandprivacypolicy|bypressingacceptyouconfirm|"
+    r"weandourpartnersneedyourconsent|storageandprocessingofdataforpersonalizedadvertising|"
+    r"freewithads.*privacycenter|"
+    r"processpersonalanddevicedata.*thirdpartyvendors|"
+    r"storeandoraccessinformationonadevice.*personalisedadvertising|"
+    r"legitimateinterest.*vendorlist)",
+    re.I,
+)
+
+# 4d. Full-screen scareware / deceptive ad / external ad takeover interstitials
+OCR_SCAREWARE_AD_RE = re.compile(
+    r"(severelycompromisedby\d*viruses|secondstocleanup|"
+    r"redirectedtothegoogleplay.*installtheapp|deviceisinfected.*viruses|"
+    r"signuptobecomeadasher)",
+    re.I,
+)
+
+# 4e. OHOS default browser home screen (external browser escape from an ad or gate link)
+OCR_OH_BROWSER_HOME_RE = re.compile(r"(输入网址.*百度|oh移植.*百度)", re.I)
+OCR_AGE_TOS_GATE_RE = re.compile(
+    r"(whenwereyouborn.*termsofservice|enteryourage.*privacypolicy|"
+    r"byplayingourgameyouconfirmyouaccept.*privacypolicy)",
     re.I,
 )
 
@@ -346,18 +386,39 @@ def evaluate_ocr_verdict_gate(
             f"ocr splash-to-paywall/consent gate without follow-up interaction (steps={active_steps}, tap2={t2})",
         )
 
-    # 4b. Persistent subscription paywall (post and BG/FG remain on Subscription Terms with tap2 static)
-    if t2 < 2.5 and OCR_PAYWALL_ONLY_RE.search(ns5) and OCR_PAYWALL_ONLY_RE.search(ns6):
+    # 4b. Persistent subscription paywall (post and BG/FG remain on Subscription Terms with tap2 static, or animated paywall carousel)
+    if (
+        (t2 < 2.5 and OCR_PAYWALL_ONLY_RE.search(ns5) and OCR_PAYWALL_ONLY_RE.search(ns6))
+        or (OCR_CAROUSEL_PAYWALL_RE.search(ns5) and OCR_CAROUSEL_PAYWALL_RE.search(ns6))
+    ):
         return (
             "DEGRADED",
             f"ocr persistent paywall-only screen without app entry (steps={active_steps}, tap2={t2})",
         )
 
-    # 4c. Undismissed privacy-policy screen (both post and BG/FG start with Privacy Policy, tap2 static)
-    if t2 < 2.5 and ns5.startswith("privacypolicy") and ns6.startswith("privacypolicy"):
+    # 4c. Undismissed privacy-policy / CCPA / GDPR / TCF / legal ToS consent wall (persistent on both post & BG/FG)
+    if (
+        (t2 < 2.5 and ns5.startswith("privacypolicy") and ns6.startswith("privacypolicy"))
+        or (OCR_PERSISTENT_CONSENT_RE.search(ns5) and OCR_PERSISTENT_CONSENT_RE.search(ns6))
+    ):
         return (
             "DEGRADED",
-            f"ocr persistent privacy-policy gate without dismissal (steps={active_steps}, tap2={t2})",
+            f"ocr persistent privacy/consent gate without dismissal (steps={active_steps}, tap2={t2})",
+        )
+
+    # 4c2. Full-screen scareware / deceptive ad / external ad takeover interstitial
+    m_scare = OCR_SCAREWARE_AD_RE.search(ns_all)
+    if m_scare:
+        return (
+            "DEGRADED",
+            f"ocr full-screen ad/scareware takeover without app entry: {m_scare.group(0)[:60]}",
+        )
+
+    # 4c3. Escaped to OHOS browser home page during interaction from an age/ToS/game-consent gate
+    if OCR_OH_BROWSER_HOME_RE.search(ns5) and OCR_AGE_TOS_GATE_RE.search(ns6):
+        return (
+            "DEGRADED",
+            f"ocr external OHOS browser escape without app entry (sc={sc}, tap1={t1}, vt={vt_count})",
         )
 
     # 4d. Persistent permission-rationale-only screen (or permission rationale -> cookie consent wall)
@@ -376,7 +437,22 @@ def evaluate_ocr_verdict_gate(
             f"ocr feedback-only dead-end dialog without app entry (steps={active_steps}, tap2={t2})",
         )
 
-    # 5. Pure stretched promo/splash backdrop with zero readable text & zero ViewTree across <=1 step
+    # 5. Stuck LOADING splash, static single-label zero-ViewTree splash, or zero-text cycling backdrop
+    if re.fullmatch(r"(?:now)?loading\d{0,3}", ns5) and re.fullmatch(r"(?:now)?loading\d{0,3}", ns6):
+        return (
+            "DEGRADED",
+            f"ocr stuck loading splash across post-interact and BG/FG (vt={vt_count}, steps={active_steps})",
+        )
+    if (
+        0 < len(ns5) <= 18
+        and ns5 == ns6
+        and vt_count == 0
+        and len([p for p in (ocr_post or "").split("|") if p.strip()]) <= 2
+    ):
+        return (
+            "DEGRADED",
+            f"ocr static single-label splash with zero ViewTree ({ns5!r}, vt=0)",
+        )
     if len(ns5) <= 8 and len(ns6) <= 8 and vt_count == 0 and active_steps <= 1:
         return (
             "DEGRADED",
