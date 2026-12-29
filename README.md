@@ -107,6 +107,7 @@ round and ranked by what followed it ([method](analysis/RUNTIME-TELLS.md)).
 
 | Path | Contents |
 |---|---|
+| **[Harness review regressions](benchmark/2026-12-29-review/README.md)** | **Offline checks for install ownership, stale reports, incomplete device evidence and the installed scanner** |
 | **[benchmark/2026-10-26-demo-artifact-recovery/](benchmark/2026-10-26-demo-artifact-recovery/README.md)** | **SHA256 demo artifact store, independent remote recovery, build inputs and explicit rebuild gaps** |
 | **[Normal Genshin icon launch](benchmark/2026-10-21-commercial-game/normal-ui-01/)** | White-screen → desktop evidence, exact exit log, no game-frame claim |
 | **[Genshin commercial-game qualification](benchmark/2026-10-21-commercial-game/README.md)** | Official input, 11 prior implementation mappings, exact 32-ELF/5-DEX scan and five method-level REA observations. Later normal-icon launch records white screen then exit; no game-frame claim. |

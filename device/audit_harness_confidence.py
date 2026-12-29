@@ -9,10 +9,14 @@ against an archived or live visually audited HK Top 1-1000 benchmark index and p
 
 Exits 0 iff Precision >= --target-pct AND Recall >= --target-pct (and Cake Confidence >= --target-pct).
 
+Use the measured layer scores and supply each flag only if that gate passed.
+
 Usage:
     python3 device/audit_harness_confidence.py \\
         --index hk1000_benchmark_index.json \\
         --ocr-cache hk1000_ocr_cache.json \\
+        --l1-score "$L1_SCORE" --l2-score "$L2_SCORE" --l3-score "$L3_SCORE" \\
+        --l1-base-ok --l2-zero-fail \\
         --target-pct 95.0 \\
         --out confidence_audit.json
 """
@@ -80,7 +84,7 @@ def evaluate_case(
 
     ov: str | None = None
     reason = ""
-    raw_v = str(entry.get("raw_verdict") or "PASS_L4_INTERACTIVE")
+    raw_v = entry["raw_verdict"]
 
     if include_visual_gates:
         if raw_v == "PASS_L4_INTERACTIVE" and inter and not runner.has_visual_interaction(inter):
@@ -114,7 +118,7 @@ def evaluate_case(
         "band": entry.get("band", "unknown"),
         "rank": entry.get("rank", 0),
         "package": entry.get("package", ""),
-        "ground_truth": entry.get("ground_truth", "TP"),
+        "ground_truth": entry["ground_truth"],
         "pred_pass": ov is None,
         "override_verdict": ov,
         "reason": reason,
@@ -129,11 +133,11 @@ def audit_benchmark(
     *,
     include_visual_gates: bool = True,
     use_live_ocr_fallback: bool = False,
-    l1_score: float = 1.0,
-    l1_base_ok: bool = True,
-    l2_score: float = 1.0,
-    l2_zero_fail: bool = True,
-    l3_score: float = 1.0,
+    l1_score: float | None = None,
+    l1_base_ok: bool = False,
+    l2_score: float | None = None,
+    l2_zero_fail: bool = False,
+    l3_score: float | None = None,
     target_pct: float = 95.0,
 ) -> dict[str, Any]:
     tp = fp = tn = fn = 0
@@ -141,7 +145,32 @@ def audit_benchmark(
     false_kills: list[dict[str, Any]] = []
     missed_fps: list[dict[str, Any]] = []
 
-    for entry in entries:
+    unaudited = []
+    for index, entry in enumerate(entries):
+        valid = isinstance(entry, dict) and isinstance(entry.get("package"), str) and entry["package"].strip()
+        if valid:
+            valid = (entry.get("raw_verdict") in ("PASS_L4_INTERACTIVE", "PASS_L4_FULL_AV", "PASS_L4_LOGIN_GATED")
+                     and re.fullmatch(r"TP|FP(?:_[A-Z0-9_]+)?", str(entry.get("ground_truth", ""))))
+        if valid:
+            for key in ("shot5", "shot6"):
+                shot = entry.get(key)
+                if not isinstance(shot, str) or not shot:
+                    valid = False
+                    break
+                if include_visual_gates:
+                    from PIL import Image
+                    try:
+                        with Image.open(shot) as im:
+                            im.verify()
+                    except (ValueError, OSError, SyntaxError):
+                        valid = False
+                        break
+                elif not (isinstance(ocr_cache.get(shot), str) or (use_live_ocr_fallback and Path(shot).is_file())):
+                    valid = False
+                    break
+        if not valid:
+            unaudited.append(index)
+            continue
         ev = evaluate_case(
             entry,
             ocr_cache,
@@ -169,16 +198,24 @@ def audit_benchmark(
 
     confusion = conf.compute_confusion_metrics(tp=tp, fp=fp, tn=tn, fn=fn)
     cake = conf.compute_cake_confidence(
-        l1_score=l1_score,
+        l1_score=l1_score or 0.0,
         l1_base_ok=l1_base_ok,
-        l2_score=l2_score,
+        l2_score=l2_score or 0.0,
         l2_zero_fail=l2_zero_fail,
-        l3_score=l3_score,
+        l3_score=l3_score or 0.0,
         l4_confusion=confusion,
         target_pct=target_pct,
     )
+    missing = [f"L{i}" for i, value in enumerate((l1_score, l2_score, l3_score), 1)
+               if value is None or not 0 <= value <= 1]
+    for layer in missing:
+        cake["layers"][layer]["score_pct"] = None
+    if missing or unaudited or not entries:
+        cake.update(meets_target=False, cake_confidence_pct=0.0, incomplete=True)
     by_band = {band: conf.compute_confusion_metrics(**s) for band, s in by_band_raw.items()}
     return {
+        "unaudited_indices": unaudited,
+        "missing_layers": missing,
         "confusion": confusion,
         "cake": cake,
         "by_band": by_band,
@@ -193,9 +230,11 @@ def main() -> int:
     ap.add_argument("--ocr-cache", type=Path, default=None, help="Optional JSON map {screenshot_path: ocr_text}")
     ap.add_argument("--live-ocr", action="store_true", help="Run local RapidOCR when cache misses")
     ap.add_argument("--ocr-only", action="store_true", help="Skip pre-OCR visual gates (evaluate OCR+shimmer only)")
-    ap.add_argument("--l1-score", type=float, default=1.0)
-    ap.add_argument("--l2-score", type=float, default=1.0)
-    ap.add_argument("--l3-score", type=float, default=1.0)
+    ap.add_argument("--l1-score", type=float)
+    ap.add_argument("--l2-score", type=float)
+    ap.add_argument("--l3-score", type=float)
+    ap.add_argument("--l1-base-ok", action="store_true")
+    ap.add_argument("--l2-zero-fail", action="store_true")
     ap.add_argument("--target-pct", type=float, default=95.0)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
@@ -208,11 +247,15 @@ def main() -> int:
         cache,
         include_visual_gates=not args.ocr_only,
         use_live_ocr_fallback=args.live_ocr,
+        l1_base_ok=args.l1_base_ok,
+        l2_zero_fail=args.l2_zero_fail,
         l1_score=args.l1_score,
         l2_score=args.l2_score,
         l3_score=args.l3_score,
         target_pct=args.target_pct,
     )
+    if report["unaudited_indices"] or report["missing_layers"]:
+        print(f"Incomplete audit: unaudited={len(report['unaudited_indices'])}, missing={report['missing_layers']}")
     c = report["confusion"]
     ck = report["cake"]
 

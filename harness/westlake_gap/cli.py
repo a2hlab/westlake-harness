@@ -507,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
         summary = result["summary"]
         print(f"{summary['loads']} libraries asked for, {summary['staged_files']} staged: "
               f"missing {summary['missing'] or 'none'}; older than source {summary['older_than_source'] or 'none'} -> {args.out}")
+        if not summary["loads"] or summary["unresolved"]:
+            print(f"Incomplete deployment evidence ({summary['coverage']}, unresolved={len(summary['unresolved'])})")
+            return 2
         return 1 if summary["missing"] or summary["older_than_source"] else 0
     if args.command == "ndk-coverage":
         from . import ndk

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -112,6 +113,48 @@ LAUNCHER_BUNDLES = frozenset({
     "com.ohos.launcher",
     "com.ohos.systemui",
 })
+
+
+CORPUS_DIR = Path(os.environ.get("WORKSPACES") or Path(__file__).resolve().parents[2]) / "source-closure/inputs/corpus-hk"
+
+
+def package_present(dev, pkg: str) -> bool | None:
+    """Only an explicit BMS negative can authorize installation."""
+    out = dev.shell(f"bm dump -n {pkg} 2>&1 | head -n 5", timeout=12).strip()
+    if f'"{pkg}"' in out or out.startswith(f"{pkg}:"):
+        return True
+    if re.fullmatch(r"(?:error:\s*)?(?:bundle(?: name)? )?(?:not found|does not exist)\.?", out, re.I):
+        return False
+    # OH's bm dump -n also emits this generic error for absent packages.
+    # A transport error or a partial list cannot establish absence.
+    if out == "error: failed to get information and the parameters may be wrong.":
+        listing = dev.shell("bm dump -a 2>&1 && echo __BM_LIST_COMPLETE__", timeout=15)
+        rows = [line.strip() for line in listing.splitlines() if line.strip()]
+        if rows and rows[-1] == "__BM_LIST_COMPLETE__" and "ID: 100:" in rows:
+            names = [row for row in rows[:-1] if not re.fullmatch(r"ID: \d+:", row)]
+            if names and all(re.fullmatch(r"[\w.-]+", name) for name in names):
+                return pkg in names
+    return None
+
+
+def fresh_install_id(dev, pkg: str) -> tuple[int, int] | None:
+    """Confirm a first install, returning a token to recheck before optional cleanup."""
+    out = dev.shell(f"bm dump -n {pkg}", timeout=15)
+    header, _, data = out.partition("\n")
+    if header.strip() != f"{pkg}:":
+        return None
+    try:
+        info = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(info, dict):
+        return None
+    installed = info.get("installTime")
+    version = info.get("versionCode")
+    if (type(installed) is int and installed > 0 and installed == info.get("updateTime")
+            and type(version) is int):
+        return installed, version
+    return None
 
 
 class OhDevice:
@@ -755,6 +798,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hdc", default="hdc.exe")
     ap.add_argument("--serial", required=True)
+    ap.add_argument("--run-id", default="", help=argparse.SUPPRESS)
     ap.add_argument("--label", default="")
     ap.add_argument("--matrix", type=Path, required=True)
     ap.add_argument("--set", default="dual_device_25")
@@ -767,9 +811,13 @@ def main() -> int:
     apps = list(matrix[args.set])
     if args.only:
         want = {p.strip() for p in args.only.split(",") if p.strip()}
+        if not want or any(not any(w == a["package"] or w.lower() == a["name"].lower() for a in apps) for w in want):
+            ap.error("unknown or empty --only selection")
         apps = [a for a in apps if a["package"] in want or a["name"].lower() in {w.lower() for w in want}]
     if args.limit > 0:
         apps = apps[: args.limit]
+    if not apps:
+        ap.error("no selected applications")
 
     args.out.mkdir(parents=True, exist_ok=True)
     dev = OhDevice(args.hdc, args.serial)
@@ -794,8 +842,10 @@ def main() -> int:
         for item in results:
             counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
         summary = {
+            "run_id": args.run_id,
             "label": args.label or args.serial,
             "set": args.set,
+            "planned": [app["package"] for app in apps],
             "elapsed_s": round(time.monotonic() - t_all, 1),
             "counts": counts,
             "apps": results,

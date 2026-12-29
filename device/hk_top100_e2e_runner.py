@@ -3,7 +3,7 @@
 
 Builds on `hk1000_journey.py`, `l4_oracles.py`, and `l4_functional_journeys.py` to deliver
 high-confidence, fail-closed, resumable end-to-end verification across the official HK Top-100
-corpus (`/home/dspfac/a2hlab/source-closure/inputs/corpus-hk/hk-top1000.csv`):
+corpus (`$WORKSPACES/source-closure/inputs/corpus-hk/hk-top1000.csv`):
 
   - Automatic arm64 split-aware installation from `corpus-hk/dl` (`.apk` / `.xapk` / `.apkm`)
     via `bm install -p`, without deleting existing user app data.
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -46,7 +47,7 @@ import l4_functional_journeys as l4j  # noqa: E402
 import l4_ocr  # noqa: E402
 import l4_oracles as oracles  # noqa: E402
 
-CORPUS_DIR = Path("/home/dspfac/a2hlab/source-closure/inputs/corpus-hk")
+CORPUS_DIR = hk.CORPUS_DIR
 DEFAULT_CSV = CORPUS_DIR / "hk-top1000.csv"
 DEFAULT_DL_JSON = CORPUS_DIR / "downloads-hk.json"
 DEFAULT_DL_DIR = CORPUS_DIR / "dl"
@@ -328,9 +329,12 @@ def find_artifact(pkg: str, dl_meta: dict[str, Any], dl_dir: Path) -> Path | Non
     return None
 
 
+def install_succeeded(output: str) -> bool:
+    return re.fullmatch(r"install bundle successfully\.?", output.strip(), re.I) is not None
+
+
 def is_installed(dev: l4j.FunctionalDevice, pkg: str) -> bool:
-    out = dev.shell(f"bm dump -n {pkg} 2>&1 | head -n 5", timeout=12)
-    return f'"{pkg}"' in out or f"{pkg}:" in out
+    return hk.package_present(dev, pkg) is True
 
 
 def ensure_installed(
@@ -339,7 +343,10 @@ def ensure_installed(
     dl_meta: dict[str, Any],
     dl_dir: Path,
 ) -> dict[str, Any]:
-    if is_installed(dev, pkg):
+    present = hk.package_present(dev, pkg)
+    if present is None:
+        return {"status": "query_failed", "ok": False, "detail": "BMS package state unknown"}
+    if present:
         return {"status": "already_installed", "ok": True, "detail": "present_in_bms"}
 
     art = find_artifact(pkg, dl_meta, dl_dir)
@@ -380,17 +387,19 @@ def ensure_installed(
                 }
 
         install_out = dev.shell(f"bm install -p {remote_dir} 2>&1", timeout=180)
-        ok_inst = "install bundle successfully" in install_out.lower() or is_installed(dev, pkg)
-        if not ok_inst and "install internal error" in install_out.lower():
+        ok_inst = install_succeeded(install_out)
+        retried = not ok_inst and "install internal error" in install_out.lower()
+        if retried:
             # Transient OHOS BMS/installs internal lock during back-to-back wave installs: retry once.
             time.sleep(3.0)
             install_out = dev.shell(f"bm install -p {remote_dir} 2>&1", timeout=180)
-            ok_inst = "install bundle successfully" in install_out.lower() or is_installed(dev, pkg)
+            ok_inst = install_succeeded(install_out)
         if ok_inst:
             # Let OHOS installs/BMS settle APK cluster timestamps & dexopt dirs before first cold launch.
             time.sleep(4.0)
         return {
             "status": "installed" if ok_inst else "install_failed",
+            "cleanup_id": hk.fresh_install_id(dev, pkg) if ok_inst and not retried else None,
             "ok": ok_inst,
             "artifact": art.name,
             "splits": len(apks_to_push),
@@ -572,7 +581,9 @@ def run_hk_app_e2e(
     if auto_install:
         inst = ensure_installed(dev, pkg, dl_meta, dl_dir)
     else:
-        inst = {"status": "already_installed" if is_installed(dev, pkg) else "not_installed", "ok": is_installed(dev, pkg)}
+        present = hk.package_present(dev, pkg)
+        inst = {"status": {True: "already_installed", False: "not_installed", None: "query_failed"}[present],
+                "ok": present is True}
     res["install"] = inst
     if not inst.get("ok"):
         res["verdict"] = "FAIL_INSTALL"
@@ -1213,16 +1224,38 @@ def build_contact_sheet(results: list[dict[str, Any]], title: str, sheet_path: P
     canvas.save(sheet_path, quality=85)
 
 
+def resume_key(dev, args, pkg: str) -> str | None:
+    """Cache only when the device, runtime, installed app and oracle settings match."""
+    # Match /system/android/etc/ld.config.txt search order: /system/android/lib64 precedes oh-kit/.
+    runtime = dev.shell(
+        "bridge=/system/android/lib64/liboh_adapter_bridge.so; "
+        '[ -f "$bridge" ] || bridge=/system/android/lib64/oh-kit/liboh_adapter_bridge.so; '
+        'sha256sum /system/android/framework/oh-adapter-framework.jar "$bridge"',
+        timeout=20,
+    )
+    hashes = re.findall(r"(?m)^([0-9a-f]{64})\s+", runtime)
+    info = dev.shell(f"bm dump -n {pkg}", timeout=15)
+    version = re.search(r'"versionCode"\s*:\s*(\d+)', info)
+    if len(hashes) != 2 or not version:
+        return None
+    fields = [args.serial, args.label, pkg, version[1], hashes, args.no_ocr, args.ocr_url,
+              os.environ.get("WESTLAKE_OCR_URL"), args.no_install, args.keep_gms]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
 def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elapsed_s: float) -> None:
     counts: dict[str, int] = {}
     for r in results:
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     passed = sum(v for k, v in counts.items() if k.startswith("PASS_L4_"))
+    cached = sum(1 for row in results if row.get("cached"))
     conf_telemetry = l4_conf.summarize_scorecard_confidence(results)
     card = {
         "label": label,
         "updated_utc": utc_now(),
         "total_tested": len(results),
+        "tested_this_run": len(results) - cached,
+        "reused_from_cache": cached,
         "total_passed": passed,
         "elapsed_s": round(elapsed_s, 1),
         "counts": counts,
@@ -1235,7 +1268,8 @@ def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elap
         f"# HK Top-100 End-to-End L3+L4 Validation ({label})",
         "",
         f"- **Updated (UTC):** {card['updated_utc']}",
-        f"- **Tested:** {len(results)} | **Passed (`PASS_L4_*`):** {passed}",
+        f"- **Total:** {len(results)} | **This run:** {len(results) - cached} | **Cached:** {cached}",
+        f"- **Passed (`PASS_L4_*`):** {passed}",
         f"- **Counts:** `{json.dumps(counts)}`",
         f"- **L3+L4 Oracle Telemetry:** OCR audited=`{conf_telemetry['ocr_audited_candidates']}` "
         f"(coverage=`{conf_telemetry['ocr_coverage_pct']}%`, downgraded=`{conf_telemetry['ocr_downgraded']}`, "
@@ -1258,7 +1292,7 @@ def write_summary(out_dir: Path, label: str, results: list[dict[str, Any]], elap
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hdc", default="/mnt/c/Users/dspfa/Dev/ohos-tools/hdc.exe")
+    ap.add_argument("--hdc", default=os.environ.get("HDC") or shutil.which("hdc") or "hdc.exe")
     ap.add_argument("--serial", required=True)
     ap.add_argument("--label", default="op8t-hk100")
     ap.add_argument("--csv", type=Path, default=DEFAULT_CSV)
@@ -1280,10 +1314,11 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     dev = l4j.FunctionalDevice(args.hdc, args.serial)
     dl_meta = json.loads(args.dl_json.read_text()) if args.dl_json.exists() else {}
-    rows = [
-        r for r in csv.DictReader(open(args.csv))
-        if args.start_rank <= int(r["rank"]) <= args.end_rank
-    ]
+    with open(args.csv, encoding="utf-8", errors="replace") as csv_f:
+        rows = [
+            r for r in csv.DictReader(csv_f)
+            if args.start_rank <= int(r["rank"]) <= args.end_rank
+        ]
     if args.only:
         want = {p.strip() for p in args.only.split(",") if p.strip()}
         rows = [r for r in rows if r["appId"].strip() in want]
@@ -1293,17 +1328,24 @@ def main() -> int:
 
     existing_by_pkg: dict[str, dict[str, Any]] = {}
     sc_path = args.out / "hk_top100_scorecard.json"
-    if sc_path.exists():
+    if args.resume and sc_path.exists():
         try:
             old = json.loads(sc_path.read_text())
+            selected = {row["appId"].strip() for row in rows}
             for item in old.get("apps", []):
-                existing_by_pkg[item["package"]] = item
+                if item["package"] in selected:
+                    existing_by_pkg[item["package"]] = item
         except Exception:
             pass
 
     if args.installed_only:
         inst_set = {ln.strip() for ln in dev.shell("bm dump -a", timeout=15).splitlines() if ln.strip()}
         rows = [r for r in rows if r["appId"].strip() in inst_set]
+
+    if not rows:
+        ap.error("no applications selected")
+    cached = existing_by_pkg
+    existing_by_pkg = {}
 
     def wait_system_ready() -> None:
         """Guard against transient OHOS render_service/foundation auto-restart mid-wave."""
@@ -1348,8 +1390,10 @@ def main() -> int:
     t0 = time.monotonic()
     for idx, r in enumerate(rows, 1):
         pkg = r["appId"].strip()
-        prev = existing_by_pkg.get(pkg)
-        if args.resume and not args.only and prev and str(prev.get("verdict", "")).startswith("PASS_L4_"):
+        prev = cached.get(pkg)
+        if (args.resume and not args.only and prev and str(prev.get("verdict", "")).startswith("PASS_L4_")
+                and prev.get("resume_key") and prev["resume_key"] == resume_key(dev, args, pkg)):
+            existing_by_pkg[pkg] = dict(prev, cached=True, rank=int(r["rank"]))
             print(f"[{idx}/{len(rows)}] #{r['rank']} {pkg} -> CACHED {prev['verdict']}", flush=True)
             continue
         wait_system_ready()
@@ -1365,6 +1409,8 @@ def main() -> int:
             use_ocr=not args.no_ocr,
             ocr_url=args.ocr_url,
         )
+        if str(res.get("verdict", "")).startswith("PASS_L4_"):
+            res["resume_key"] = resume_key(dev, args, pkg)
         existing_by_pkg[pkg] = res
         ordered = sorted(existing_by_pkg.values(), key=lambda x: x["rank"])
         n_pass = sum(1 for x in ordered if str(x.get("verdict", "")).startswith("PASS_L4_"))

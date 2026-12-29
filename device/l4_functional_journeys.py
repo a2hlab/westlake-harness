@@ -4990,6 +4990,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hdc", default="hdc.exe")
     ap.add_argument("--serial", required=True)
+    ap.add_argument("--run-id", default="", help=argparse.SUPPRESS)
     ap.add_argument("--label", default="")
     ap.add_argument("--preset", default="", choices=["", *PRESETS.keys()], help="Named journey preset")
     ap.add_argument("--only", default="", help="Comma-separated journey names")
@@ -4998,7 +4999,7 @@ def main() -> int:
     ap.add_argument(
         "--corpus-dl",
         type=Path,
-        default=Path("/home/dspfac/a2hlab/source-closure/inputs/corpus-hk/dl"),
+        default=hk.CORPUS_DIR / "dl",
         help="Directory holding corpus .apk/.xapk files for --auto-install",
     )
     ap.add_argument("--out", type=Path, required=True)
@@ -5009,6 +5010,8 @@ def main() -> int:
     names = list(PRESETS[args.preset]) if args.preset else list(JOURNEYS.keys())
     if args.only:
         want = {n.strip() for n in args.only.split(",") if n.strip()}
+        if not want or not want.issubset(names):
+            ap.error("unknown or empty journey selection for this preset")
         names = [n for n in names if n in want]
 
     installer_mod = None
@@ -5024,7 +5027,7 @@ def main() -> int:
                 dl_meta = {}
 
     PROTECTED_PKGS = {"com.google.android.gms", "com.google.android.gsf", "com.android.vending", "com.google.android.youtube"}
-    auto_installed: list[str] = []
+    auto_installed: dict[str, tuple[int, int]] = {}
     results = []
     t0 = time.monotonic()
     try:
@@ -5032,42 +5035,31 @@ def main() -> int:
             print(f"[{i}/{len(names)}] {name} ...", flush=True)
             pkg = JOURNEY_PACKAGES.get(name)
             if pkg:
-                dump_head = dev.shell(f"bm dump -n {pkg} 2>&1 | head -n 5", timeout=12)
-                installed_now = (f'"{pkg}"' in dump_head) or (f"{pkg}:" in dump_head)
-                if not installed_now:
-                    if args.auto_install and installer_mod is not None:
-                        print(f"  [auto-install] installing {pkg} from {args.corpus_dl} ...", flush=True)
+                present = hk.package_present(dev, pkg)
+                if present is not True:
+                    inst = {"ok": False, "status": "missing" if present is False else "query_failed"}
+                    if present is False and installer_mod is not None:
                         inst = installer_mod.ensure_installed(dev, pkg, dl_meta, args.corpus_dl)
-                        if inst.get("ok"):
-                            if inst.get("status") == "installed" and pkg not in PROTECTED_PKGS:
-                                auto_installed.append(pkg)
-                        else:
-                            r = {
-                                "journey": name, "package": pkg, "vertical": "Auto-Install",
-                                "verdict": "NOT_INSTALLED",
-                                "why": f"auto-install failed ({inst.get('status')}): {inst.get('detail', '')}",
-                                "steps": {"install": inst}, "hilog_errors": {}, "faults": [], "hero_shot": "",
-                            }
-                            results.append(r)
-                            print(f"  -> {r['verdict']} | {r['why']}", flush=True)
-                            continue
-                    else:
+                    if not inst.get("ok"):
                         r = {
                             "journey": name, "package": pkg, "vertical": "Prerequisite",
-                            "verdict": "NOT_INSTALLED",
-                            "why": f"package {pkg} not installed on device (pass --auto-install to install from corpus)",
-                            "steps": {}, "hilog_errors": {}, "faults": [], "hero_shot": "",
+                            "verdict": "FAIL_BMS_QUERY" if inst["status"] == "query_failed" else "NOT_INSTALLED",
+                            "why": f"package {pkg}: {inst['status']} {inst.get('detail', '')}",
+                            "steps": {"install": inst}, "hilog_errors": {}, "faults": [], "hero_shot": "",
                         }
                         results.append(r)
                         print(f"  -> {r['verdict']} | {r['why']}", flush=True)
                         continue
+                    if inst.get("cleanup_id") and pkg not in PROTECTED_PKGS:
+                        auto_installed[pkg] = inst["cleanup_id"]
             r = JOURNEYS[name](dev, args.out)
             results.append(r)
             print(f"  -> {r['verdict']} | {r['why']}", flush=True)
     finally:
         if args.cleanup_installed and auto_installed:
-            for pkg in auto_installed:
-                if pkg in PROTECTED_PKGS:
+            for pkg, token in auto_installed.items():
+                if pkg in PROTECTED_PKGS or hk.fresh_install_id(dev, pkg) != token:
+                    print(f"  [cleanup] keeping {pkg}, installation changed or unverified", flush=True)
                     continue
                 print(f"  [cleanup] uninstalling {pkg}", flush=True)
                 dev.shell(f"aa force-stop {pkg} >/dev/null 2>&1; bm uninstall -n {pkg} >/dev/null 2>&1", timeout=30)
@@ -5077,10 +5069,12 @@ def main() -> int:
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     label = args.label or args.serial
     summary = {
+        "run_id": args.run_id,
         "label": label,
         "elapsed_s": round(time.monotonic() - t0, 1),
         "counts": counts,
         "journeys": results,
+        "planned": names,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     sheet = args.out / f"l4_functional_sheet_{label}.jpg"

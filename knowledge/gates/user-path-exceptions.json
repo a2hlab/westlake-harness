@@ -4,6 +4,12 @@
   "rule": "User rule 2026-09-30: tracked scripts must not hard-code an absolute path tied to a user's home (/Users/<name>, /home/<name>). Use WORKSPACES (scripts/lab/lab_paths.sh, lab_paths.py), $HOME / Path.home(), the script's own location, or an env var. The gate is strict; loosening = add an entry here (outer loop reviews it), tightening = delete one. `pattern` starting with '/' is an allowed absolute path prefix (optional `files` globs limit where); any other pattern is an fnmatch glob of repo-relative files that are exempt as a whole.",
   "exceptions": [
     {
+      "pattern": "/home/zhaoyue",
+      "files": ["benchmark/2026-10-14-verified-source-closeout/jar/verify.py"],
+      "reason": "This negative assertion forbids the original build path in published files.",
+      "evidence": "benchmark/2026-10-14-verified-source-closeout/jar/verify.py:67"
+    },
+    {
       "pattern": "/home/dspfac/a2hlab/source-closure/verify",
       "reason": "The original author's build path of the source-closure workspace, not this lab's user. The VM bind-mounts ~/a2hlab/ws there on purpose (dockbuild.sh mounts it in containers too) so build outputs and their hashes match the recorded manifests; it must stay literal.",
       "evidence": ".octos/OPS-RUNBOOK.md section 1 (build VM a2hlab: bind mount at the author path so hashes match the manifest); env.md section 2; scripts/lab/dockbuild.sh header"

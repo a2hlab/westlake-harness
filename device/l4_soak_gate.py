@@ -20,6 +20,7 @@ import json
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,23 +39,24 @@ DEFAULT_WORKLOAD = [
 ]
 
 
-def _proc_stats(dev: hk.OhDevice, pid: int | None) -> dict[str, int]:
+def _proc_stats(dev: hk.OhDevice, pid: int | None) -> dict[str, int | None]:
+    unknown = {"rss_kb": None, "fds": None}
     if not pid:
-        return {"rss_kb": 0, "fds": 0}
+        return unknown
     out = dev.shell(
-        f"grep -E '^VmRSS:' /proc/{pid}/status 2>/dev/null; "
-        f"ls /proc/{pid}/fd 2>/dev/null | wc -l",
+        f"grep -E '^VmRSS:' /proc/{pid}/status && "
+        f'entries=$(ls -1 /proc/{pid}/fd) && [ -n "$entries" ] && echo FD_COUNT=$(echo "$entries" | wc -l)',
         timeout=8,
     )
-    rss = 0
-    fds = 0
-    for line in out.splitlines():
-        m = re.search(r"VmRSS:\s*(\d+)", line)
-        if m:
-            rss = int(m.group(1))
-        elif line.strip().isdigit():
-            fds = int(line.strip())
-    return {"rss_kb": rss, "fds": fds}
+    rss = re.search(r"(?m)^VmRSS:\s*(\d+)", out)
+    fds = re.search(r"(?m)^FD_COUNT=\s*(\d+)", out)
+    if not rss or not fds or int(rss[1]) == 0 or int(fds[1]) == 0:
+        return unknown
+    return {"rss_kb": int(rss[1]), "fds": int(fds[1])}
+
+
+def _mb(value: int | None) -> str:
+    return "unknown" if value is None else str(value // 1024)
 
 
 def _zygote_pid(dev: hk.OhDevice) -> int | None:
@@ -67,6 +69,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hdc", default="hdc.exe")
     ap.add_argument("--serial", required=True)
+    ap.add_argument("--run-id", default="", help=argparse.SUPPRESS)
     ap.add_argument("--label", default="soak")
     ap.add_argument("--cycles", type=int, default=3)
     ap.add_argument("--apps", default="", help="Optional comma-separated package names")
@@ -77,8 +80,8 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     dev = hk.OhDevice(args.hdc, args.serial)
-    marker = "/data/local/tmp/l4_soak_marker"
-    dev.shell(f"touch {marker}", timeout=8)
+    marker = f"/data/local/tmp/l4_soak_marker_{uuid.uuid4().hex}"
+    marked = dev.shell(f"touch {marker} && echo CREATED", timeout=8).strip() == "CREATED"
 
     if args.apps:
         workload = [(p.strip(), p.strip()) for p in args.apps.split(",") if p.strip()]
@@ -131,6 +134,7 @@ def main() -> int:
                 and pid_after == pid
                 and fg_pkg == pkg
                 and fg_after == pkg
+                and app_mem["rss_kb"] is not None and app_mem["fds"] is not None
                 and std >= 8.0
                 and not clip.get("clipped")
             )
@@ -152,7 +156,7 @@ def main() -> int:
             records.append(rec)
             print(
                 f"  [c{cycle}] {name} ({pkg}): ok={ok} pid={pid} fg={fg_after} "
-                f"std={std:.1f} clip={rec['clipped']} rss={app_mem['rss_kb']//1024}MB fds={app_mem['fds']}",
+                f"std={std:.1f} clip={rec['clipped']} rss={_mb(app_mem['rss_kb'])}MB fds={app_mem['fds']}",
                 flush=True,
             )
             dev.shell(f"aa force-stop {pkg} 2>/dev/null", timeout=10)
@@ -160,10 +164,10 @@ def main() -> int:
         zpid_now = _zygote_pid(dev)
         z_now = _proc_stats(dev, zpid_now)
         zygote_samples.append({"cycle": cycle, "pid": zpid_now, **z_now})
-        print(f"  [c{cycle}] zygote pid={zpid_now} rss={z_now['rss_kb']//1024}MB fds={z_now['fds']}", flush=True)
+        print(f"  [c{cycle}] zygote pid={zpid_now} rss={_mb(z_now['rss_kb'])}MB fds={z_now['fds']}", flush=True)
 
     fault_raw = dev.shell(
-        f"find /data/log/faultlog/faultlogger/ -newer {marker} -type f 2>/dev/null",
+        f"find /data/log/faultlog/faultlogger/ -newer {marker} -type f 2>/dev/null && echo SCAN_FINISHED",
         timeout=10,
     )
     faults = [
@@ -174,12 +178,15 @@ def main() -> int:
     dev.shell(f"rm -f {marker}", timeout=8)
     z_end = zygote_samples[-1]
     z_same_pid = zpid0 is not None and z_end["pid"] == zpid0
-    rss_growth_mb = round((z_end["rss_kb"] - z0["rss_kb"]) / 1024.0, 2)
-    fd_growth = z_end["fds"] - z0["fds"]
+    samples_ok = all(x["pid"] == zpid0 and x["rss_kb"] is not None and x["fds"] is not None
+                     for x in zygote_samples)
+    scan_ok = marked and fault_raw.strip().splitlines()[-1:] == ["SCAN_FINISHED"]
+    rss_growth_mb = round((z_end["rss_kb"] - z0["rss_kb"]) / 1024.0, 2) if samples_ok else None
+    fd_growth = z_end["fds"] - z0["fds"] if samples_ok else None
     pass_count = sum(1 for r in records if r["ok"])
     total_runs = len(records)
     gate_ok = (
-        z_same_pid
+        z_same_pid and samples_ok and scan_ok
         and len(faults) == 0
         and rss_growth_mb <= args.max_zygote_rss_growth_mb
         and fd_growth <= args.max_zygote_fd_growth
@@ -188,6 +195,7 @@ def main() -> int:
     )
 
     summary = {
+        "run_id": args.run_id,
         "label": args.label,
         "elapsed_s": round(time.monotonic() - t0, 1),
         "cycles": args.cycles,
@@ -198,6 +206,8 @@ def main() -> int:
         "zygote_fd_growth": fd_growth,
         "zygote_samples": zygote_samples,
         "faults": faults,
+        "fault_scan_complete": scan_ok,
+        "samples_complete": samples_ok,
         "gate_passed": gate_ok,
         "runs": records,
     }
