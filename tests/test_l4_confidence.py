@@ -631,7 +631,10 @@ class TestPhaseAV6Oracles(unittest.TestCase):
             "s5_fp": "条款与隐私 | 同意我们的使用条款和隐私权政策 | 同意并继续",
             "s6_fp": "条款与隐私 | 同意我们的使用条款和隐私权政策 | 同意并继续",
         }
-        rep = ahc.audit_benchmark(entries, cache, include_visual_gates=False)
+        partial = ahc.audit_benchmark(entries, cache, include_visual_gates=False)
+        self.assertFalse(partial["cake"]["meets_target"])
+        rep = ahc.audit_benchmark(entries, cache, include_visual_gates=False,
+                                  l1_score=1, l2_score=1, l3_score=1, l1_base_ok=True, l2_zero_fail=True)
         self.assertEqual(rep["confusion"]["tp"], 1)
         self.assertEqual(rep["confusion"]["tn"], 1)
         self.assertEqual(rep["confusion"]["fp"], 0)

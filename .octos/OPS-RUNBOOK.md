@@ -344,3 +344,7 @@ rea decompile "$BINARY" "$FUNCTION" --provider ghidra --json
 ### 2026-10-26 演示制品归档与换机恢复
 
 入口 `knowledge/artifacts/README.md`，固定release03及完整manifest SHA；本机配置 `$HOME/.config/westlake/artifact-recovery-20261026.env`，服务器alias/store经环境变量传入。`artifact_store.py ingest/verify/restore` 管本机CAS；`artifact_publish.py` 远端先对象后清单；`artifact_fetch.py` 只从服务器进新cache/newdest，拒本地回填。服务器正式库位于hw248约定持久制品父目录，原始验收回执在 `$WESTLAKE_ARTIFACT_REMOTE_STORE/audit/20261026-release03`，全部SHA见benchmark raw-index。换机只取字节不需要先重编；source/build闭包按intake/build-status逐项看，不能把归档成功升级为整板重装或全源码可重建。删除worktree前另核其未提交源码与非本release实验件。本仓库Cargo验收包在tools/spec-checks，agent-spec生命周期测试应把--code指向该包；根目录没有Cargo包，raw verify会skip，不能报通过。
+
+### 2026-12-29　设备门禁与恢复执行
+
+用 `device/run_l1_l4_suite.py --strict-exit` 校验所选层。HK 默认只计本轮，`--resume` 仅复用同设备、同运行时和同应用版本且选项一致的通过项，`--only` 强制实测。用 `device/audit_harness_confidence.py` 时传入实测的 `--l1-score`、`--l2-score` 和 `--l3-score`（0 到 1），仅在对应检查通过时添加 `--l1-base-ok` 和 `--l2-zero-fail`。原始判定、人工真值及截图或 OCR 证据缺失时检查未审清单。部署扫描退出 2 表示覆盖或部署证据不足。

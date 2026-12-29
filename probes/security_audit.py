@@ -243,7 +243,10 @@ def audit_noice_tap_files(entries: list[StatEntry]) -> AuditCheck:
 def audit_westlake_source(source_root: Path) -> list[AuditCheck]:
     """Static Stage 0.5 & 0.6 source assertions when `--westlake-source` is provided."""
     checks: list[AuditCheck] = []
-    bridge = source_root / "framework/window/jni/oh_input_bridge.cpp"
+    v2_framework = source_root / "src/framework/app-bridge"
+    is_v2_layout = v2_framework.is_dir()
+    framework = v2_framework if is_v2_layout else (source_root / "framework")
+    bridge = framework / "window/jni/oh_input_bridge.cpp"
     if bridge.is_file():
         txt = bridge.read_text(errors="ignore")
         # Look for the unused reflection/JIT command dispatch cases flagged in ADR-0012 Stage 0.6
@@ -264,9 +267,9 @@ def audit_westlake_source(source_root: Path) -> list[AuditCheck]:
             if suspicious else "no reflection/JIT noice_tap hooks found",
         ))
 
-    play_ch = source_root / "framework/activity/java/PlayServicesChannel.java"
+    play_ch = framework / "activity/java/PlayServicesChannel.java"
     if not play_ch.is_file():
-        found = list(source_root.glob("framework/**/PlayServicesChannel.java"))
+        found = list(framework.glob("**/PlayServicesChannel.java"))
         play_ch = found[0] if found else play_ch
     if play_ch.is_file():
         txt = play_ch.read_text(errors="ignore")
@@ -282,6 +285,26 @@ def audit_westlake_source(source_root: Path) -> list[AuditCheck]:
             detail="WESTLAKE_CHANNEL_IDENTITY still opt-in/log-only by default"
             if opt_in_enforce else "PlayServicesChannel identity enforcement active by default",
         ))
+    if not bridge.is_file():
+        checks.append(AuditCheck(id="adr0012:source-coverage", passed=False, status="unavailable",
+                                 severity="p1", detail="input bridge source missing or unsupported layout"))
+    if not play_ch.is_file():
+        if is_v2_layout and bridge.is_file():
+            checks.append(AuditCheck(
+                id="adr0012:play-channel-identity-default-enforce",
+                passed=True,
+                status="not_present",
+                severity="p1",
+                detail="PlayServicesChannel not used in Westlake v2 (direct GMS D2 layout)",
+            ))
+        else:
+            checks.append(AuditCheck(
+                id="adr0012:play-channel-identity-default-enforce",
+                passed=False,
+                status="unavailable",
+                severity="p1",
+                detail="PlayServicesChannel source not found",
+            ))
     return checks
 
 
@@ -289,7 +312,9 @@ def audit_westlake_source(source_root: Path) -> list[AuditCheck]:
 
 def _hdc_shell(hdc: str, serial: str, cmd: str, timeout: int = 20) -> str:
     interop_sock = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"wl-wsl-interop-{os.getuid()}"
-    last_out = ""
+    # A successful transport alone does not establish that the remote command ran.
+    marker = "__WESTLAKE_AUDIT_RC__"
+    cmd = f"( {cmd} )\nprintf '\\n{marker}%s\\n' $?"
     for attempt in range(3):
         proc = subprocess.run(
             [hdc, "-t", serial, "shell", cmd],
@@ -299,7 +324,6 @@ def _hdc_shell(hdc: str, serial: str, cmd: str, timeout: int = 20) -> str:
             timeout=timeout,
         )
         out = (proc.stdout or "") + (proc.stderr or "")
-        last_out = out
         if "UtilAcceptVsock" in out or "WSL" in out and "Connect" in out:
             try:
                 interop_sock.unlink(missing_ok=True)
@@ -307,8 +331,11 @@ def _hdc_shell(hdc: str, serial: str, cmd: str, timeout: int = 20) -> str:
                 pass
             time.sleep(0.5)
             continue
-        return proc.stdout or ""
-    return last_out
+        body, sep, remote_rc = proc.stdout.rpartition(marker)
+        if proc.returncode or not sep or remote_rc.strip() != "0":
+            raise RuntimeError(f"HDC collection failed (transport={proc.returncode}, remote={remote_rc.strip() or 'unknown'})")
+        return body.rstrip("\n")
+    raise RuntimeError("HDC transport unavailable after retries")
 
 
 def collect_device_audit(
@@ -318,23 +345,36 @@ def collect_device_audit(
     *,
     device_label: str | None = None,
 ) -> dict[str, Any]:
+    try:
+        return _collect(hdc, serial, westlake_source, device_label)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        check = AuditCheck(id="adr0012:device-collection", passed=False, status="unavailable",
+                           severity="p0", detail=str(exc))
+        return _report([check], device_label or "unknown", "", "")
+
+
+def _collect(hdc, serial, westlake_source, device_label):
     firmware = _hdc_shell(hdc, serial, "param get const.ohos.fullname").strip()
     model = _hdc_shell(hdc, serial, "param get const.product.model").strip()
     selinux = _hdc_shell(hdc, serial, "getenforce 2>/dev/null || echo unknown").strip()
+
+    if not firmware or not model:
+        raise RuntimeError("missing device firmware or model")
 
     def stat_globs(shell_expr: str) -> list[StatEntry]:
         script = (
             f"for p in {shell_expr}; do "
             "[ -e \"$p\" ] || [ -L \"$p\" ] || continue; "
-            "stat -c '%u %g %a %F %n' \"$p\" 2>/dev/null || ls -ldn \"$p\" 2>/dev/null; "
+            "stat -c '%u %g %a %F %n' \"$p\" 2>/dev/null || ls -ldn \"$p\" 2>/dev/null || exit 1; "
             "done"
         )
         raw = _hdc_shell(hdc, serial, script)
         out: list[StatEntry] = []
         for line in raw.splitlines():
             parsed = parse_stat_line(line)
-            if parsed is not None:
-                out.append(parsed)
+            if parsed is None:
+                raise RuntimeError("unparseable stat result")
+            out.append(parsed)
         return out
 
     stage_entries = stat_globs(
@@ -403,11 +443,14 @@ def collect_device_audit(
         detail=f"getenforce={selinux or 'unknown'}",
     ))
 
+    return _report(checks, device_label or model, firmware, selinux)
+
+
+def _report(checks, label, firmware, selinux):
     passed_count = sum(1 for c in checks if c.passed)
     failed_count = sum(1 for c in checks if not c.passed)
     p0_failed = sum(1 for c in checks if not c.passed and c.severity == "p0")
 
-    label = device_label or model or "unknown"
     return {
         "schema": "westlake.security_audit.v1",
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -42,19 +42,28 @@ def _line(text: str, index: int) -> int:
 def expected_loads(westlake_root: Path) -> list[dict[str, Any]]:
     """Every library the runtime asks for by name, with where it asks."""
     loads: list[dict[str, Any]] = []
-    framework = westlake_root / "framework"
+    framework = westlake_root / "src/framework"
+    if not framework.is_dir():
+        framework = westlake_root / "framework"
+    excluded = {"tests", "test", "pristine", "gen-aidl", "aosp-stubs"}
     for path in sorted(framework.rglob("*.java")):
-        if "/tests/" in path.as_posix():
+        if excluded.intersection(path.relative_to(framework).parts):
             continue
         text = path.read_text(errors="replace")
+        if "loadLibrary" not in text:
+            continue
+        text = strip_comments(text)
         for match in _LOAD_LIBRARY.finditer(text):
             loads.append({"name": "lib" + match.group(1) + ".so", "how": "System.loadLibrary",
                           "site": f"{path.relative_to(westlake_root)}:{_line(text, match.start())}"})
     for pattern in ("*.c", "*.cc", "*.cpp"):
         for path in sorted(framework.rglob(pattern)):
-            if "/tests/" in path.as_posix():
+            if excluded.intersection(path.relative_to(framework).parts):
                 continue
             text = path.read_text(errors="replace")
+            if "dlopen" not in text:
+                continue
+            text = strip_comments(text)
             for match in _DLOPEN.finditer(text):
                 loads.append({"name": match.group(1), "how": "dlopen",
                               "site": f"{path.relative_to(westlake_root)}:{_line(text, match.start())}"})
@@ -115,6 +124,14 @@ def classify_loads(loads: list[dict[str, Any]], staged: dict[str, str], board: s
 def artifact_sources(westlake_root: Path, data: dict[str, Any] | None = None) -> dict[str, list[str]]:
     """Westlake-built artifact -> its source files (Westlake-relative), from the tree's own records."""
     mapping: dict[str, list[str]] = {}
+    framework = westlake_root / "src/framework"
+    if framework.is_dir():
+        # v1 artifact paths are unrelated to the v2 build. Only map known targets.
+        for lib, directory in (("liboh_adapter_bridge.so", "app-bridge"), ("zygote", "zygote-x")):
+            mapping[lib] = sorted(str(p.relative_to(westlake_root)) for p in (framework / directory).rglob("*.cpp")
+                                  if not {"test", "tests", "pristine", "gen-aidl"}.intersection(
+                                      p.relative_to(framework).parts))
+        return mapping
     index = westlake_root / "native" / "libraries.json"
     if index.exists():
         for name, entry in json.loads(index.read_text()).get("libraries", {}).items():
@@ -149,8 +166,9 @@ def strip_comments(text: str) -> str:
             i = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            out.append(" ")
-            i = n if j < 0 else j + 2
+            end = n if j < 0 else j + 2
+            out.append(" " + "\n" * text.count("\n", i, end))
+            i = end
         else:
             out.append(c)
             i += 1
@@ -223,6 +241,8 @@ def check(westlake_root: Path, reports: list[dict[str, Any]], local_dirs: list[P
     return {
         "summary": {
             "loads": len(loads),
+            "coverage": "scanned" if loads else "no production loads found",
+            "unresolved": [row["name"] for row in loads if row["status"].startswith("not staged")],
             "missing": [row["name"] for row in loads if row["status"] == "missing"],
             "older_than_source": [row["artifact"] for row in fresh if row["verdict"] == "older than source"],
             "staged_files": len(staged),
@@ -237,6 +257,8 @@ def markdown(result: dict[str, Any], title: str) -> str:
     out = [f"# {title}", "",
            f"{s['staged_files']} files staged; the runtime asks for {s['loads']} libraries by name.", "",
            f"**Missing: {len(s['missing'])}. Older than their source: {len(s['older_than_source'])}.**", ""]
+    if not s["loads"] or s["unresolved"]:
+        out += [f"**Incomplete** — {s['coverage']}, {len(s['unresolved'])} unresolved libraries.", ""]
     missing = [row for row in result["loads"] if row["status"] == "missing"]
     if missing:
         out += ["## Asked for, not deployed", "", "| Library | How | If absent | Where |", "|---|---|---|---|"]

@@ -37,6 +37,8 @@ import re
 import subprocess
 import sys
 import time
+import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -305,6 +307,34 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     return {"passed": passed, "rc": rc, "totals": totals, "suites": suites, "results_json": str(results_json)}
 
 
+PASS_STATES = {
+    "L3": {"PASS_INTERACTIVE", "PASS_EXTERNAL_HANDOFF", "PASS_STABLE_GATE"},
+    "L4": {"PASS_FULL_AV", "PASS_FUNCTIONAL"},
+}
+
+
+def run_with_summary(cmd: list[str], path: Path, layer: str) -> tuple[int, dict[str, Any]]:
+    """Validate this invocation's complete inventory, never a previous run's file."""
+    run_id = uuid.uuid4().hex
+    rc = subprocess.run([*cmd, "--run-id", run_id], stdin=subprocess.DEVNULL).returncode
+    try:
+        summary = json.loads(path.read_text())
+        if not isinstance(summary, dict) or summary.get("run_id") != run_id:
+            raise ValueError("missing or stale run ID")
+        if layer in PASS_STATES:
+            items, key = ("apps", "package") if layer == "L3" else ("journeys", "journey")
+            rows = summary[items]
+            plan = summary["planned"]
+            if not plan or [row[key] for row in rows] != plan:
+                raise ValueError("incomplete selection")
+            if Counter(row["verdict"] for row in rows) != summary["counts"]:
+                raise ValueError("inconsistent verdict counts")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"{layer} summary rejected: {exc}", file=sys.stderr)
+        return rc or 1, {}
+    return rc, summary
+
+
 def run_l3(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     l3_dir = out_dir / "l3"
     l3_dir.mkdir(parents=True, exist_ok=True)
@@ -320,9 +350,8 @@ def run_l3(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cmd += ["--limit", str(args.l3_limit)]
     if args.l3_only:
         cmd += ["--only", args.l3_only]
-    rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
     summary_path = l3_dir / "summary.json"
-    summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
+    rc, summary = run_with_summary(cmd, summary_path, "L3")
     return {"rc": rc, "set": args.l3_set, "counts": summary.get("counts", {}), "summary_json": str(summary_path)}
 
 
@@ -339,9 +368,8 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cmd += ["--preset", args.l4_preset]
     if args.l4_only:
         cmd += ["--only", args.l4_only]
-    rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
     summary_path = l4_dir / "summary.json"
-    summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
+    rc, summary = run_with_summary(cmd, summary_path, "L4")
     return {
         "rc": rc,
         "preset": args.l4_preset,
@@ -373,9 +401,8 @@ def run_soak(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "--cycles", str(args.soak_cycles),
         "--out", str(soak_dir),
     ]
-    rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
     summary_path = soak_dir / "soak_summary.json"
-    summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
+    rc, summary = run_with_summary(cmd, summary_path, "SOAK")
     return {"rc": rc, "summary": summary, "summary_json": str(summary_path)}
 
 
@@ -390,18 +417,15 @@ def compute_overall_passed(card: dict[str, Any]) -> bool:
         checks.append(bool(l1.get("passed") if l1.get("l2_wired") else l1.get("host_passed")))
     if "L2" in card:
         checks.append(bool(card["L2"].get("passed")))
-    if "L3" in card:
-        checks.append(card["L3"].get("rc") == 0)
-    if "L4" in card:
-        l4_counts = card["L4"].get("counts") or {}
-        l4_ok = bool(l4_counts) and all(
-            not (k.startswith("FAIL") or k.startswith("PARTIAL"))
-            for k, v in l4_counts.items()
-            if v > 0
-        )
-        checks.append(card["L4"].get("rc") == 0 and l4_ok)
+    for layer, allowed in PASS_STATES.items():
+        if layer in card:
+            counts = card[layer].get("counts") or {}
+            checks.append(card[layer].get("rc") == 0 and bool(counts) and all(
+                key in allowed and type(value) is int and value > 0 for key, value in counts.items()
+            ))
     if "SOAK" in card:
-        checks.append(bool((card["SOAK"].get("summary") or {}).get("gate_passed")))
+        checks.append(card["SOAK"].get("rc") == 0 and
+                      (card["SOAK"].get("summary") or {}).get("gate_passed") is True)
     return bool(checks) and all(checks)
 
 
@@ -428,26 +452,17 @@ def compute_suite_cake_confidence(card: dict[str, Any]) -> dict[str, Any]:
         layer_status["L2"] = "not_run"
         l2_zero_fail = True
 
-    l3_counts = (card.get("L3") or {}).get("counts") or {}
-    l3_total = sum(int(v) for v in l3_counts.values())
-    if "L3" in card and l3_total > 0:
-        l3_clean = sum(int(v) for k, v in l3_counts.items() if not str(k).startswith("FAIL"))
-        l3_s = l4_conf.score_l3_layer(apps_audited=l3_total, lifecycle_integrity_passed=l3_clean)
-        executed["L3"] = float(l3_s.get("score", 0.0))
-        layer_status["L3"] = f"{executed['L3'] * 100.0:.1f}%"
-    else:
-        layer_status["L3"] = "not_run"
-
-    l4_counts = (card.get("L4") or {}).get("counts") or {}
-    l4_pass = sum(int(v) for k, v in l4_counts.items() if str(k).startswith("PASS_"))
-    l4_fail = sum(int(v) for k, v in l4_counts.items() if str(k).startswith(("FAIL", "PARTIAL")))
-    if "L4" in card and (l4_pass + l4_fail) > 0:
-        l4_conf_m = l4_conf.compute_confusion_metrics(tp=l4_pass, fp=0, tn=0, fn=l4_fail)
-        executed["L4"] = float(l4_conf_m["f1"]) / 100.0
-        layer_status["L4"] = f"{executed['L4'] * 100.0:.1f}%"
-    else:
-        l4_conf_m = l4_conf.compute_confusion_metrics(tp=0, fp=0, tn=0, fn=0)
-        layer_status["L4"] = "not_run"
+    coverage = {}
+    for layer, allowed in PASS_STATES.items():
+        if layer not in card:
+            layer_status[layer] = "not_run"
+            continue
+        counts = card[layer].get("counts") or {}
+        total = sum(counts.values())
+        passed = sum(n for state, n in counts.items() if state in allowed)
+        coverage[layer] = {"passed": passed, "total": total}
+        executed[layer] = passed / total if total and card[layer].get("rc") == 0 else 0.0
+        layer_status[layer] = f"{executed[layer] * 100:.1f}%"
 
     total_w = sum(l4_conf.CAKE_WEIGHTS[k] for k in executed)
     base_gate_ok = bool(l1_base_ok and l2_zero_fail)
@@ -460,6 +475,7 @@ def compute_suite_cake_confidence(card: dict[str, Any]) -> dict[str, Any]:
     meets_target = bool(
         executed
         and base_gate_ok
+        and compute_overall_passed(card)
         and all(v >= 0.95 for v in executed.values())
         and cake_pct >= 95.0
     )
@@ -470,7 +486,8 @@ def compute_suite_cake_confidence(card: dict[str, Any]) -> dict[str, Any]:
         "base_gate_ok": base_gate_ok,
         "executed_layers": sorted(executed.keys()),
         "layer_status": layer_status,
-        "l4_confusion": l4_conf_m,
+        "coverage": coverage,
+        "l4_confusion": None,  # Independent labels are only available to audit_harness_confidence.
     }
 
 
@@ -562,6 +579,8 @@ def main() -> int:
     args = ap.parse_args()
 
     layers = [s.strip().upper() for s in args.layers.split(",") if s.strip()]
+    if not layers or set(layers) - {"L1", "L2", "L3", "L4", "SOAK"}:
+        ap.error("expected one or more of L1,L2,L3,L4,SOAK")
     args.out.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     card: dict[str, Any] = {
