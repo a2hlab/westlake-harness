@@ -439,15 +439,22 @@ def bg_fg_check(dev: FunctionalDevice, pkg: str, ability: str, orig_pid: int | N
     dev.shell(f"aa start -b '{pkg}' -a '{ability}' >/dev/null 2>&1", timeout=12)
     time.sleep(3.0)
     fg_pkg, fg_id = dev.foreground_info()
+    # Retry once if SceneBoard home transition swallowed the first aa start while process is still alive
+    if fg_pkg != pkg and (dev.pid_of(pkg) is not None):
+        dev.shell(f"aa start -b '{pkg}' -a '{ability}' >/dev/null 2>&1", timeout=12)
+        time.sleep(3.0)
+        fg_pkg, fg_id = dev.foreground_info()
     pid_ret = dev.pid_of(pkg)
+    live_pids = dev.pids_of(pkg) if hasattr(dev, "pids_of") else ({pid_ret} if pid_ret else set())
     dev.screenshot(out_shot)
     std = hk.image_stddev(out_shot)
+    same_pid = bool(orig_pid is not None and (pid_ret == orig_pid or orig_pid in live_pids))
     return {
         "in_front": fg_pkg == pkg,
         "fg_pkg": fg_pkg,
         "ability_id": fg_id,
-        "alive": pid_ret is not None,
-        "same_pid": pid_ret == orig_pid,
+        "alive": bool(pid_ret is not None or live_pids),
+        "same_pid": same_pid,
         "stddev": std,
         "non_blank": bool(std is not None and std >= 6.0),
     }
@@ -1953,6 +1960,9 @@ def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
         for o_i in range(2):
             tmp_s = jdir / f"00_onboard_{o_i + 1}.jpeg"
             dev.screenshot(tmp_s)
+            ocr_o, _ = l4_ocr.extract_ocr_text(tmp_s)
+            if re.search(r"\b(wishlist|trips|account)\b", ocr_o, re.I):
+                break
             hit = dev.find_vt_or_ocr(
                 views,
                 tmp_s,
@@ -1963,19 +1973,27 @@ def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
             if hit:
                 dev.tap(hit[0], hit[1])
                 dismissed.append(hit[2])
+                time.sleep(2.5)
+                _, fg_id = dev.foreground_info()
+                views = dev.dump_view_tree(fg_id or aid)
             else:
-                dev.tap(int(dev.width * 0.91), int(dev.height * 0.088))
-                dismissed.append("coord:skip_top_right")
-            time.sleep(2.5)
-            _, fg_id = dev.foreground_info()
-            views = dev.dump_view_tree(fg_id or aid)
-    time.sleep(2.0)
+                break
 
+    # Klook is a 104 MB Flutter app; poll up to 18s for the home feed to paint past blank shell
     shot1 = jdir / "01_home.jpeg"
-    dev.screenshot(shot1)
-    fg_pkg, fg_id = dev.foreground_info()
-    views = dev.dump_view_tree(fg_id or aid)
-    vt_home = hk.extract_vt_texts(views, 15)
+    vis_home: dict[str, Any] = {"anomalous": True, "kind": "loading", "content_stddev": 0.0, "body_edge": 0.0}
+    vt_home: list[str] = []
+    ocr_home = ""
+    for _ in range(6):
+        dev.screenshot(shot1)
+        vis_home = oracles.detect_visual_anomaly(shot1)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        vt_home = hk.extract_vt_texts(views, 15)
+        ocr_home, _ = l4_ocr.extract_ocr_text(shot1)
+        if not vis_home.get("anomalous") and vis_home.get("body_edge", 0.0) >= 1.5:
+            break
+        time.sleep(3.0)
     std1 = hk.image_stddev(shot1)
 
     dev.scroll_up()
@@ -1990,6 +2008,8 @@ def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     shot3 = jdir / "03_detail.jpeg"
     dev.screenshot(shot3)
     detail_diff = region_rms_diff(shot2, shot3)
+    ocr_detail, _ = l4_ocr.extract_ocr_text(shot3)
+    vis_detail = oracles.detect_visual_anomaly(shot3 if (detail_diff or 0.0) >= 4.0 else shot1)
 
     fg_after, _ = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
@@ -1997,21 +2017,36 @@ def journey_klook_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     blocker, blocker_match = hk.classify_vt_blockers(views)
-    ok_ui = (std1 or 0.0) >= 12.0 and (scroll_diff or 0.0) >= 4.0 and (detail_diff or 0.0) >= 4.0
+    combined_klook = f"{' '.join(vt_home)} {ocr_home} {ocr_detail}".lower()
+    conn_err = re.search(
+        r"(something'?s up with the connection|no internet|network error|connection error|unable to load|check your connection)",
+        combined_klook,
+        re.I,
+    )
+    ok_ui = (
+        not vis_home.get("anomalous")
+        and vis_home.get("body_edge", 0.0) >= 1.5
+        and not vis_detail.get("anomalous")
+        and (std1 or 0.0) >= 12.0
+        and (scroll_diff or 0.0) >= 4.0
+        and (detail_diff or 0.0) >= 4.0
+    )
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif conn_err:
+        verdict, why = "FAIL_FUNCTIONAL", f"Klook network error banner ({conn_err.group(0)!r}); refusing false pass"
     elif blocker and not ok_ui:
         verdict, why = blocker, f"{blocker}: {blocker_match}"
     elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"Klook HK feed scroll({scroll_diff}) + detail card({detail_diff}) same_pid=True"
-    elif fg_after == pkg and ((scroll_diff or 0.0) >= 4.0 or (detail_diff or 0.0) >= 4.0) and ok_ret:
+        why = f"Klook HK feed scroll({scroll_diff}) + detail card({detail_diff}) edge={vis_home.get('body_edge')} same_pid=True"
+    elif fg_after == pkg and not vis_home.get("anomalous") and ((scroll_diff or 0.0) >= 4.0 or (detail_diff or 0.0) >= 4.0) and ok_ret:
         verdict = "PARTIAL_FUNCTIONAL"
-        why = f"scroll={scroll_diff} detail={detail_diff} std={std1}"
+        why = f"scroll={scroll_diff} detail={detail_diff} std={std1} edge={vis_home.get('body_edge')}"
     else:
         verdict = "FAIL_FUNCTIONAL"
-        why = f"fg={fg_after} std={std1} scroll={scroll_diff} detail={detail_diff} ret={ok_ret}"
+        why = f"fg={fg_after} std={std1} anom={vis_home.get('kind')} edge={vis_home.get('body_edge')} scroll={scroll_diff} detail={detail_diff} ret={ok_ret}"
 
     res = {
         "journey": name, "package": pkg, "vertical": "HK Travel & Activities Booking",
@@ -2109,7 +2144,12 @@ def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     scroll_diff = region_rms_diff(shot2, shot3)
     fg_pkg3, fg_id3 = dev.foreground_info()
     vt3 = hk.extract_vt_texts(dev.dump_view_tree(fg_id3 or aid), 20)
-    validation_popup = any("please enter a destination" in t.lower() for t in vt3)
+    ocr3, _ = l4_ocr.extract_ocr_text(shot3)
+    combined3 = f"{' '.join(vt3)} {ocr3}".lower()
+    validation_popup = "please enter a destination" in combined3
+    login_wall = bool(
+        re.search(r"(sign in or register|continue with google.*continue with (email|facebook))", combined3, re.I | re.S)
+    )
     clip_info = oracles.detect_window_clip(shot3)
 
     fg_after, _ = dev.foreground_info()
@@ -2117,10 +2157,18 @@ def journey_trip_hk_travel(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    ok_ui = (std1 or 0.0) >= 12.0 and (cat_diff or 0.0) >= 6.0 and not validation_popup and not clip_info.get("clipped")
+    ok_ui = (
+        (std1 or 0.0) >= 12.0
+        and (cat_diff or 0.0) >= 6.0
+        and not validation_popup
+        and not login_wall
+        and not clip_info.get("clipped")
+    )
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
+    elif login_wall:
+        verdict, why = "BLOCKED_LOGIN_WALL", "Trip.com landed on Sign in or register login wall; refusing false pass"
     elif validation_popup:
         verdict, why = "FAIL_FUNCTIONAL", "Trip hotel search hit empty-destination validation dialog"
     elif ok_ui and fg_after == pkg and pid_after == pid and ok_ret:
@@ -2350,20 +2398,29 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
 
     ability = dev.resolve_main_ability(pkg) or "com.google.android.apps.translate.TranslateActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(4.0)
+    time.sleep(6.0)
     dev.allow_oh_permission_dialogs(max_dialogs=2)
 
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
     dismissed = dev.dismiss_common_modals(views, max_taps=3)
-    # Dismiss "Back up your translation history" bottom sheet if still present
+    # Dismiss delayed "Back up your translation history" bottom sheet (may lack Cancel button when spinning on auth)
+    shot_pre = jdir / "00_pre_sheet.jpeg"
+    dev.screenshot(shot_pre)
     fg_pkg, fg_id = dev.foreground_info()
     views = dev.dump_view_tree(fg_id or aid)
-    cancel_btn = dev.find_vt(views, text_rx=r"^(cancel|not now|no thanks|skip|dismiss)$")
+    vt_pre = " ".join(hk.extract_vt_texts(views, 20))
+    ocr_pre, _ = l4_ocr.extract_ocr_text(shot_pre)
+    cancel_btn = dev.find_vt(views, text_rx=r"^(cancel|not now|no thanks|skip|dismiss|close)$")
     if cancel_btn:
         dev.tap(*center_of(cancel_btn))
         dismissed.append(cancel_btn.get("text", ""))
         time.sleep(1.5)
+    elif re.search(r"(back up your translation history|translation history|sign in to back up)", f"{vt_pre} {ocr_pre}", re.I):
+        # Tap dimmed backdrop above bottom sheet to dismiss cleanly
+        dev.tap(dev.width // 2, int(dev.height * 0.12))
+        dismissed.append("backdrop:backup_sheet")
+        time.sleep(1.8)
     shot1 = jdir / "01_init.jpeg"
     dev.screenshot(shot1)
 
@@ -2378,9 +2435,16 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
                                      min_y=120, max_y=int(dev.height * 0.55), prefer="top")
         box_xy = (ocr_hit[0], ocr_hit[1]) if ocr_hit else (int(dev.width * 0.35), int(dev.height * 0.24))
     dev.tap(*box_xy)
-    time.sleep(2.5)
+    time.sleep(2.2)
+    # If the first tap dismissed a late-arriving bottom sheet, tap the input box once more
+    fg_chk, fg_id_chk = dev.foreground_info()
+    views_chk = dev.dump_view_tree(fg_id_chk or aid)
+    still_home = dev.find_vt(views_chk, text_rx=r"^translate text$")
+    if still_home:
+        dev.tap(*center_of(still_home))
+        time.sleep(2.0)
     dev.input_hw_keys("good morning", press_enter=True)
-    time.sleep(4.5)
+    time.sleep(7.5)
     shot2 = jdir / "02_translated.jpeg"
     dev.screenshot(shot2)
     trans_diff = region_rms_diff(shot1, shot2)
@@ -3106,48 +3170,62 @@ def journey_flipboard_news(dev: FunctionalDevice, out_root: Path) -> dict[str, A
 
     ability = dev.resolve_main_ability(pkg) or "flipboard.activities.LaunchActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(5.0)
-
     shot1 = jdir / "01_onboarding.jpeg"
-    dev.screenshot(shot1)
-    fg_pkg, fg_id = dev.foreground_info()
-    views = dev.dump_view_tree(fg_id or aid)
-
-    # Dismiss "Get Started" if shown
-    gs = dev.find_vt(views, text_rx=r"(get started|continue|start)")
-    if gs:
-        dev.tap(*center_of(gs))
-        time.sleep(2.5)
+    fg_pkg, fg_id, views = pkg, aid, []
+    for _ in range(5):
+        time.sleep(2.4)
+        dev.screenshot(shot1)
         fg_pkg, fg_id = dev.foreground_info()
         views = dev.dump_view_tree(fg_id or aid)
+        ocr_o, _ = l4_ocr.extract_ocr_text(shot1)
+        if re.search(r"(get started|what interests you|investing|technology|for you)", f"{' '.join(hk.extract_vt_texts(views, 15))} {ocr_o}", re.I):
+            break
 
-    # Select 3 topic chips (#TECHNOLOGY, #SCIENCE, #BUSINESS or any 3 topic chips)
+    # Dismiss "Get Started" if shown
+    gs = dev.find_vt_or_ocr(views, shot1, r"^(get started|continue|start)$", min_y=120, prefer="bottom")
+    if gs:
+        dev.tap(gs[0], gs[1])
+        time.sleep(3.5)
+        fg_pkg, fg_id = dev.foreground_info()
+        views = dev.dump_view_tree(fg_id or aid)
+        dev.screenshot(shot1)
+
+    # Select 3 topic chips via ViewTree or OCR bounding boxes (visible #TOPICS chips)
     picked = []
-    for rx in [r"technology", r"science", r"business", r"news", r"politics", r"travel"]:
+    topic_rxs = [
+        r"(investing|technology)", r"(art|science)", r"(nature|business)",
+        r"(space|news)", r"(education|politics)", r"(music|travel)",
+        r"(design|gadgets)", r"(photography|culture)", r"(nutrition|style)",
+    ]
+    for rx in topic_rxs:
         if len(picked) >= 3:
             break
-        node = dev.find_vt(views, text_rx=rx)
-        if node:
-            dev.tap(*center_of(node))
-            picked.append(node.get("text", ""))
-            time.sleep(0.8)
+        hit = dev.find_vt_or_ocr(views, shot1, rx, min_y=int(dev.height * 0.16), max_y=int(dev.height * 0.80), prefer="top")
+        if hit:
+            dev.tap(hit[0], hit[1])
+            picked.append(hit[2])
+            time.sleep(0.9)
 
+    shot_picked = jdir / "01b_topics_picked.jpeg"
+    dev.screenshot(shot_picked)
     fg_pkg, fg_id = dev.foreground_info()
     views2 = dev.dump_view_tree(fg_id or aid)
-    cont = dev.find_vt(views2, text_rx=r"(continue|done|next|save)", min_y=int(dev.height * 0.78))
+    cont = dev.find_vt_or_ocr(views2, shot_picked, r"^(continue|done|next|save)$", min_y=int(dev.height * 0.78), prefer="bottom")
     if cont:
-        dev.tap(*center_of(cont))
-        time.sleep(3.0)
+        dev.tap(cont[0], cont[1])
+        time.sleep(3.5)
     else:
-        dev.tap(dev.width // 2, int(dev.height * 0.90))
-        time.sleep(3.0)
+        dev.tap(dev.width // 2, int(dev.height * 0.88))
+        time.sleep(3.5)
 
-    # Skip optional sign-in gate if shown
+    # Skip optional sign-in gate if shown (ViewTree or OCR)
+    shot_pre = jdir / "01c_post_topics.jpeg"
+    dev.screenshot(shot_pre)
     fg_pkg, fg_id = dev.foreground_info()
     views3 = dev.dump_view_tree(fg_id or aid)
-    skip = dev.find_vt(views3, text_rx=r"(skip|not now|maybe later|later|no thanks)")
+    skip = dev.find_vt_or_ocr(views3, shot_pre, r"^(skip|skip for now|not now|maybe later|later|no thanks)$", min_y=60, prefer="bottom")
     if skip:
-        dev.tap(*center_of(skip))
+        dev.tap(skip[0], skip[1])
         time.sleep(3.5)
 
     shot2 = jdir / "02_magazine_feed.jpeg"
@@ -3161,6 +3239,10 @@ def journey_flipboard_news(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     shot3 = jdir / "03_flipped.jpeg"
     dev.screenshot(shot3)
     flip_diff = region_rms_diff(shot2, shot3)
+    ocr_feed, _ = l4_ocr.extract_ocr_text(shot3)
+    still_topic_picker = bool(
+        re.search(r"(what interests you|choose at least 3 to continue|follow #topics)", ocr_feed, re.I)
+    )
 
     fg_after, _ = dev.foreground_info()
     pid_after = dev.pid_of(pkg)
@@ -3170,7 +3252,9 @@ def journey_flipboard_news(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"Flipboard crash/fatal faults={len(faults)}"
-    elif (std_feed or 0.0) >= 18.0 and (feed_diff or 0.0) >= 10.0 and (flip_diff or 0.0) >= 8.0 and fg_after == pkg and pid_after == pid and ok_ret:
+    elif still_topic_picker:
+        verdict, why = "FAIL_FUNCTIONAL", f"Flipboard still stuck on topic picker (picked={picked}); refusing false pass"
+    elif len(picked) >= 3 and (std_feed or 0.0) >= 18.0 and (feed_diff or 0.0) >= 10.0 and (flip_diff or 0.0) >= 8.0 and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
         why = f"Flipboard picked {len(picked)} topics -> live HTTPS feed(std={std_feed}, diff={feed_diff}, flip={flip_diff}) same_pid=True"
     else:
@@ -3885,14 +3969,15 @@ def journey_google_search_deep(dev: FunctionalDevice, out_root: Path) -> dict[st
         vt1 = hk.extract_vt_texts(views1, 20)
 
     # Tap Search pill explicitly (y ~24% of viewport, well above bottom nav bar) and submit live query
+    # via hardware keycodes (uinput -K) so virtual keyboard coords never mis-tap the bottom Saved tab.
     search_box = dev.find_vt(views1, text_rx=r"^search$", min_y=int(dev.height * 0.16), max_y=int(dev.height * 0.40))
     if search_box:
         dev.tap(*center_of(search_box))
     else:
         dev.tap(int(dev.width * 0.35), int(dev.height * 0.24))
     time.sleep(2.2)
-    dev.input_text("hong kong", press_enter=True)
-    time.sleep(6.0)
+    dev.input_hw_keys("hong kong", press_enter=True)
+    time.sleep(6.5)
 
     shot2 = jdir / "02_results.jpeg"
     dev.screenshot(shot2)
@@ -3906,32 +3991,49 @@ def journey_google_search_deep(dev: FunctionalDevice, out_root: Path) -> dict[st
     fg_after, fg_id_after = dev.foreground_info()
     vt_after = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 25)
     pid_after = dev.pid_of(pkg)
+    live_pids_after = dev.pids_of(pkg) if hasattr(dev, "pids_of") else ({pid_after} if pid_after else set())
+    same_pid_after = bool(pid is not None and (pid_after == pid or pid in live_pids_after))
     vis_anom = oracles.detect_visual_anomaly(shot2)
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    verdict, why = oracles.evaluate_journey_verdict(
-        pkg=pkg,
-        fg_after=fg_after,
-        same_pid=(pid_after == pid and pid is not None),
-        faults=faults,
-        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
-        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("non_blank")),
-        vt_texts=vt_after,
-        visual_anomaly=vis_anom,
-        functional_ok=bool(diff_search >= 4.0 and (diff_scroll >= 2.0 or vis_anom["content_stddev"] >= 15.0)),
-        functional_detail=(
-            f"Google Search (:googleapp) live query verified (diff_search={diff_search:.1f}, "
-            f"diff_scroll={diff_scroll:.1f}, std={vis_anom['content_stddev']}, BG/FG same_pid={ret.get('same_pid')})"
-        ),
+    ocr_res, _ = l4_ocr.extract_ocr_text(shot2)
+    ocr_bg, _ = l4_ocr.extract_ocr_text(jdir / "04_bg_fg.jpeg")
+    combined_search = f"{' '.join(vt_after)} {ocr_res} {ocr_bg}".lower()
+    captcha_gate = bool(
+        re.search(r"(unusual traffic|not a robot|recaptcha|captcha|checks to see if it'?s really you)", combined_search, re.I)
     )
+    if captcha_gate:
+        verdict = "BLOCKED_CAPTCHA"
+        why = "Google Search reached live HTTPS query but hit network IP reCAPTCHA/unusual-traffic gate; refusing bypass/false pass"
+    else:
+        verdict, why = oracles.evaluate_journey_verdict(
+            pkg=pkg,
+            fg_after=fg_after,
+            same_pid=same_pid_after,
+            faults=faults,
+            fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+            bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+            vt_texts=vt_after,
+            visual_anomaly=vis_anom,
+            functional_ok=bool(
+                diff_search >= 4.0
+                and vis_anom.get("content_stddev", 0.0) >= 18.0
+                and vis_anom.get("body_edge", 0.0) >= 2.0
+                and diff_scroll >= 2.0
+            ),
+            functional_detail=(
+                f"Google Search (:googleapp) live query verified (diff_search={diff_search:.1f}, "
+                f"diff_scroll={diff_scroll:.1f}, std={vis_anom['content_stddev']}, edge={vis_anom.get('body_edge')}, BG/FG same_pid={ret.get('same_pid')})"
+            ),
+        )
     res = {
         "journey": name, "package": pkg, "vertical": "Super-App / Search / :googleapp",
         "verdict": verdict, "why": why,
         "steps": {
             "launch_s": launch_s, "pid": pid, "diff_search": diff_search, "diff_scroll": diff_scroll,
             "visual_anomaly": vis_anom, "vt1": vt1[:10], "vt_after": vt_after[:10],
-            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+            "fg_after": fg_after, "same_pid_after": same_pid_after, "bg_fg_return": ret,
         },
         "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
     }
@@ -4198,6 +4300,77 @@ def _dismiss_generic_onboarding(
     for step_i in range(max_steps):
         if fg_pkg != pkg:
             break
+        ocr_step, _ = l4_ocr.extract_ocr_text(shot)
+        # Overlay priority 1: OneTrust cookie consent overlay may sit above an underlying Activity ViewTree
+        # (e.g. Manga Plus) whose hidden 'Skip' node would otherwise hijack find_vt_or_ocr.
+        if re.search(r"privacy[\s|]+notice", ocr_step, re.I) and re.search(r"accept[\s|]+cookies", ocr_step, re.I):
+            cookie_hit = dev.find_vt_or_ocr([], shot, r"^accept cookies$", min_y=int(dev.height * 0.65), prefer="bottom")
+            if cookie_hit:
+                dev.tap(cookie_hit[0], cookie_hit[1])
+                dismissed.append(cookie_hit[2])
+                time.sleep(2.6)
+                fg_pkg, fg_id = dev.foreground_info()
+                views = dev.dump_view_tree(fg_id or aid)
+                shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+                dev.screenshot(shot)
+                continue
+        # Overlay priority 2: MTR Mobile "Go to location settings" modal (Back does not close it; tap button & return)
+        if re.search(r"share location to find routes[\s|]+faster", ocr_step, re.I):
+            loc_hit = dev.find_vt_or_ocr([], shot, r"go to location settings", min_y=int(dev.height * 0.30), prefer="bottom")
+            if loc_hit:
+                dev.tap(loc_hit[0], loc_hit[1])
+                dismissed.append(loc_hit[2])
+                time.sleep(2.0)
+                dev.allow_oh_permission_dialogs(max_dialogs=2)
+                fg_now, _ = dev.foreground_info()
+                if fg_now != pkg:
+                    dev.back()
+                    time.sleep(1.8)
+            else:
+                dev.back()
+                dismissed.append("back:location_modal")
+                time.sleep(2.0)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+            dev.screenshot(shot)
+            continue
+        # Overlay priority 2b: MTR Mobile secondary "Share location for better services" dialog ([Share] / [Later])
+        # sits above MTR Home's underlying ViewTree (whose hidden 'close' node would otherwise hijack find_vt_or_ocr).
+        if re.search(r"share location for better services", ocr_step, re.I):
+            later_hit = dev.find_vt_or_ocr([], shot, r"^later$", min_y=int(dev.height * 0.30), prefer="bottom")
+            if later_hit:
+                dev.tap(later_hit[0], later_hit[1])
+                dismissed.append(later_hit[2])
+                time.sleep(2.2)
+                fg_pkg, fg_id = dev.foreground_info()
+                views = dev.dump_view_tree(fg_id or aid)
+                shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+                dev.screenshot(shot)
+                continue
+        # Overlay priority 2c: Coachmark spotlight tours (e.g. MTR Mobile "1/4".."4/4" with [Next]/[Done])
+        # also sit above the underlying Home ViewTree (whose hidden 'close' node hijacks find_vt_or_ocr).
+        if re.search(r"(\b[1-5]/[2-5]\b|tap here to explore|explore yourself now)", ocr_step, re.I):
+            coach_hit = dev.find_vt_or_ocr([], shot, r"^(next|done|got it|start|finish|ok|explore yourself now)$", min_y=int(dev.height * 0.20), prefer="bottom")
+            if coach_hit:
+                dev.tap(coach_hit[0], coach_hit[1])
+                dismissed.append(coach_hit[2])
+                time.sleep(2.0)
+                fg_pkg, fg_id = dev.foreground_info()
+                views = dev.dump_view_tree(fg_id or aid)
+                shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+                dev.screenshot(shot)
+                continue
+        # Overlay priority 3: Dismiss free-trial upsell dialogs cleanly via Back
+        if re.search(r"(unlock exclusive features|7 day free trial)", ocr_step, re.I):
+            dev.back()
+            dismissed.append("back:modal")
+            time.sleep(2.5)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+            dev.screenshot(shot)
+            continue
         hit = dev.find_vt_or_ocr(views, shot, rx, min_y=60, max_y=int(dev.height * 0.94), prefer="bottom")
         if not hit:
             hit = dev.find_vt_or_ocr(views, shot, r"^(skip|close|x|×|跳過|跳过|關閉|关闭)$", min_y=50, max_y=int(dev.height * 0.20), prefer="top")
@@ -4227,6 +4400,7 @@ def _run_hk_browse_open_scroll_journey(
     detail_tap_frac: tuple[float, float] = (0.50, 0.42),
     domain_keywords: tuple[str, ...] = (),
     settle_s: float = 5.5,
+    max_onboard_steps: int = 4,
 ) -> dict[str, Any]:
     """Genuine multi-step HK daily business journey: launch -> dismiss onboarding -> live feed scroll
     -> open detail/content card -> in-detail scroll/interaction -> BG/FG same-PID + full oracle audit."""
@@ -4238,7 +4412,9 @@ def _run_hk_browse_open_scroll_journey(
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
     time.sleep(settle_s)
 
-    dismissed, views, _ = _dismiss_generic_onboarding(dev, pkg, aid, jdir, extra_rx=extra_dismiss_rx, max_steps=4)
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir, extra_rx=extra_dismiss_rx, max_steps=max_onboard_steps
+    )
     shot_home = jdir / "02_home.jpeg"
     dev.screenshot(shot_home)
     fg_h, fg_idh = dev.foreground_info()
@@ -4365,11 +4541,12 @@ def journey_mtr_hk_transit(dev: FunctionalDevice, out_root: Path) -> dict[str, A
         pkg="com.mtr.mtrmobile",
         vertical="HK Transit / Real-Time Rail",
         default_ability="com.mtr.mtrmobile.SplashActivity",
-        extra_dismiss_rx=r"^(next|start|get started|understand|continue without login|skip login|enter|進入|进入|明白|下一步|開始)$",
+        extra_dismiss_rx=r"^(next|start|get started|understand|continue without login|skip login|enter|done|進入|进入|明白|下一步|開始|完成)$",
         nav_rx=r"(next train|trip planner|traffic news|下班車|行程指南|車務狀況)",
         detail_tap_frac=(0.50, 0.45),
         domain_keywords=("mtr", "train", "station", "line", "trip", "exit", "港鐵", "列車", "車站", "路綫", "行程"),
         settle_s=6.0,
+        max_onboard_steps=6,
     )
 
 
@@ -4380,10 +4557,11 @@ def journey_mangaplus_reader(dev: FunctionalDevice, out_root: Path) -> dict[str,
         pkg="jp.co.shueisha.mangaplus",
         vertical="Manga Reader / Media",
         default_ability="jp.co.shueisha.mangaplus.ui.MainActivity",
-        extra_dismiss_rx=r"(accept cookies|accept all|english|confirm|proceed|start reading|agree and continue)",
+        extra_dismiss_rx=r"^(accept cookies|accept all|english|confirm|proceed|start reading|agree and continue|agree|ok|next|skip|close)$",
         detail_tap_frac=(0.28, 0.42),
         domain_keywords=("chapter", "manga", "updates", "featured", "hot", "one piece", "shonen", "read", "views"),
-        settle_s=6.0,
+        settle_s=9.0,
+        max_onboard_steps=6,
     )
 
 
@@ -4413,30 +4591,31 @@ def journey_accuweather_hk(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     time.sleep(5.5)
 
     dismissed, views, shot1 = _dismiss_generic_onboarding(
-        dev, pkg, aid, jdir, extra_rx=r"(agree and continue|no, thanks|skip for now|deny|don't allow)", max_steps=5
+        dev, pkg, aid, jdir, extra_rx=r"^(agree and continue|no, thanks|skip for now|deny|don't allow)$", max_steps=7
     )
+    time.sleep(2.5)
     fg_h, fg_idh = dev.foreground_info()
     views_h = dev.dump_view_tree(fg_idh or aid)
     shot_home = jdir / "02_home.jpeg"
     dev.screenshot(shot_home)
 
     search_hit = dev.find_vt_or_ocr(
-        views_h, shot_home, r"(search|add location|enter city|location|hong kong|搜尋|搜索)",
+        views_h, shot_home, r"(search for city|address or zip|enter city|add location|search locations|^search$|搜尋|搜索)",
         min_y=60, max_y=int(dev.height * 0.45), prefer="top",
     )
     if search_hit:
         dev.tap(search_hit[0], search_hit[1])
-        time.sleep(2.0)
+        time.sleep(2.2)
         dev.input_hw_keys("hong kong", press_enter=True)
-        time.sleep(3.5)
+        time.sleep(4.0)
         fg_s, fg_ids = dev.foreground_info()
         views_s = dev.dump_view_tree(fg_ids or aid)
         shot_s = jdir / "02b_search.jpeg"
         dev.screenshot(shot_s)
-        hk_row = dev.find_vt_or_ocr(views_s, shot_s, r"hong kong", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.70), prefer="top")
+        hk_row = dev.find_vt_or_ocr(views_s, shot_s, r"hong kong", min_y=int(dev.height * 0.22), max_y=int(dev.height * 0.72), prefer="top")
         if hk_row:
             dev.tap(hk_row[0], hk_row[1])
-            time.sleep(3.5)
+            time.sleep(4.5)
 
     shot_fc = jdir / "03_forecast.jpeg"
     dev.screenshot(shot_fc)
