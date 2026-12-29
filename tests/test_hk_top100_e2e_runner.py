@@ -733,6 +733,150 @@ class TestHkTop100Runner(unittest.TestCase):
         )
         self.assertIsNone(v_veeka, why_veeka)
 
+    def test_phase_a_v5_top901_1000_precision_oracles(self) -> None:
+        import l4_ocr
+
+        # 1. CJK fraction asset downloader (#935 貓咪大戰爭) & 'This process may contain ads' (#945) -> DEGRADED
+        v935, why935 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="下載中1/36 | 2026年，跨年這一天",
+            ocr_bg_fg="下載中3/36 | 2026年，跨年這一天",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 55.6}, "tap2": {"rms_diff": 16.2}},
+            transitions=3,
+            vt_count=0,
+        )
+        self.assertEqual(v935, "DEGRADED", why935)
+
+        v945, why945 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="PDF Reader & PDF Viewer | This process may contain ads",
+            ocr_bg_fg="Advertisement | The AI App that knows you beyond the chat",
+            inter={"diff_scroll": 12.9, "tap1": {"rms_diff": 16.1}, "tap2": {"rms_diff": 13.2}},
+            transitions=3,
+            vt_count=2,
+        )
+        self.assertEqual(v945, "DEGRADED", why945)
+
+        # 2. Network connection failure (#972) & age-restriction dead-end (#944) -> DEGRADED
+        for txt in (
+            "Network connection failure | Retry | TiKie",
+            "Unable to play | Unfortunately, this game is unavailable due to age restrictions. | BACK",
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=txt,
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 4.3, "tap1": {"rms_diff": 6.0}, "tap2": {"rms_diff": 29.8}},
+                transitions=4,
+                vt_count=0,
+            )
+            self.assertEqual(v, "DEGRADED", f"{txt[:40]} -> {v} ({why})")
+
+        # 3. Pure legal ToS WebView (#912, #957) & Cookie-Banner-only (#921) caught even on PASS_L4_LOGIN_GATED
+        for txt in (
+            "Hiya' s Terms Of Service | Last Modified: March 07, 2023 | Section 1. Introduction; Your Agreement to these Terms of Service | PLEASE READ THESE TERMS OF USE CAREFULLY. THIS IS A BINDING CONTRACT.",
+            "We use cookies to offer you better user experience, personalize content, provide social media features and analyze traffic.",
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_LOGIN_GATED",
+                ocr_post=txt,
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 30.1, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 0.0}},
+                transitions=1,
+                vt_count=12,
+            )
+            self.assertEqual(v, "DEGRADED", f"{txt[:40]} -> {v} ({why})")
+
+        # 4. EULA (#916), privacy-policy update modal (#952), class-action arbitration ToS (#979, #981), ToS->Privacy WebView (#1000)
+        for t5, t6, inter in (
+            (
+                "Terms of Agreement | BILIBILI GAME END-USER LICENSE AGREEMENT (Required)",
+                "Terms of Agreement | BILIBILI GAME END-USER LICENSE AGREEMENT (Required)",
+                {"diff_scroll": 248.4, "tap1": {"rms_diff": 46.7}, "tap2": {"rms_diff": 109.1}},
+            ),
+            (
+                "WELCOME | Dear users, we have updated the privacy policy. Click on the privacy policy below to view. If you continue, please agree to accept all changes.",
+                "WELCOME | Dear users, we have updated the privacy policy. Click on the privacy policy below to view. If you continue, please agree to accept all changes.",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 110.6}, "tap2": {"rms_diff": 13.5}},
+            ),
+            (
+                "Terms of Service and Privacy Policy | The Terms of Service include a Class Action Waiver and Arbitration Clause | Accept",
+                "Terms of Service and Privacy Policy | The Terms of Service include a Class Action Waiver and Arbitration Clause | Accept",
+                {"diff_scroll": 69.3, "tap1": {"rms_diff": 42.5}, "tap2": {"rms_diff": 8.2}},
+            ),
+            (
+                "Terms and Privacy Notice | By tapping 'Accept', You agree to our Terms of service, which establish a contract and include a class action waiver and arbitration clause | ACCEPT",
+                "Terms and Privacy Notice | By tapping 'Accept', You agree to our Terms of service, which establish a contract and include a class action waiver and arbitration clause | ACCEPT",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 126.5}, "tap2": {"rms_diff": 0.0}},
+            ),
+            (
+                "Terms and conditions | Welcome to Xiaomi Earbuds! | Read and agree to the Xiaomi Earbuds User Agreement and Xiaomi Earbuds Privacy Policy before using our services.",
+                "Xiaomi Earbuds | 繁體中文(香港) | 小米耳機應用程式私隱政策",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 1.66}},
+            ),
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict="PASS_L4_INTERACTIVE",
+                ocr_post=t5,
+                ocr_bg_fg=t6,
+                inter=inter,
+                transitions=2,
+                vt_count=2,
+            )
+            self.assertEqual(v, "DEGRADED", f"{t5[:40]} -> {v} ({why})")
+
+        # 5. OHOS browser escape on Japanese ToS (#987) and scrolled browser home (#993) -> DEGRADED
+        v987, why987 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="输入网址.. | OHOS | OH移植 | 百度 | 必应",
+            ocr_bg_fg="NAVITIME | ようこそ! | 利用規約とプライバシーポリシーに | 同意の上お進みください | 同意してはじめる",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 80.0, "fg": "ohos.samples.browser1"}, "tap2": {"rms_diff": 0.0}},
+            transitions=1,
+            vt_count=0,
+        )
+        self.assertEqual(v987, "DEGRADED", why987)
+
+        v993, why993 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="浏览器 | 输入网址.. | OHOS | 必应 | 大众点评 | 拼多多",
+            ocr_bg_fg="myVIP | SLOTS | Facebook Connect | Guest Login | SIGN IN",
+            inter={"diff_scroll": 17.0, "tap1": {"rms_diff": 111.8, "fg": "ohos.samples.browser1"}, "tap2": {"rms_diff": 0.0}},
+            transitions=2,
+            vt_count=0,
+        )
+        self.assertEqual(v993, "DEGRADED", why993)
+
+        # 6. Genuine PASS_L4_LOGIN_GATED apps (#954 DARTSLIVE, #988 Dating.com, #970 Azar) & interactive (#960) MUST NOT be killed
+        for raw_v, t5, t6, inter in (
+            (
+                "PASS_L4_LOGIN_GATED",
+                "输入网址.. | OHOS | 百度 | 必应",
+                "Enjoy darts more with the DARTSLIVE app | Create Account (FREE) | Login",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 118.9, "fg": "ohos.samples.browser1"}, "tap2": {"rms_diff": 0.0}},
+            ),
+            (
+                "PASS_L4_LOGIN_GATED",
+                "Terms",
+                "Terms | Dating.com: Terms of Use Agreement | YOUR CANCELLATION RIGHTS",
+                {"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 207.6}},
+            ),
+            (
+                "PASS_L4_INTERACTIVE",
+                "WORDS with friends | By tapping one of the buttons, you AGREE to our Terms of Service | Sign in with Email | Play as Guest",
+                "WORDS with friends | By tapping one of the buttons, you AGREE to our Terms of Service | Sign in with Email | Play as Guest",
+                {"diff_scroll": 3.9, "tap1": {"rms_diff": 98.8}, "tap2": {"rms_diff": 9.7}},
+            ),
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict=raw_v,
+                ocr_post=t5,
+                ocr_bg_fg=t6,
+                inter=inter,
+                transitions=2,
+                vt_count=0,
+            )
+            self.assertIsNone(v, f"False kill on TP ({t6[:40]}): {v} ({why})")
+
 
 if __name__ == "__main__":
     unittest.main()

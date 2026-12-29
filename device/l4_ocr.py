@@ -71,21 +71,22 @@ OCR_POLICY_WALL_RE = re.compile(
 OCR_LOADER_RE = re.compile(
     r"(downloadingresources|downloadingupdateresources|正在下载资源|正在下載資源|"
     r"正在下载資源|正在下載资源|正在检查资?源|正在檢查資?源|checkingresources|updatingresources|"
-    r"thisactionmaycontains?adspleasewait|loadingadspleasewait|"
+    r"thisactionmaycontains?adspleasewait|thisprocessmaycontains?ads|loadingadspleasewait|"
     r"connectiontakeslongerthanusual|detectingthecurrentserver|"
     r"(?:下载|下載)[\u4e00-\u9fffa-z0-9]{0,6}\d{1,2}(?:\.\d+)?%)",
     re.I,
 )
 
-# 2b. Raw-text byte-ratio & ad-wait loader pattern matched BEFORE stripping punctuation/spaces
-# (e.g. '2.8/32.8MB', '101.34M/1.02G', 'Showing ad...')
+# 2b. Raw-text byte-ratio, CJK fraction asset downloader, & ad-wait loader pattern matched BEFORE stripping punctuation/spaces
+# (e.g. '2.8/32.8MB', '101.34M/1.02G', '下載中1/36', 'Showing ad...')
 OCR_RAW_LOADER_RE = re.compile(
     r"(?:(?:\b|\()\d+(?:\.\d+)?\s*[kmgt]?i?b?\s*/\s*\d+(?:\.\d+)?\s*[kmgt]i?b\b|"
+    r"(?:下载中|下載中)\s*\d+\s*/\s*\d+|"
     r"\bshowing\s+ads?\b)",
     re.I,
 )
 
-# 2c. Explicit in-app request/connection, hardware capability, or GMS updating error dialogs
+# 2c. Explicit in-app request/connection, hardware capability, age-restriction dead-end, or GMS updating error dialogs
 OCR_ERROR_WALL_RE = re.compile(
     r"(failedtoperformarequest|connectionissueonyourside|cannotopenthisfile|"
     r"unabletoinitialize(?:vulkan)?graphics|requiresfullvulkan|"
@@ -93,9 +94,26 @@ OCR_ERROR_WALL_RE = re.compile(
     r"googleplayservicesupdating|updatinggoogleplayservices|"
     r"somethingwentwrong.*tryagain|unabletoconnect.*tryagain|"
     r"failedtoconnect.*tryagain|connectionfailed.*(?:retry|tryagain)|"
+    r"networkconnectionfailure.*(?:retry|tryagain)|"
     r"networkerror.*(?:retry|tryagain)|servererror.*(?:retry|tryagain)|"
     r"nointernetconnection.*(?:retry|tryagain)|checkyourinternetconnection.*(?:retry|tryagain)|"
-    r"oopsyoureoffline|pleasegoonlineandtryagain|youreoffline.*tryagain|youareoffline.*tryagain)",
+    r"oopsyoureoffline|pleasegoonlineandtryagain|youreoffline.*tryagain|youareoffline.*tryagain|"
+    r"unabletoplay.*unavailableduetoagerestrictions|unavailableduetoagerestrictions)",
+    re.I,
+)
+
+# 2c2. Pure full-screen legal ToS WebView or Cookie-Banner-only screen (caught even when raw verdict is PASS_L4_LOGIN_GATED,
+# provided BOTH post & BG/FG match and NO interactive login controls appear on BG/FG)
+OCR_LEGAL_OR_COOKIE_ONLY_RE = re.compile(
+    r"(pleasereadthesetermsofusecarefully.*bindingcontract|"
+    r"section1introduction.*youragreementtothesetermsofservice|"
+    r"weusecookiestoofferyou.*personalizecontent.*analyzetraffic|"
+    r"weusecookies.*personalizecontent.*socialmediafeatures)",
+    re.I,
+)
+OCR_LOGIN_CONTROL_RE = re.compile(
+    r"(signin|login|createaccount|continuewithgoogle|continuewithemail|continuewithphone|"
+    r"continuewithfacebook|joinwithemail|enteremailaddress|authorize.*accessyouraccount)",
     re.I,
 )
 
@@ -144,7 +162,7 @@ OCR_CAROUSEL_PAYWALL_RE = re.compile(
     re.I,
 )
 
-# 4c. Persistent CCPA / GDPR / IAB TCF v2 / full-screen legal ToS consent walls (matched on BOTH post & BG/FG)
+# 4c. Persistent CCPA / GDPR / IAB TCF v2 / EULA / legal ToS consent walls (matched on BOTH post & BG/FG)
 OCR_PERSISTENT_CONSENT_RE = re.compile(
     r"(mydatapreferences.*(?:dontsellorsharemydata|allowthesaleorsharingofmydata)|"
     r"pleasereadthesetermscarefully.*legalagreementbetweenyou|"
@@ -154,7 +172,22 @@ OCR_PERSISTENT_CONSENT_RE = re.compile(
     r"freewithads.*privacycenter|"
     r"processpersonalanddevicedata.*thirdpartyvendors|"
     r"storeandoraccessinformationonadevice.*personalisedadvertising|"
-    r"legitimateinterest.*vendorlist)",
+    r"legitimateinterest.*vendorlist|"
+    r"termsofagreement.*enduserlicenseagreement|"
+    r"wehaveupdatedthe.*privacypolicy.*pleaseagreetoacceptallchanges|"
+    r"clickontheprivacypolicybelow.*pleaseagreetoaccept|"
+    r"classactionwaiverandarbitrationclause|"
+    r"termsandprivacynotice.*bytappingaccept)",
+    re.I,
+)
+
+# 4c2. Terms-and-conditions onboarding gate that transitions only to a Privacy Policy legal page
+OCR_TOS_GATE_ENTRY_RE = re.compile(
+    r"(termsandconditions.*readandagreetothe|readandagreetothe.*useragreement.*privacypolicy)",
+    re.I,
+)
+OCR_PRIVACY_POLICY_PAGE_RE = re.compile(
+    r"(私隱政策|隐私政策|privacypolicy)",
     re.I,
 )
 
@@ -167,10 +200,14 @@ OCR_SCAREWARE_AD_RE = re.compile(
 )
 
 # 4e. OHOS default browser home screen (external browser escape from an ad or gate link)
-OCR_OH_BROWSER_HOME_RE = re.compile(r"(输入网址.*百度|oh移植.*百度)", re.I)
+OCR_OH_BROWSER_HOME_RE = re.compile(
+    r"(输入网址.*(?:百度|必应|大众点评|拼多多)|oh移植.*百度|浏览器.*输入网址)",
+    re.I,
+)
 OCR_AGE_TOS_GATE_RE = re.compile(
     r"(whenwereyouborn.*termsofservice|enteryourage.*privacypolicy|"
-    r"byplayingourgameyouconfirmyouaccept.*privacypolicy)",
+    r"byplayingourgameyouconfirmyouaccept.*privacypolicy|"
+    r"利用規約.*プライバシーポリシー.*同意)",
     re.I,
 )
 
@@ -356,10 +393,19 @@ def evaluate_ocr_verdict_gate(
     if p5 and p6 and int(p6[0]) > int(p5[0]) and len(ns5) <= 60 and len(ns6) <= 60:
         return "DEGRADED", f"ocr rising download progress: {p5[0]}% -> {p6[0]}%"
 
-    # 2b. Explicit in-app request/connection failure dialog
+    # 2b. Explicit in-app request/connection failure or age-restriction dead-end dialog
     m_err = OCR_ERROR_WALL_RE.search(ns_all)
     if m_err:
         return "DEGRADED", f"ocr error/connection failure dialog: {m_err.group(0)[:60]}"
+
+    # 2c. Pure legal ToS WebView or Cookie-Banner-only screen without any login controls
+    # (applies to both INTERACTIVE and LOGIN_GATED when BOTH post & BG/FG remain on the legal/cookie page)
+    if (
+        OCR_LEGAL_OR_COOKIE_ONLY_RE.search(ns5)
+        and OCR_LEGAL_OR_COOKIE_ONLY_RE.search(ns6)
+        and not OCR_LOGIN_CONTROL_RE.search(ns6)
+    ):
+        return "DEGRADED", "ocr persistent legal ToS / cookie-banner-only page without app or login controls"
 
     # Remaining heuristics apply strictly to PASS_L4_INTERACTIVE (never downgrade genuine PASS_L4_LOGIN_GATED)
     if raw_verdict != "PASS_L4_INTERACTIVE":
@@ -396,10 +442,15 @@ def evaluate_ocr_verdict_gate(
             f"ocr persistent paywall-only screen without app entry (steps={active_steps}, tap2={t2})",
         )
 
-    # 4c. Undismissed privacy-policy / CCPA / GDPR / TCF / legal ToS consent wall (persistent on both post & BG/FG)
+    # 4c. Undismissed privacy-policy / CCPA / GDPR / TCF / EULA / legal ToS consent wall (persistent on both post & BG/FG)
     if (
         (t2 < 2.5 and ns5.startswith("privacypolicy") and ns6.startswith("privacypolicy"))
         or (OCR_PERSISTENT_CONSENT_RE.search(ns5) and OCR_PERSISTENT_CONSENT_RE.search(ns6))
+        or (
+            (t1 < 2.5 or active_steps <= 1)
+            and OCR_TOS_GATE_ENTRY_RE.search(ns5)
+            and OCR_PRIVACY_POLICY_PAGE_RE.search(ns6)
+        )
     ):
         return (
             "DEGRADED",
@@ -414,8 +465,12 @@ def evaluate_ocr_verdict_gate(
             f"ocr full-screen ad/scareware takeover without app entry: {m_scare.group(0)[:60]}",
         )
 
-    # 4c3. Escaped to OHOS browser home page during interaction from an age/ToS/game-consent gate
-    if OCR_OH_BROWSER_HOME_RE.search(ns5) and OCR_AGE_TOS_GATE_RE.search(ns6):
+    # 4c3. Escaped to OHOS browser home page during interaction without in-app entry
+    tap1_fg = str((inter.get("tap1") or {}).get("fg") or "")
+    if OCR_OH_BROWSER_HOME_RE.search(ns5) and (
+        OCR_AGE_TOS_GATE_RE.search(ns6)
+        or (tap1_fg == "ohos.samples.browser1" and t2 < 2.5 and vt_count == 0)
+    ):
         return (
             "DEGRADED",
             f"ocr external OHOS browser escape without app entry (sc={sc}, tap1={t1}, vt={vt_count})",
