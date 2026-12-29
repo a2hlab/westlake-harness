@@ -158,6 +158,60 @@ Symbol table '.dynsym' contains 4 entries:
         }
         self.assertFalse(checks_abort["oh:behavior:ohaudio-stream-lifecycle"]["passed"])
 
+    def test_probe_device_gms_d2_catches_dropped_bms_patches(self) -> None:
+        class FakeRunner:
+            def __init__(self, vending_present: bool, gms_pid: str, gms_sock: str, denied: str) -> None:
+                self.vending_present = vending_present
+                self.gms_pid = gms_pid
+                self.gms_sock = gms_sock
+                self.denied = denied
+
+            def shell(self, cmd: str, timeout: int = 15):
+                if "param get persist.oh.adapter.gms_d2" in cmd:
+                    return 0, "true\n", ""
+                if "zygote/props/persist.oh.adapter.gms_d2" in cmd:
+                    return 0, "true\n", ""
+                if "adapter-restore-pending" in cmd:
+                    return 0, "CLEAR\n", ""
+                if "adapter-restore-bound" in cmd:
+                    return 0, "BOUND\n", ""
+                if "bms_restore_same_object" in cmd:
+                    return 0, "bms_rdb=1 native_rdb=1 bms_apk=1 apk_inst=1 bms_at=1 at_sdk=1 at_q=1\n", ""
+                if "bm dump -n com.google.android.gsf" in cmd:
+                    return 0, '"uid": 20010099, "fingerprint": "' + ("7" * 64) + '"', ""
+                if "bm dump -n com.google.android.gms" in cmd:
+                    return 0, '"uid": 20010099, "fingerprint": "' + ("5" * 64) + '"', ""
+                if "bm dump -n com.android.vending" in cmd:
+                    return 0, '"uid": 20010100, "fingerprint": "' + ("7" * 64) + '"', ""
+                if "APK install refused:" in cmd:
+                    return 0, ("PRESENT\n" if self.vending_present else "MISSING\n"), ""
+                if "@nhp.d2.v2." in cmd:
+                    return 0, f"PID={self.gms_pid}\nSOCK={self.gms_sock}\nDENIED={self.denied}\n", ""
+                return 0, "", ""
+
+        ok_rep = owc.probe_device_gms_d2(
+            FakeRunner(True, "1234", "@nhp.d2.v2.20010099", ""), require_gms_d2=True
+        )
+        self.assertTrue(ok_rep["passed"])
+        self.assertEqual(ok_rep["total_count"], 7)
+
+        # Dropped bundle_mgr_host_impl.gms-auth-read.cpp.patch (8521226 DENIED / dead GMS) MUST FAIL L1!
+        bad_auth = owc.probe_device_gms_d2(
+            FakeRunner(True, "", "", "GetBundleInfoV9 fail -n com.google.android.gms -u 100 -f 536871041 error: 8521226"),
+            require_gms_d2=True,
+        )
+        self.assertFalse(bad_auth["passed"])
+        by_name = {c["name"]: c for c in bad_auth["checks"]}
+        self.assertFalse(by_name["oh:gms_d2:gms-d2-socket-alive"]["passed"])
+
+        # Dropped base_bundle_installer.vending-source.cpp.patch MUST FAIL L1!
+        bad_vend = owc.probe_device_gms_d2(
+            FakeRunner(False, "1234", "@nhp.d2.v2.20010099", ""), require_gms_d2=True
+        )
+        self.assertFalse(bad_vend["passed"])
+        by_name2 = {c["name"]: c for c in bad_vend["checks"]}
+        self.assertFalse(by_name2["oh:gms_d2:bms-vending-source-patch"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

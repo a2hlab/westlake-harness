@@ -271,7 +271,13 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     for item in resolve_l2_selection(args.l2_only, getattr(args, "l2_preset", "")):
         cmd += ["--only", item]
 
-    rc, out, err = run_cmd(cmd, timeout=900)
+    rc = 1
+    out = ""
+    err = ""
+    try:
+        rc, out, err = run_cmd(cmd, timeout=900)
+    finally:
+        hdc_shell(args.hdc, args.serial, "power-shell timeout -r >/dev/null 2>&1", timeout=10)
     (l2_dir / "run_suite.log").write_text(out + ("\nSTDERR:\n" + err if err else ""), encoding="utf-8", errors="replace")
 
     totals = {"suites_run": 0, "suites_passed": 0, "contracts_pass": 0, "contracts_absent": 0, "contracts_fail": 0}
