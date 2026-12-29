@@ -255,21 +255,46 @@ class OhDevice:
             return m.group(1)
         return ""
 
-    def pid_of(self, pkg: str) -> int | None:
-        # OHOS `ps -ef` can truncate ultra-long (>64-char) package names in the CMD column.
+    def pids_of(self, pkg: str) -> set[int]:
+        """Return all live PIDs belonging to `pkg` (exact process name or `pkg:*` sub-processes)."""
         needle = pkg[:48] if len(pkg) > 48 else pkg
         out = self.shell(f"ps -ef | grep '{needle}' | grep -v grep", timeout=10)
-        # Prefer exact process name == pkg (or truncated prefix of pkg) over sub-processes (:push, :remote)
-        fallback = None
+        pids: set[int] = set()
         for ln in out.splitlines():
             parts = ln.split()
             if len(parts) >= 2 and parts[1].isdigit():
                 proc = parts[-1]
+                if (
+                    proc == pkg
+                    or proc.startswith(pkg + ":")
+                    or (len(pkg) > 48 and len(proc) >= 48 and pkg.startswith(proc))
+                ):
+                    pids.add(int(parts[1]))
+        return pids
+
+    def pid_of(self, pkg: str) -> int | None:
+        # OHOS `ps -ef` can truncate ultra-long (>64-char) package names in the CMD column.
+        needle = pkg[:48] if len(pkg) > 48 else pkg
+        out = self.shell(f"ps -ef | grep '{needle}' | grep -v grep", timeout=10)
+        # Prefer exact process name == pkg (or truncated prefix of pkg) over sub-processes (:push, :remote).
+        # Among sub-processes (e.g. Google Search :googleapp + :search), pick the lowest PID deterministically
+        # so spawning an auxiliary sub-process never flips pid_of() away from the primary process.
+        exact_pids: list[int] = []
+        sub_pids: list[int] = []
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                pid = int(parts[1])
+                proc = parts[-1]
                 if proc == pkg or (len(pkg) > 48 and len(proc) >= 48 and pkg.startswith(proc)):
-                    return int(parts[1])
-                if proc.startswith(pkg + ":") and fallback is None:
-                    fallback = int(parts[1])
-        return fallback
+                    exact_pids.append(pid)
+                elif proc.startswith(pkg + ":"):
+                    sub_pids.append(pid)
+        if exact_pids:
+            return min(exact_pids)
+        if sub_pids:
+            return min(sub_pids)
+        return None
 
     def foreground_info(self) -> tuple[str, int | None]:
         out = self.shell("aa dump -a", timeout=15)
