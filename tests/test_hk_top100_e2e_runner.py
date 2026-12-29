@@ -512,6 +512,102 @@ class TestHkTop100Runner(unittest.TestCase):
         )
         self.assertIsNone(v622, why622)
 
+    def test_phase_a_v3_unseen_top800_fp_guards(self) -> None:
+        import l4_ocr
+
+        # 1. App sunset / shutdown wall even on LOGIN_GATED (#753 Marvel Unlimited) & Korean update -> BLOCKED_POLICY
+        for raw_v, txt in (
+            (
+                "PASS_L4_LOGIN_GATED",
+                "THE MARVEL COMICS APP IS NOW AVAILABLE | Marvel Unlimited will be shut down on 12/07/2026 | SIGN IN",
+            ),
+            (
+                "PASS_L4_INTERACTIVE",
+                "새로운 버전의 앱이 있습니다. 업데이트 후 이용해주세요.",
+            ),
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict=raw_v,
+                ocr_post=txt,
+                ocr_bg_fg=txt,
+                inter={"diff_scroll": 49.3, "tap1": {"rms_diff": 43.3}, "tap2": {"rms_diff": 0.0}},
+                transitions=3,
+                vt_count=4,
+            )
+            self.assertEqual(v, "BLOCKED_POLICY", f"{txt} -> {v} ({why})")
+            self.assertIsNotNone(runner.POLICY_BLOCK_RE.search(txt))
+
+        # 2. Cannot open file (#712), Camera error (#744), Vulkan error, GMS map updating (#782) -> DEGRADED
+        for raw_v, t5, t6 in (
+            ("PASS_L4_INTERACTIVE", ". | Cannot open this file | Got it", ". | Cannot open this file | Got it"),
+            ("PASS_L4_INTERACTIVE", "输入网址.. | 百度", "Open Camera Failed! Please grant camera permission"),
+            ("PASS_L4_INTERACTIVE", "Unable to Initialize Vulkan Graphics", "Unable to Initialize Vulkan Graphics"),
+            ("PASS_L4_LOGIN_GATED", "Find location by phone number | FIND", "Google Play services updating | Find location by phone number"),
+            ("PASS_L4_INTERACTIVE", "LIVE | Showing ad... | Live score", "Trimble Earthworks 3D | GPS"),
+            ("PASS_L4_INTERACTIVE", "Kid Security | Connection takes longer than usual. | Server detected", "Welcome to Kid Security! | Next"),
+        ):
+            v, why = l4_ocr.evaluate_ocr_verdict_gate(
+                raw_verdict=raw_v,
+                ocr_post=t5,
+                ocr_bg_fg=t6,
+                inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 55.0}, "tap2": {"rms_diff": 34.0}},
+                transitions=2,
+                vt_count=3,
+            )
+            self.assertEqual(v, "DEGRADED", f"{t5} / {t6} -> {v} ({why})")
+
+        # 3. Persistent privacy policy (#723), permission-rationale-only (#733), perm->cookie (#749), feedback dead-end (#736)
+        v723, why723 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Privacy policy | How it works | Location | The app needs to access your location",
+            ocr_bg_fg="Privacy policy | How it works | Location | The app needs to access your location",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 8.8}, "tap2": {"rms_diff": 0.0}},
+            transitions=2,
+            vt_count=4,
+        )
+        self.assertEqual(v723, "DEGRADED", why723)
+
+        v733, why733 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Access your calendar | Google Calendar needs permission to create and display your events. | Allow calendar access",
+            ocr_bg_fg="Access your calendar | Google Calendar needs permission to create and display your events. | Allow calendar access",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 126.56}, "tap2": {"rms_diff": 130.13}},
+            transitions=2,
+            vt_count=4,
+        )
+        self.assertEqual(v733, "DEGRADED", why733)
+
+        v749, why749 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Ative sua localização e melhore sua experiência! | Precisaremos de permissão para acessar sua localização.",
+            ocr_bg_fg="PREMIERE | Nós usamos cookies e outras tecnologias semelhantes | Política de Privacidade | PROSSEGUIR",
+            inter={"diff_scroll": 84.03, "tap1": {"rms_diff": 25.54}, "tap2": {"rms_diff": 14.01}},
+            transitions=3,
+            vt_count=5,
+        )
+        self.assertEqual(v749, "DEGRADED", why749)
+
+        v736, why736 = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Thank you for helping us improve our products.",
+            ocr_bg_fg="Thank you for helping us improve our products.",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 138.71}, "tap2": {"rms_diff": 0.0}},
+            transitions=1,
+            vt_count=1,
+        )
+        self.assertEqual(v736, "DEGRADED", why736)
+
+        # 4. Real interactive / login apps with footer Privacy Policy or "showing address" MUST NOT be downgraded
+        v_safe, why_safe = l4_ocr.evaluate_ocr_verdict_gate(
+            raw_verdict="PASS_L4_INTERACTIVE",
+            ocr_post="Veeka | Showing address book | Login via Facebook | By continuing you agree to Privacy Policy",
+            ocr_bg_fg="Veeka | Showing address book | Login via Facebook | By continuing you agree to Privacy Policy",
+            inter={"diff_scroll": 0.0, "tap1": {"rms_diff": 0.0}, "tap2": {"rms_diff": 69.89}},
+            transitions=1,
+            vt_count=4,
+        )
+        self.assertIsNone(v_safe, why_safe)
+
 
 if __name__ == "__main__":
     unittest.main()
