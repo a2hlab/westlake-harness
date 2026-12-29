@@ -1540,6 +1540,63 @@ def probe_device_gms_d2(
         "detail": f"enforced={enforce_triad} gsf_uid={gsf_uid} gms_uid={gms_uid} match={shared_uid_ok}",
     })
 
+    # 6. BMS vending-source patch presence (catches silent base_bundle_installer.vending-source drop)
+    _rc6, vend_out, _ = runner.shell(
+        "strings /system/lib64/libbms.z.so 2>/dev/null | grep -Fq 'APK install refused:' && echo PRESENT || echo MISSING",
+        timeout=20,
+    )
+    vending_patch_ok = "PRESENT" in vend_out
+    checks.append({
+        "name": "oh:gms_d2:bms-vending-source-patch",
+        "category": "gms_d2",
+        "status": "pass" if vending_patch_ok else ("fail" if enforce_triad else "skipped_d2_off"),
+        "passed": vending_patch_ok if enforce_triad else True,
+        "detail": f"enforced={enforce_triad} libbms_vending_source={vend_out.strip()}",
+    })
+
+    # 7. Live GMS Core survival + @nhp.d2.v2.<gms_uid> socket + zero 0x20000081 (8521226 DENIED) crash
+    # Prevents a silently dropped bundle_mgr_host_impl.gms-auth-read.cpp.patch from ever passing L1!
+    gms_alive_ok = True
+    gms_alive_detail = f"enforced={enforce_triad} skipped (gms_d2 off)"
+    if enforce_triad:
+        gms_uid_str = str(gms_uid) if gms_uid is not None else ""
+        sock_pat = f"@nhp.d2.v2.{gms_uid_str}" if gms_uid_str else "@nhp.d2.v2."
+        live_cmd = (
+            f"GMS_PID=$(pidof com.google.android.gms 2>/dev/null); "
+            f"SOCK=$(grep -Fo '{sock_pat}' /proc/net/unix 2>/dev/null | head -n 1); "
+            f"if [ -z \"$GMS_PID\" ] || [ -z \"$SOCK\" ]; then "
+            f"  hilog -r >/dev/null 2>&1 || true; "
+            f"  aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1 || true; "
+            f"  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do "
+            f"    sleep 1; "
+            f"    GMS_PID=$(pidof com.google.android.gms 2>/dev/null); "
+            f"    SOCK=$(grep -Fo '{sock_pat}' /proc/net/unix 2>/dev/null | head -n 1); "
+            f"    [ -n \"$GMS_PID\" ] && [ -n \"$SOCK\" ] && break; "
+            f"  done; "
+            f"fi; "
+            f"DENIED=$(hilog -x 2>/dev/null | grep -v 'HDC_LOG' | grep -E '[f] 536871041 error: 8521226|[A]uthenticated BMS package unavailable: DENIED' | tail -n 1); "
+            f"echo \"PID=$GMS_PID\"; echo \"SOCK=$SOCK\"; echo \"DENIED=$DENIED\""
+        )
+        _rc7, live_out, _ = runner.shell(live_cmd, timeout=45)
+        pid_m = re.search(r"^PID=(.*)$", live_out, re.M)
+        sock_m = re.search(r"^SOCK=(.*)$", live_out, re.M)
+        den_m = re.search(r"^DENIED=(.*)$", live_out, re.M)
+        gms_pid = (pid_m.group(1).strip() if pid_m else "")
+        gms_sock = (sock_m.group(1).strip() if sock_m else "")
+        gms_denied = (den_m.group(1).strip() if den_m else "")
+        gms_alive_ok = bool(gms_pid) and bool(gms_sock) and not bool(gms_denied)
+        gms_alive_detail = (
+            f"enforced=True pid={gms_pid or 'DEAD'} sock={gms_sock or 'ABSENT'} "
+            f"bms_auth_denied={'YES: ' + gms_denied[:120] if gms_denied else 'NONE'}"
+        )
+    checks.append({
+        "name": "oh:gms_d2:gms-d2-socket-alive",
+        "category": "gms_d2",
+        "status": "pass" if gms_alive_ok else "fail",
+        "passed": gms_alive_ok,
+        "detail": gms_alive_detail,
+    })
+
     passed = all(c["passed"] for c in checks)
     return {
         "generated_at": utc_now(),
