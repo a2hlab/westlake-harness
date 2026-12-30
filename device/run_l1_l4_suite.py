@@ -364,15 +364,18 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         "--label", args.label or args.serial,
         "--out", str(l4_dir),
     ]
-    if args.l4_preset:
-        cmd += ["--preset", args.l4_preset]
+    effective_preset = (
+        args.l4_preset if args.l4_preset is not None else ("" if args.l4_only else "hk_expanded16")
+    )
+    if effective_preset:
+        cmd += ["--preset", effective_preset]
     if args.l4_only:
         cmd += ["--only", args.l4_only]
     summary_path = l4_dir / "summary.json"
     rc, summary = run_with_summary(cmd, summary_path, "L4")
     return {
         "rc": rc,
-        "preset": args.l4_preset,
+        "preset": effective_preset,
         "counts": summary.get("counts", {}),
         "journeys": [
             {"journey": j["journey"], "package": j["package"], "verdict": j["verdict"], "why": j["why"]}
@@ -571,7 +574,7 @@ def main() -> int:
     ap.add_argument("--l3-set", default="op8t_hk_wave2_25")
     ap.add_argument("--l3-only", default="")
     ap.add_argument("--l3-limit", type=int, default=0)
-    ap.add_argument("--l4-preset", default="hk_expanded16")
+    ap.add_argument("--l4-preset", default=None)
     ap.add_argument("--l4-only", default="")
     ap.add_argument("--soak-cycles", type=int, default=3)
     ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when overall_passed is False")

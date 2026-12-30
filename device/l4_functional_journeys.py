@@ -1476,6 +1476,33 @@ def journey_calculator_compute(dev: FunctionalDevice, out_root: Path) -> dict[st
     ability = dev.resolve_main_ability(pkg) or "com.android.calculator2.Calculator"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
     time.sleep(2.5)
+    # Dismiss any first-run privacy-policy tooltip that occludes the upper-right result display
+    fg_pkg, fg_id = dev.foreground_info()
+    views0 = dev.dump_view_tree(fg_id or aid)
+    tip = dev.find_vt(views0, text_rx=r"privacy policy")
+    if tip:
+        dev.tap(*center_of(tip))
+        time.sleep(0.8)
+    else:
+        # Tap the tooltip banner region directly (or dismiss popup via Back if still shown)
+        dev.tap(int(dev.width * 0.60), int(dev.height * 0.165))
+        time.sleep(0.8)
+    shot_pre = jdir / "00_pre.jpeg"
+    dev.screenshot(shot_pre)
+    ocr_pre, _ = l4_ocr.extract_ocr_text(shot_pre)
+    if "privacy policy" in ocr_pre.lower():
+        dev.back()
+        time.sleep(0.8)
+        fg_now, _ = dev.foreground_info()
+        if fg_now != pkg:
+            dev.launch(pkg, ability)
+            time.sleep(2.0)
+    fg_pkg, fg_id = dev.foreground_info()
+    views0 = dev.dump_view_tree(fg_id or aid)
+    clr0 = dev.find_vt(views0, id_rx=r"clr") or dev.find_vt(views0, text_rx=r"^(AC|C|clear)$")
+    if clr0:
+        dev.tap(*center_of(clr0))
+        time.sleep(0.6)
     shot1 = jdir / "01_init.jpeg"
     dev.screenshot(shot1)
 
@@ -1506,7 +1533,10 @@ def journey_calculator_compute(dev: FunctionalDevice, out_root: Path) -> dict[st
     vt_texts = hk.extract_vt_texts(views2, 25)
     result_node = dev.find_vt(views2, id_rx=r"result_final|formula|result_preview")
     result_text = (result_node or {}).get("text", "")
-    exact_65 = "65" in result_text or any(t.strip() == "65" for t in vt_texts)
+    ocr_res, _ = l4_ocr.extract_ocr_text(shot2)
+    vt_65 = "65" in result_text or any(t.strip() == "65" for t in vt_texts)
+    ocr_65 = bool(re.search(r"\b65\b", ocr_res))
+    exact_65 = vt_65 and ocr_65
     compute_diff = region_rms_diff(shot1, shot2)
 
     # Tap AC/CLR to verify reset
@@ -1524,10 +1554,10 @@ def journey_calculator_compute(dev: FunctionalDevice, out_root: Path) -> dict[st
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
     elif exact_65 and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"7×8+9=65 verified in live ViewTree (result={result_text!r}, taps={len(tapped)}/6, diff={compute_diff}) same_pid=True"
+        why = f"7×8+9=65 verified in ViewTree + visible OCR (result={result_text!r}, taps={len(tapped)}/6, diff={compute_diff}) same_pid=True"
     else:
         verdict = "FAIL_FUNCTIONAL"
-        why = f"exact_65={exact_65} result={result_text!r} taps={tapped} fg={fg_after} ret={ok_ret}"
+        why = f"exact_65={exact_65} (vt={vt_65}, ocr={ocr_65}) result={result_text!r} taps={tapped} fg={fg_after} ret={ok_ret}"
 
     res = {
         "journey": name, "package": pkg, "vertical": "Utilities / Deterministic Compute",
@@ -1563,12 +1593,43 @@ def journey_deskclock_stopwatch(dev: FunctionalDevice, out_root: Path) -> dict[s
     if sw_tab:
         dev.tap(*center_of(sw_tab))
         time.sleep(1.5)
-    shot1 = jdir / "01_stopwatch_idle.jpeg"
-    dev.screenshot(shot1)
+    # Dismiss any first-run alarm/snooze tooltip ("Got it" / "Customize") covering the stopwatch digits
+    for _ in range(3):
+        fg_pkg, fg_id = dev.foreground_info()
+        views_tip = dev.dump_view_tree(fg_id or aid)
+        shot_tip = jdir / "00_tip.jpeg"
+        dev.screenshot(shot_tip)
+        got_it = dev.find_vt_or_ocr(
+            views_tip, shot_tip, r"^(got it|dismiss|ok)$",
+            min_y=int(dev.height * 0.12), max_y=int(dev.height * 0.40), prefer="bottom",
+        )
+        if got_it:
+            dev.tap(got_it[0], got_it[1])
+            time.sleep(0.8)
+        else:
+            break
 
     fg_pkg, fg_id = dev.foreground_info()
     views_sw = dev.dump_view_tree(fg_id or aid)
-    start_btn = dev.find_vt(views_sw, id_rx=r"fab") or dev.find_vt(views_sw, text_rx=r"^(start|play)$")
+    # If stopwatch is already running from a prior state, stop & reset it cleanly first
+    stop_first = dev.find_vt(views_sw, text_rx=r"^(stop|pause)$")
+    if stop_first:
+        dev.tap(*center_of(stop_first))
+        time.sleep(0.6)
+        views_sw = dev.dump_view_tree(fg_id or aid)
+    reset_first = dev.find_vt(views_sw, id_rx=r"left_button|reset") or dev.find_vt(views_sw, text_rx=r"^reset$")
+    if reset_first:
+        dev.tap(*center_of(reset_first))
+        time.sleep(0.6)
+        views_sw = dev.dump_view_tree(fg_id or aid)
+
+    shot1 = jdir / "01_stopwatch_idle.jpeg"
+    dev.screenshot(shot1)
+
+    start_btn = (
+        dev.find_vt(views_sw, text_rx=r"^(start|play|resume)$")
+        or dev.find_vt(views_sw, id_rx=r"fab|play_pause")
+    )
     started = False
     if start_btn:
         dev.tap(*center_of(start_btn))
@@ -1586,7 +1647,7 @@ def journey_deskclock_stopwatch(dev: FunctionalDevice, out_root: Path) -> dict[s
     vt_changed = vt_t1 != vt_t2
 
     # Pause & reset cleanly
-    pause_btn = dev.find_vt(views_t2, id_rx=r"fab") or dev.find_vt(views_t2, text_rx=r"^pause$")
+    pause_btn = dev.find_vt(views_t2, text_rx=r"^(stop|pause)$") or dev.find_vt(views_t2, id_rx=r"fab|play_pause")
     if pause_btn:
         dev.tap(*center_of(pause_btn))
         time.sleep(0.8)
@@ -1601,13 +1662,13 @@ def journey_deskclock_stopwatch(dev: FunctionalDevice, out_root: Path) -> dict[s
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
-    ok_tick = started and ((tick_diff or 0.0) >= 1.0 or vt_changed)
+    ok_tick = started and (tick_diff or 0.0) >= 1.5
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
     if faults or errs.get("FATAL_EXCEPTION"):
         verdict, why = "FAIL", f"crash/fatal faults={len(faults)}"
     elif ok_tick and fg_after == pkg and pid_after == pid and ok_ret:
         verdict = "PASS_FUNCTIONAL"
-        why = f"Stopwatch ticked live (tick_rms={tick_diff}, vt_changed={vt_changed}) same_pid=True"
+        why = f"Stopwatch ticked visibly on screen (tick_rms={tick_diff}, vt_changed={vt_changed}) same_pid=True"
     else:
         verdict = "FAIL_FUNCTIONAL"
         why = f"started={started} tick_rms={tick_diff} vt_changed={vt_changed} fg={fg_after} ret={ok_ret}"
@@ -3734,18 +3795,40 @@ def journey_facebook_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, An
 
     ability = dev.resolve_main_ability(pkg) or "com.facebook.katana.LoginActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    time.sleep(5.5)
-    dev.allow_oh_permission_dialogs(max_dialogs=2)
-
+    # Facebook cold-start SoLoader decompression + React/Litho welcome screen takes ~11-15s
+    views1: list[dict[str, Any]] = []
+    vt1: list[str] = []
     shot1 = jdir / "01_launch.jpeg"
-    dev.screenshot(shot1)
-    clip_info = oracles.detect_window_clip(shot1)
-    fg_pkg, fg_id = dev.foreground_info()
-    views1 = dev.dump_view_tree(fg_id or aid)
-    vt1 = hk.extract_vt_texts(views1, 20)
-    std1 = hk.image_stddev(shot1) or 0.0
+    std1 = 0.0
+    for _ in range(8):
+        time.sleep(2.2)
+        dev.allow_oh_permission_dialogs(max_dialogs=1)
+        dev.screenshot(shot1)
+        std1 = hk.image_stddev(shot1) or 0.0
+        fg_pkg, fg_id = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id or aid)
+        vt1 = hk.extract_vt_texts(views1, 20)
+        ocr1, _ = l4_ocr.extract_ocr_text(shot1)
+        blob1 = f"{' '.join(vt1)} {ocr1}".lower()
+        if std1 >= 18.0 and any(
+            k in blob1 for k in ("join facebook", "get started", "already have", "log in", "mobile number", "email")
+        ):
+            break
 
+    clip_info = oracles.detect_window_clip(shot1)
+    # Navigate from "Join Facebook" onboarding to the login form when shown
+    have_prof = dev.find_vt_or_ocr(
+        views1, shot1, r"(i already have a profile|already have an account|log in to another|log in)",
+        min_y=int(dev.height * 0.45), prefer="bottom",
+    )
     inp = dev.find_vt(views1, cls_rx=r"EditText") or dev.find_vt(views1, text_rx=r"(mobile number|email)")
+    if not inp and have_prof:
+        dev.tap(have_prof[0], have_prof[1])
+        time.sleep(3.5)
+        fg_pkg, fg_id = dev.foreground_info()
+        views1 = dev.dump_view_tree(fg_id or aid)
+        inp = dev.find_vt(views1, cls_rx=r"EditText") or dev.find_vt(views1, text_rx=r"(mobile number|email)")
+
     if inp:
         dev.tap(*center_of(inp))
         time.sleep(1.5)
@@ -3757,19 +3840,23 @@ def journey_facebook_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, An
 
     fg_after, fg_id_after = dev.foreground_info()
     vt2 = hk.extract_vt_texts(dev.dump_view_tree(fg_id_after or aid), 20)
+    ocr2, _ = l4_ocr.extract_ocr_text(shot2)
     pid_after = dev.pid_of(pkg)
+    live_pids_after = dev.pids_of(pkg) if hasattr(dev, "pids_of") else ({pid_after} if pid_after else set())
+    same_pid_after = bool(pid is not None and (pid_after == pid or pid in live_pids_after))
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_after_return.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     ok_ret = ret["in_front"] and ret["same_pid"] and ret["non_blank"]
-    typed_seen = any("westlake" in t.lower() for t in vt2)
-    func_ok = std1 >= 12.0 and ((act_diff or 0.0) >= 4.0 or typed_seen)
+    typed_seen = "westlake" in f"{' '.join(vt2)} {ocr2}".lower()
+    vis_anom = oracles.detect_visual_anomaly(shot2)
+    func_ok = std1 >= 15.0 and not vis_anom.get("anomalous") and ((act_diff or 0.0) >= 6.0 or typed_seen)
     verdict, why = oracles.evaluate_journey_verdict(
-        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid),
+        pkg=pkg, fg_after=fg_after, same_pid=same_pid_after,
         faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
-        bg_fg_ok=ok_ret, vt_texts=vt2, clip_info=clip_info,
+        bg_fg_ok=ok_ret, vt_texts=vt2, clip_info=clip_info, visual_anomaly=vis_anom,
         functional_ok=func_ok,
-        functional_detail=f"Facebook full-screen UI + HW-key input (std={std1:.1f}, diff={act_diff}, typed={typed_seen}) same_pid=True",
+        functional_detail=f"Facebook full-screen UI + login navigation/HW-key input (std={std1:.1f}, diff={act_diff}, typed={typed_seen}) same_pid=True",
     )
 
     res = {
@@ -3778,7 +3865,7 @@ def journey_facebook_meta(dev: FunctionalDevice, out_root: Path) -> dict[str, An
         "steps": {
             "launch_s": launch_s, "pid": pid, "std1": std1, "clip_info": clip_info,
             "act_diff": act_diff, "typed_seen": typed_seen, "vt1": vt1[:10], "vt2": vt2[:10],
-            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+            "fg_after": fg_after, "same_pid_after": same_pid_after, "bg_fg_return": ret,
         },
         "hilog_errors": errs, "faults": faults, "hero_shot": str(shot2 if shot2.exists() else shot1),
     }
@@ -4062,8 +4149,8 @@ def journey_zoom_workplace_deep(dev: FunctionalDevice, out_root: Path) -> dict[s
     views1 = dev.dump_view_tree(fg_id1 or aid)
     vt1 = hk.extract_vt_texts(views1, 20)
 
-    # Tap "Join a meeting" to verify meeting ID entry flow & live IME
-    join_btn = dev.find_vt(views1, text_rx=r"join a meeting")
+    # Tap "Join a meeting" (bilingual EN/ZH) to verify meeting ID entry flow & live IME
+    join_btn = dev.find_vt(views1, text_rx=r"(join a meeting|加入会议|加入會議)")
     if join_btn:
         dev.tap(*center_of(join_btn))
     else:
@@ -4073,11 +4160,14 @@ def journey_zoom_workplace_deep(dev: FunctionalDevice, out_root: Path) -> dict[s
 
     fg2, fg_id2 = dev.foreground_info()
     views2 = dev.dump_view_tree(fg_id2 or aid)
-    id_field = dev.find_vt(views2, text_rx=r"meeting id|personal link")
+    id_field = (
+        dev.find_vt(views2, text_rx=r"(meeting id|personal link|会议号|會議號|个人链接)")
+        or dev.find_vt(views2, cls_rx=r"EditText", min_y=int(dev.height * 0.14), max_y=int(dev.height * 0.35))
+    )
     if id_field:
         dev.tap(*center_of(id_field))
         time.sleep(1.0)
-        dev.input_text("1234567890")
+        dev.input_hw_keys("1234567890", press_enter=False)
         time.sleep(1.2)
 
     shot2 = jdir / "02_join_meeting.jpeg"
@@ -4090,8 +4180,13 @@ def journey_zoom_workplace_deep(dev: FunctionalDevice, out_root: Path) -> dict[s
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
+    vt2_joined = " ".join(vt2).lower()
     has_meeting_ui = any(
-        k in " ".join(vt2).lower() for k in ("meeting id", "join", "123", "audio", "video", "sign")
+        k in vt2_joined
+        for k in (
+            "meeting id", "join", "123", "audio", "video", "sign",
+            "会议号", "會議號", "加入会议", "加入會議", "加会选项", "音频", "摄像头",
+        )
     )
     verdict, why = oracles.evaluate_journey_verdict(
         pkg=pkg,
@@ -4348,7 +4443,7 @@ def _dismiss_generic_onboarding(
                 shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
                 dev.screenshot(shot)
                 continue
-        # Overlay priority 2c: Coachmark spotlight tours (e.g. MTR Mobile "1/4".."4/4" with [Next]/[Done])
+        # Overlay priority 2c: Coachmark spotlight tours (e.g. MTR Mobile "1/4".."4/4" with [Next]/[Done]/[Explore yourself now])
         # also sit above the underlying Home ViewTree (whose hidden 'close' node hijacks find_vt_or_ocr).
         if re.search(r"(\b[1-5]/[2-5]\b|tap here to explore|explore yourself now)", ocr_step, re.I):
             coach_hit = dev.find_vt_or_ocr([], shot, r"^(next|done|got it|start|finish|ok|explore yourself now)$", min_y=int(dev.height * 0.20), prefer="bottom")
@@ -4361,6 +4456,26 @@ def _dismiss_generic_onboarding(
                 shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
                 dev.screenshot(shot)
                 continue
+        # Overlay priority 2d: Optional dismissible login splash (e.g. WEBTOON "Your Next Favorite Comic Awaits" with top-right X)
+        if re.search(r"your next favorite comic awaits", ocr_step, re.I):
+            dev.tap(int(dev.width * 0.92), int(dev.height * 0.085))
+            dismissed.append("tap:webtoon_close_x")
+            time.sleep(2.5)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+            dev.screenshot(shot)
+            continue
+        # Overlay priority 2e: Dismissible Guardian/news registration interstitial ("You now need to sign in" with top-left X)
+        if re.search(r"(you now need to sign in|create an account to continue)", ocr_step, re.I):
+            dev.tap(int(dev.width * 0.068), int(dev.height * 0.08))
+            dismissed.append("tap:reg_close_x")
+            time.sleep(2.2)
+            fg_pkg, fg_id = dev.foreground_info()
+            views = dev.dump_view_tree(fg_id or aid)
+            shot = jdir / f"01b_onboard_{step_i + 1}.jpeg"
+            dev.screenshot(shot)
+            continue
         # Overlay priority 3: Dismiss free-trial upsell dialogs cleanly via Back
         if re.search(r"(unlock exclusive features|7 day free trial)", ocr_step, re.I):
             dev.back()
@@ -4482,7 +4597,12 @@ def _run_hk_browse_open_scroll_journey(
         )
     )
     login_wall = bool(
-        re.search(r"(continue with google|sign in with google|log in with facebook)", after_low, re.I)
+        re.search(
+            r"(continue with google|sign in with google|log in with facebook|"
+            r"you now need to sign in|create an account to continue|sign in.*register for free)",
+            after_low,
+            re.I | re.S,
+        )
         or (
             "google" in after_low
             and "facebook" in after_low
@@ -4541,12 +4661,12 @@ def journey_mtr_hk_transit(dev: FunctionalDevice, out_root: Path) -> dict[str, A
         pkg="com.mtr.mtrmobile",
         vertical="HK Transit / Real-Time Rail",
         default_ability="com.mtr.mtrmobile.SplashActivity",
-        extra_dismiss_rx=r"^(next|start|get started|understand|continue without login|skip login|enter|done|進入|进入|明白|下一步|開始|完成)$",
+        extra_dismiss_rx=r"^(next|start|get started|understand|continue without login|skip login|enter|done|explore yourself now|進入|进入|明白|下一步|開始|完成)$",
         nav_rx=r"(next train|trip planner|traffic news|下班車|行程指南|車務狀況)",
         detail_tap_frac=(0.50, 0.45),
         domain_keywords=("mtr", "train", "station", "line", "trip", "exit", "港鐵", "列車", "車站", "路綫", "行程"),
-        settle_s=6.0,
-        max_onboard_steps=6,
+        settle_s=10.0,
+        max_onboard_steps=8,
     )
 
 
@@ -4810,6 +4930,203 @@ def journey_joox_hk_music(dev: FunctionalDevice, out_root: Path) -> dict[str, An
     )
 
 
+def journey_tvb_inews_hk(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="tvb_inews_hk_e2e",
+        pkg="com.tvb.iNews",
+        vertical="HK Broadcast News / Video",
+        default_ability="com.tvb.iNews.SplashActivity",
+        extra_dismiss_rx=r"^(同意|接受|進入|跳过|跳過|取消|稍後再說|關閉|关闭|ok|agree|accept|skip|close|continue)$",
+        detail_tap_frac=(0.50, 0.44),
+        domain_keywords=("新聞", "港聞", "兩岸", "國際", "財經", "體育", "直播", "tvb", "news", "香港"),
+        settle_s=6.5,
+        max_onboard_steps=6,
+    )
+
+
+def journey_imdb_movies(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="imdb_movies_e2e",
+        pkg="com.imdb.mobile",
+        vertical="Entertainment / Movies & Ratings",
+        default_ability="com.imdb.mobile.HomeActivity",
+        extra_dismiss_rx=r"^(not now|skip|continue|accept|ok|no thanks|maybe later|dismiss)$",
+        detail_tap_frac=(0.32, 0.48),
+        domain_keywords=("imdb", "movie", "trailer", "watchlist", "featured", "top", "rating", "series", "show", "cast"),
+        settle_s=6.5,
+        max_onboard_steps=6,
+    )
+
+
+def journey_uniqlo_hk_retail(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="uniqlo_hk_retail_e2e",
+        pkg="com.uniqlo.hk.catalogue",
+        vertical="HK Flagship Retail / E-Commerce",
+        default_ability="com.uniqlo.hk.catalogue.MainActivity",
+        extra_dismiss_rx=r"^(agree|accept|ok|skip|close|next|start|continue|同意|確定|跳过|跳過|開始|進入|不用了)$",
+        detail_tap_frac=(0.35, 0.48),
+        domain_keywords=("uniqlo", "hk$", "women", "men", "kids", "cart", "shop", "新品", "女裝", "男裝", "購物", "香港"),
+        settle_s=7.0,
+        max_onboard_steps=6,
+    )
+
+
+def journey_webtoon_comics(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="webtoon_comics_e2e",
+        pkg="com.naver.linewebtoon",
+        vertical="Digital Comics / Media Reader",
+        default_ability="com.naver.linewebtoon.splash.SplashActivity",
+        extra_dismiss_rx=r"^(skip|agree|accept|ok|next|continue|start|close|not now|maybe later|agree and continue|done)$",
+        detail_tap_frac=(0.32, 0.48),
+        domain_keywords=("webtoon", "episode", "originals", "canvas", "daily", "genres", "drama", "fantasy", "action", "romance"),
+        settle_s=9.5,
+        max_onboard_steps=9,
+    )
+
+
+def journey_guardian_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="guardian_news_e2e",
+        pkg="com.guardian",
+        vertical="International News / Journalism",
+        default_ability="com.guardian.feature.stream.NewHomeActivity",
+        extra_dismiss_rx=r"^(continue|accept|yes, i'm happy|i'm happy|skip|not now|no thanks|ok|agree|allow|next|get started|dismiss|close)$",
+        detail_tap_frac=(0.50, 0.45),
+        domain_keywords=("guardian", "news", "world", "sport", "opinion", "culture", "lifestyle", "headlines", "uk", "us"),
+        settle_s=7.0,
+        max_onboard_steps=6,
+    )
+
+
+def journey_windy_weather_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "windy_weather_gl_e2e"
+    pkg = "com.windyty.android"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.windyty.android.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(8.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(set units|save|allow while using the app|allow this time only|ok|accept|agree|skip|close|continue|got it|not now|later|allow|dismiss|done|next)$",
+        max_steps=8,
+    )
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+    time.sleep(2.0)
+
+    shot_map = jdir / "02_map.jpeg"
+    dev.screenshot(shot_map)
+    ocr_map, _ = l4_ocr.extract_ocr_text(shot_map)
+    # Dismiss any "What's new / Winter Update" release-notes sheet via top-right X
+    if re.search(r"(winter update|upgrade to windy premium|watch on youtube)", ocr_map, re.I):
+        dev.tap(int(dev.width * 0.96), int(dev.height * 0.075))
+        time.sleep(2.0)
+        dev.screenshot(shot_map)
+        ocr_map, _ = l4_ocr.extract_ocr_text(shot_map)
+    fg_m, fg_idm = dev.foreground_info()
+    views_m = dev.dump_view_tree(fg_idm or aid)
+    vt_map = hk.extract_vt_texts(views_m, 25)
+
+    # Pan the live WebGL/GL wind map horizontally & vertically
+    dev.swipe(int(dev.width * 0.78), int(dev.height * 0.45), int(dev.width * 0.22), int(dev.height * 0.55), ms=450)
+    time.sleep(2.5)
+    shot_panned = jdir / "03_panned.jpeg"
+    dev.screenshot(shot_panned)
+    pan_diff = region_rms_diff(shot_map, shot_panned) or 0.0
+
+    # Tap the red layers menu FAB (0.92, 0.84) to open live weather layer picker (Wind/Rain/Temp/Clouds/Waves)
+    dev.tap(int(dev.width * 0.92), int(dev.height * 0.84))
+    time.sleep(2.5)
+    shot_detail = jdir / "04_detail.jpeg"
+    dev.screenshot(shot_detail)
+    detail_diff = region_rms_diff(shot_panned, shot_detail) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_detail)
+    vis_anom = oracles.detect_visual_anomaly(shot_detail)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_map)} {' '.join(vt_after)} {ocr_map} {ocr_after}".lower()
+    domain_hit = any(k in combined for k in ("wind", "rain", "temp", "radar", "clouds", "waves", "kt", "°", "windy", "forecast", "ecmwf", "seattle", "vancouver", "hong kong"))
+    still_modal = bool(re.search(r"(allow windy to access|set up your units)", combined, re.I))
+    interacted = (pan_diff >= 6.0 or detail_diff >= 6.0) and not still_modal
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg,
+        fg_after=fg_after,
+        same_pid=(pid_after == pid and pid is not None),
+        faults=faults,
+        fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_map,
+        visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
+        functional_detail=(
+            f"Windy live animated WebGL wind map verified (pan={pan_diff:.1f}, detail={detail_diff:.1f}, "
+            f"domain={domain_hit}, std={vis_anom['content_stddev']}, same_pid=True)"
+        ),
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Weather / Live WebGL Wind Radar",
+        "verdict": verdict, "why": why,
+        "steps": {
+            "launch_s": launch_s, "pid": pid, "dismissed": dismissed,
+            "pan_diff": pan_diff, "detail_diff": detail_diff, "domain_hit": domain_hit,
+            "still_modal": still_modal, "visual_anomaly": vis_anom,
+            "vt_map": vt_map[:10], "vt_after": vt_after[:10],
+            "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret,
+        },
+        "hilog_errors": errs, "faults": faults,
+        "hero_shot": str(shot_detail if detail_diff >= 5.0 else shot_panned),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_wetteronline_weather(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="wetteronline_weather_e2e",
+        pkg="de.wetteronline.wetterapp",
+        vertical="Weather / Live Forecast & Radar",
+        default_ability="de.wetteronline.wetterapp.MainActivity",
+        extra_dismiss_rx=r"^(maybe later|agree|accept|accept all|ok|continue|skip|not now|close|got it|next|done|allow)$",
+        detail_tap_frac=(0.50, 0.48),
+        domain_keywords=("weather", "radar", "forecast", "rain", "wind", "today", "tomorrow", "°", "km/h", "mph", "wetter"),
+        settle_s=7.5,
+        max_onboard_steps=7,
+    )
+
+
+def journey_ebay_shopping(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="ebay_shopping_e2e",
+        pkg="com.ebay.mobile",
+        vertical="Global E-Commerce / Marketplace",
+        default_ability="com.ebay.mobile.activities.MainActivity",
+        extra_dismiss_rx=r"^(skip|not now|no thanks|continue|accept|ok|close|maybe later|continue as guest)$",
+        detail_tap_frac=(0.32, 0.48),
+        domain_keywords=("ebay", "search", "deals", "categories", "watching", "selling", "shop", "price", "shipping", "buy"),
+        settle_s=6.5,
+        max_onboard_steps=6,
+    )
+
+
 JOURNEYS = {
     "vlc_media_playback_e2e": journey_vlc_media_playback,
     "wikipedia_search_read_e2e": journey_wikipedia_search_read,
@@ -4854,6 +5171,14 @@ JOURNEYS = {
     "bilibili_video_e2e": journey_bilibili_video,
     "chess_com_e2e": journey_chess_com,
     "joox_hk_music_e2e": journey_joox_hk_music,
+    "tvb_inews_hk_e2e": journey_tvb_inews_hk,
+    "imdb_movies_e2e": journey_imdb_movies,
+    "uniqlo_hk_retail_e2e": journey_uniqlo_hk_retail,
+    "webtoon_comics_e2e": journey_webtoon_comics,
+    "ebay_shopping_e2e": journey_ebay_shopping,
+    "guardian_news_e2e": journey_guardian_news,
+    "windy_weather_gl_e2e": journey_windy_weather_gl,
+    "wetteronline_weather_e2e": journey_wetteronline_weather,
 }
 
 JOURNEY_PACKAGES: dict[str, str] = {
@@ -4900,6 +5225,14 @@ JOURNEY_PACKAGES: dict[str, str] = {
     "bilibili_video_e2e": "com.bilibili.app.in",
     "chess_com_e2e": "com.chess",
     "joox_hk_music_e2e": "com.tencent.ibg.joox",
+    "tvb_inews_hk_e2e": "com.tvb.iNews",
+    "imdb_movies_e2e": "com.imdb.mobile",
+    "uniqlo_hk_retail_e2e": "com.uniqlo.hk.catalogue",
+    "webtoon_comics_e2e": "com.naver.linewebtoon",
+    "ebay_shopping_e2e": "com.ebay.mobile",
+    "guardian_news_e2e": "com.guardian",
+    "windy_weather_gl_e2e": "com.windyty.android",
+    "wetteronline_weather_e2e": "de.wetteronline.wetterapp",
 }
 
 PRESETS = {
@@ -4939,6 +5272,13 @@ PRESETS = {
     "gms_d2": [
         "google_play_store_e2e", "youtube_e2e", "google_maps_gl_e2e",
         "vlc_media_playback_e2e", "todo_local_db_e2e", "klook_hk_travel_e2e", "trip_hk_travel_e2e",
+    ],
+    "r5t_expansion": [
+        "mtr_hk_transit_e2e", "calculator_compute_e2e", "deskclock_stopwatch_e2e",
+        "lichess_live_chess_e2e", "guardian_news_e2e", "windy_weather_gl_e2e",
+        "wetteronline_weather_e2e", "webtoon_comics_e2e", "tvb_inews_hk_e2e",
+        "imdb_movies_e2e", "uniqlo_hk_retail_e2e", "ebay_shopping_e2e",
+        "facebook_meta_e2e", "zoom_workplace_deep_e2e",
     ],
 }
 
