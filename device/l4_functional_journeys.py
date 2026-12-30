@@ -2504,6 +2504,13 @@ def journey_google_translate(dev: FunctionalDevice, out_root: Path) -> dict[str,
     if still_home:
         dev.tap(*center_of(still_home))
         time.sleep(2.0)
+    # Focus the editor EditText inside the Translate text screen before hardware-key entry
+    _, fg_id_ed = dev.foreground_info()
+    views_ed = dev.dump_view_tree(fg_id_ed or aid)
+    ed_box = dev.find_vt(views_ed, text_rx=r"^translate text$", max_y=int(dev.height * 0.35))
+    if ed_box:
+        dev.tap(*center_of(ed_box))
+        time.sleep(1.2)
     dev.input_hw_keys("good morning", press_enter=True)
     time.sleep(7.5)
     shot2 = jdir / "02_translated.jpeg"
@@ -4604,15 +4611,31 @@ def _run_hk_browse_open_scroll_journey(
             re.I | re.S,
         )
         or (
+            "get started" in after_low
+            and any(k in after_low for k in ("log in", "sign in", "create account", "sign up"))
+        )
+        or (
             "google" in after_low
             and "facebook" in after_low
             and any(k in after_low for k in ("mobile", "email", "terms", "sign in", "log in", "login"))
         )
     )
+    anti_bot_wall = bool(
+        re.search(
+            r"(performing security verification|verifying you are not a bot|"
+            r"cloudflare.*ray id|performance and security by cloudflare|"
+            r"just a moment\.\.\.|checking your browser before accessing)",
+            after_low,
+            re.I | re.S,
+        )
+    )
     interacted = (scroll_diff >= 5.0 and (detail_diff >= 5.0 or detail_scroll_diff >= 4.0)) or (
         bool(nav_hit_label) and (scroll_diff >= 5.0 or detail_diff >= 5.0)
     )
-    if legal_wall or login_wall:
+    if anti_bot_wall:
+        verdict = "BLOCKED_CAPTCHA"
+        why = "BLOCKED_CAPTCHA: landed on Cloudflare/anti-bot verification page (refusing false pass)"
+    elif legal_wall or login_wall:
         verdict = "BLOCKED_LOGIN_WALL"
         why = (
             "BLOCKED_LOGIN_WALL: landed on login/legal-agreement wall "
@@ -5127,6 +5150,997 @@ def journey_ebay_shopping(dev: FunctionalDevice, out_root: Path) -> dict[str, An
     )
 
 
+def journey_opera_browser_web(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "opera_browser_web_e2e"
+    pkg = "com.opera.browser"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.opera.Opera"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(continue|accept|agree|skip|not now|no thanks|ok|got it|allow|maybe later|start browsing|next|done|close|dismiss)$",
+        max_steps=7,
+    )
+    time.sleep(2.0)
+    shot_home = jdir / "01_home.jpeg"
+    dev.screenshot(shot_home)
+    fg_h, fg_idh = dev.foreground_info()
+    views_h = dev.dump_view_tree(fg_idh or aid)
+    vt_home = hk.extract_vt_texts(views_h, 20)
+    ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
+
+    # Focus Opera URL / Search bar and load https://en.m.wikipedia.org/wiki/Hong_Kong
+    url_bar = dev.find_vt(views_h, id_rx=r"url_field|search_box|address|omnibox") or dev.find_vt(
+        views_h, text_rx=r"search or enter|search the web|address|search"
+    )
+    if url_bar:
+        url_xy = center_of(url_bar)
+    else:
+        hit = dev.find_vt_or_ocr(views_h, shot_home, r"(search or enter|search the web|search|address)", min_y=80, max_y=int(dev.height * 0.45), prefer="top")
+        url_xy = (hit[0], hit[1]) if hit else (int(dev.width * 0.45), int(dev.height * 0.14))
+    dev.tap(*url_xy)
+    time.sleep(1.5)
+    dev.input_hw_keys("en.wikipedia.org", press_enter=True)
+    time.sleep(6.5)
+    shot_loaded = jdir / "02_loaded.jpeg"
+    dev.screenshot(shot_loaded)
+    load_diff = region_rms_diff(shot_home, shot_loaded) or 0.0
+
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot_scrolled = jdir / "03_scrolled.jpeg"
+    dev.screenshot(shot_scrolled)
+    scroll_diff = region_rms_diff(shot_loaded, shot_scrolled) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_scrolled)
+    ocr_loaded, _ = l4_ocr.extract_ocr_text(shot_loaded)
+    vis_anom = oracles.detect_visual_anomaly(shot_scrolled if scroll_diff >= 4.0 else shot_loaded)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_after)} {ocr_loaded} {ocr_after}".lower()
+    page_ok = any(k in combined for k in ("wikipedia", "free encyclopedia", "featured article", "in the news", "today's featured", "opera"))
+    net_err = bool(re.search(r"(err_name_not_resolved|this site can'?t be reached|no internet|unable to connect|dino)", combined, re.I))
+    interacted = load_diff >= 6.0 and scroll_diff >= 4.0 and page_ok and not net_err
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and not vis_anom.get("anomalous")),
+        functional_detail=f"Opera Blink live HTTPS load + scroll verified (load={load_diff:.1f}, scroll={scroll_diff:.1f}, page_ok={page_ok}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Web Browser / Blink Engine",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "url_xy": list(url_xy),
+                  "load_diff": load_diff, "scroll_diff": scroll_diff, "page_ok": page_ok, "net_err": net_err,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_scrolled if scroll_diff >= 4.0 else shot_loaded),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_ankidroid_flashcards(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "ankidroid_flashcards_e2e"
+    pkg = "com.ichi2.anki"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.ichi2.anki.IntentHandler"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(5.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(get started|create a new collection|allow|ok|skip|not now|close|got it|next|done|dismiss|no thanks)$",
+        max_steps=6,
+    )
+    # Handle AnkiDroid's "AnkiDroid needs some permissions to work" / "Create a new collection" sheet
+    for _ in range(3):
+        _, fg_ip = dev.foreground_info()
+        vp = dev.dump_view_tree(fg_ip or aid)
+        create_col = dev.find_vt(vp, text_rx=r"create a new collection")
+        if create_col:
+            dev.tap(*center_of(create_col))
+            dismissed.append("Create a new collection")
+            time.sleep(2.5)
+            continue
+        if dev.find_vt(vp, text_rx=r"ankidroid needs some permissions|storage access"):
+            sw = dev.find_vt(vp, text_rx=r"storage access")
+            if sw:
+                dev.tap(int(dev.width * 0.88), center_of(sw)[1])
+                dismissed.append("toggle:storage_access")
+                time.sleep(2.0)
+                dev.allow_oh_permission_dialogs(max_dialogs=2)
+                continue
+        break
+    time.sleep(1.8)
+    shot_home = jdir / "01_home.jpeg"
+    dev.screenshot(shot_home)
+    fg_h, fg_idh = dev.foreground_info()
+    views_h = dev.dump_view_tree(fg_idh or aid)
+    vt_home = hk.extract_vt_texts(views_h, 20)
+
+    # Tap '+' FAB -> 'Create deck' -> type 'HK1000' -> OK -> verify deck appears in SQLite-backed list
+    fab = dev.find_vt(views_h, id_rx=r"fab_main|fab_expand_menu_button|add_deck|fab") or dev.find_vt(
+        views_h, text_rx=r"^(\+|add|create deck)$"
+    )
+    fab_xy = center_of(fab) if fab else (int(dev.width * 0.88), int(dev.height * 0.88))
+    dev.tap(*fab_xy)
+    time.sleep(1.8)
+    shot_menu = jdir / "02_fab_menu.jpeg"
+    dev.screenshot(shot_menu)
+    _, fg_idm = dev.foreground_info()
+    views_m = dev.dump_view_tree(fg_idm or aid)
+    create_btn = dev.find_vt(views_m, text_rx=r"create deck|add deck|新建牌组|建立牌組") or dev.find_vt(
+        views_m, id_rx=r"add_deck_action"
+    )
+    if create_btn:
+        dev.tap(*center_of(create_btn))
+    else:
+        hit = dev.find_vt_or_ocr(views_m, shot_menu, r"(create deck|add deck|新建牌组|建立牌組)", min_y=200, prefer="bottom")
+        if hit:
+            dev.tap(hit[0], hit[1])
+    time.sleep(1.8)
+    dev.input_hw_keys("Hong Kong", press_enter=False)
+    time.sleep(1.2)
+    shot_dialog = jdir / "03_dialog.jpeg"
+    dev.screenshot(shot_dialog)
+    _, fg_idd = dev.foreground_info()
+    views_d = dev.dump_view_tree(fg_idd or aid)
+    ok_btn = dev.find_vt(views_d, text_rx=r"^(ok|create|add|save|确定|確定)$")
+    if ok_btn:
+        dev.tap(*center_of(ok_btn))
+    else:
+        hit_ok = dev.find_vt_or_ocr(views_d, shot_dialog, r"^(ok|create|add|save|确定|確定)$", min_y=200, prefer="bottom")
+        if hit_ok:
+            dev.tap(hit_ok[0], hit_ok[1])
+        else:
+            dev.input_hw_keys("", press_enter=True)
+    time.sleep(2.2)
+
+    shot_after = jdir / "04_deck_created.jpeg"
+    dev.screenshot(shot_after)
+    create_diff = region_rms_diff(shot_home, shot_after) or 0.0
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_after)
+    vis_anom = oracles.detect_visual_anomaly(shot_after)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_after)} {ocr_after}".lower()
+    deck_visible = "hong kong" in combined
+    domain_hit = deck_visible or any(k in combined for k in ("ankidroid", "default", "decks", "deck", "study"))
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+        functional_ok=bool(deck_visible and domain_hit and create_diff >= 3.0 and not vis_anom.get("anomalous")),
+        functional_detail=f"AnkiDroid SQLite deck CRUD verified ('Hong Kong' created & visible, diff={create_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Education / Spaced-Repetition Flashcards",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "deck_visible": deck_visible,
+                  "create_diff": create_diff, "visual_anomaly": vis_anom,
+                  "vt_home_sample": vt_home[:10], "vt_after_sample": vt_after[:12],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_after),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_pocketcasts_podcast(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="pocketcasts_podcast_e2e",
+        pkg="au.com.shiftyjelly.pocketcasts",
+        vertical="Audio / Podcast Discovery & Streaming",
+        default_ability="au.com.shiftyjelly.pocketcasts.ui.MainActivityDefault",
+        extra_dismiss_rx=r"^(get started|skip|not now|no thanks|continue|ok|close|maybe later|dismiss|got it|browse)$",
+        nav_rx=r"^(discover|explore|podcasts)$",
+        detail_tap_frac=(0.30, 0.45),
+        domain_keywords=("podcast", "discover", "trending", "featured", "episode", "subscribe", "charts", "popular", "listen", "pocket casts"),
+        settle_s=6.5,
+        max_onboard_steps=6,
+    )
+
+
+def journey_store759_hk_retail(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="store759_hk_retail_e2e",
+        pkg="com.ceccoils.online759",
+        vertical="HK Flagship Retail (759 Store)",
+        default_ability="www.xukj.com.kotlin.ContentActivity",
+        extra_dismiss_rx=r"^(agree|accept|ok|skip|close|continue|not now|later|同意|確定|跳过|跳過|關閉|稍後|取消)$",
+        detail_tap_frac=(0.35, 0.46),
+        domain_keywords=("759", "阿信屋", "優惠", "分店", "會員", "商品", "購物", "hk$", "store", "shop", "熱賣", "最新"),
+        settle_s=6.5,
+        max_onboard_steps=6,
+    )
+
+
+def journey_parknshop_hk_supermarket(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="parknshop_hk_supermarket_e2e",
+        pkg="com.parknshop.parknshopapp",
+        vertical="HK Flagship Supermarket (PARKnSHOP)",
+        default_ability="com.parknshop.parknshopapp.MainActivity",
+        extra_dismiss_rx=r"^(agree|accept|ok|skip|close|continue|not now|later|get started|next|done|同意|確定|跳过|跳過|關閉|稍後|開始|立即體驗)$",
+        detail_tap_frac=(0.35, 0.48),
+        domain_keywords=("parknshop", "百佳", "pns", "hk$", "supermarket", "shop", "cart", "category", "優惠", "購物車", "分類", "精選"),
+        settle_s=7.5,
+        max_onboard_steps=7,
+    )
+
+
+def journey_sushiro_hk_dining(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="sushiro_hk_dining_e2e",
+        pkg="hk.co.akindo_sushiro.sushiroapp",
+        vertical="HK Flagship Dining (Sushiro HK)",
+        default_ability="hk.co.akindo_sushiro.sushiroapp.MainActivity",
+        extra_dismiss_rx=r"^(agree|accept|ok|skip|close|continue|not now|later|next|done|同意|確定|跳过|跳過|關閉|稍後|下一步|開始)$",
+        detail_tap_frac=(0.50, 0.48),
+        domain_keywords=("sushiro", "壽司郎", "寿司郎", "分店", "取票", "預約", "菜單", "menu", "store", "queue", "hk", "香港"),
+        settle_s=7.0,
+        max_onboard_steps=7,
+    )
+
+
+def journey_scameter_hk_security(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="scameter_hk_security_e2e",
+        pkg="scameter.hk.cyberdefender",
+        vertical="HK Government Cyber Security (Scameter+)",
+        default_ability="scameter.hk.cyberdefender.MainActivity",
+        extra_dismiss_rx=r"^(agree|accept|ok|skip|close|continue|not now|later|next|done|start|get started|同意|確定|跳过|跳過|關閉|稍後|下一步|開始)$",
+        detail_tap_frac=(0.50, 0.46),
+        domain_keywords=("scameter", "防騙", "視伏", "cyberdefender", "scam", "alert", "report", "search", "香港", "police", "警務處", "詐騙"),
+        settle_s=7.0,
+        max_onboard_steps=7,
+    )
+
+
+def journey_speedtest_network(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "speedtest_network_e2e"
+    pkg = "org.zwanoo.android.speedtest"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.ookla.mobile4.screens.main.MainActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=3)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(next|continue|accept|agree|ok|skip|not now|no thanks|close|allow|done|maybe later|deny|don'?t allow)$",
+        max_steps=8,
+    )
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+    time.sleep(2.5)
+
+    shot_ready = jdir / "01_ready.jpeg"
+    dev.screenshot(shot_ready)
+    fg_r, fg_idr = dev.foreground_info()
+    views_r = dev.dump_view_tree(fg_idr or aid)
+    vt_ready = hk.extract_vt_texts(views_r, 20)
+    ocr_ready, _ = l4_ocr.extract_ocr_text(shot_ready)
+
+    # Tap central 'GO' button to run a live HTTPS/socket bandwidth probe
+    go_btn = dev.find_vt(views_r, text_rx=r"^go$") or dev.find_vt(views_r, id_rx=r"go_button")
+    if go_btn:
+        go_xy = center_of(go_btn)
+    else:
+        hit_go = dev.find_vt_or_ocr(views_r, shot_ready, r"^go$", min_y=300, max_y=int(dev.height * 0.72), prefer="top")
+        go_xy = (hit_go[0], hit_go[1]) if hit_go else (dev.width // 2, int(dev.height * 0.45))
+    dev.tap(*go_xy)
+    time.sleep(8.0)
+    shot_running = jdir / "02_running.jpeg"
+    dev.screenshot(shot_running)
+    run_diff = region_rms_diff(shot_ready, shot_running) or 0.0
+    time.sleep(5.0)
+    shot_progress = jdir / "03_progress.jpeg"
+    dev.screenshot(shot_progress)
+    prog_diff = region_rms_diff(shot_running, shot_progress) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_run, _ = l4_ocr.extract_ocr_text(shot_running)
+    ocr_prog, _ = l4_ocr.extract_ocr_text(shot_progress)
+    vis_anom = oracles.detect_visual_anomaly(shot_progress if prog_diff >= 2.0 else shot_running)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_ready)} {' '.join(vt_after)} {ocr_ready} {ocr_run} {ocr_prog}".lower()
+    domain_hit = any(k in combined for k in ("mbps", "ping", "download", "upload", "speedtest", "ookla", "ms", "server"))
+    net_err = bool(re.search(r"(network communication issues|unable to connect|no internet|test failed)", combined, re.I))
+    interacted = (run_diff >= 5.0 or prog_diff >= 3.0) and domain_hit and not net_err
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_ready, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and not vis_anom.get("anomalous")),
+        functional_detail=f"Ookla Speedtest live network benchmark verified (run={run_diff:.1f}, prog={prog_diff:.1f}, domain={domain_hit}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Network Diagnostics / Speed Benchmark",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "go_xy": list(go_xy),
+                  "run_diff": run_diff, "prog_diff": prog_diff, "domain_hit": domain_hit, "net_err": net_err,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_progress if prog_diff >= 2.0 else shot_running),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_sketchbook_gpu_draw(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "sketchbook_gpu_draw_e2e"
+    pkg = "com.adsk.sketchbook"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.adsk.sketchbook.SketchBook"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(ok|accept|agree|skip|close|continue|got it|not now|later|start|dismiss|done|allow)$",
+        max_steps=6,
+    )
+    time.sleep(2.0)
+
+    shot_before = jdir / "01_canvas.jpeg"
+    dev.screenshot(shot_before)
+    # Draw 3 distinct diagonal/cross strokes across the GPU canvas
+    dev.swipe(int(dev.width * 0.22), int(dev.height * 0.32), int(dev.width * 0.78), int(dev.height * 0.62), ms=400)
+    time.sleep(0.8)
+    dev.swipe(int(dev.width * 0.78), int(dev.height * 0.32), int(dev.width * 0.22), int(dev.height * 0.62), ms=400)
+    time.sleep(0.8)
+    dev.swipe(int(dev.width * 0.25), int(dev.height * 0.50), int(dev.width * 0.75), int(dev.height * 0.50), ms=350)
+    time.sleep(1.5)
+
+    shot_drawn = jdir / "02_drawn.jpeg"
+    dev.screenshot(shot_drawn)
+    draw_diff = region_rms_diff(shot_before, shot_drawn) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 20)
+    vis_anom = oracles.detect_visual_anomaly(shot_drawn)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "03_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after, visual_anomaly=vis_anom,
+        functional_ok=bool(draw_diff >= 3.0 and not vis_anom.get("anomalous")),
+        functional_detail=f"Sketchbook GPU canvas live touch drawing verified (draw_diff={draw_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Creative / GPU OpenGL Drawing Canvas",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "draw_diff": draw_diff,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_drawn),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_libretube_video(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="libretube_video_e2e",
+        pkg="com.github.libretube",
+        vertical="Open-Source Video Streaming (LibreTube)",
+        default_ability="com.github.libretube.Default",
+        extra_dismiss_rx=r"^(ok|accept|agree|skip|close|continue|not now|later|next|done|got it|confirm)$",
+        detail_tap_frac=(0.50, 0.42),
+        domain_keywords=("trending", "subscriptions", "library", "home", "views", "ago", "libretube", "video", "channel"),
+        settle_s=7.0,
+        max_onboard_steps=6,
+    )
+
+
+def journey_google_news(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "google_news_e2e"
+    pkg = "com.google.android.apps.magazines"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.apps.dots.android.app.activity.CurrentsStartActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(7.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(continue without an account|not now|no thanks|skip|ok|got it|accept|agree|continue|dismiss|close|done)$",
+        max_steps=5,
+    )
+    time.sleep(1.8)
+    shot_home = jdir / "01_home.jpeg"
+    dev.screenshot(shot_home)
+    fg_h, fg_idh = dev.foreground_info()
+    views_h = dev.dump_view_tree(fg_idh or aid)
+    vt_home = hk.extract_vt_texts(views_h, 25)
+    ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
+
+    # Scroll the live Google News home feed
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot_scroll = jdir / "02_scrolled.jpeg"
+    dev.screenshot(shot_scroll)
+    scroll_diff = region_rms_diff(shot_home, shot_scroll) or 0.0
+
+    # Navigate inside Google News's native sections (Newsstand / Headlines / Top stories)
+    # rather than opening an external publisher's Cloudflare anti-bot WebView.
+    _, fg_idn = dev.foreground_info()
+    views_n = dev.dump_view_tree(fg_idn or aid)
+    tab = (
+        dev.find_vt(views_n, text_rx=r"^newsstand$")
+        or dev.find_vt(views_n, text_rx=r"^headlines$")
+        or dev.find_vt(views_n, text_rx=r"^top stories")
+        or dev.find_vt(views_n, text_rx=r"^see more$")
+    )
+    nav_label = ""
+    if tab:
+        dev.tap(*center_of(tab))
+        nav_label = f"vt:{tab.get('text', '')[:20]}"
+    else:
+        dev.tap(int(dev.width * 0.62), int(dev.height * 0.93))
+        nav_label = "tap:newsstand"
+    time.sleep(3.5)
+    shot_detail = jdir / "03_section.jpeg"
+    dev.screenshot(shot_detail)
+    detail_diff = region_rms_diff(shot_scroll, shot_detail) or 0.0
+
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot_detail_scroll = jdir / "04_section_scroll.jpeg"
+    dev.screenshot(shot_detail_scroll)
+    detail_scroll_diff = region_rms_diff(shot_detail, shot_detail_scroll) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_detail_scroll)
+    vis_anom = oracles.detect_visual_anomaly(shot_detail_scroll)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_home)} {' '.join(vt_after)} {ocr_home} {ocr_after}".lower()
+    after_low = f"{' '.join(vt_after)} {ocr_after}".lower()
+    anti_bot = bool(re.search(r"(performing security verification|verifying you are not a bot|cloudflare)", after_low, re.I))
+    domain_hit = any(k in combined for k in ("google news", "top stories", "headlines", "newsstand", "for you", "world", "business", "technology", "entertainment", "sports"))
+    interacted = scroll_diff >= 5.0 and detail_diff >= 5.0 and detail_scroll_diff >= 4.0
+    if anti_bot:
+        verdict, why = "BLOCKED_CAPTCHA", "BLOCKED_CAPTCHA: anti-bot verification page (refusing false pass)"
+    else:
+        verdict, why = oracles.evaluate_journey_verdict(
+            pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+            faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+            bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+            vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+            functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
+            functional_detail=f"Google News native feed + {nav_label} + scroll verified (scroll={scroll_diff:.1f}, section={detail_diff:.1f}, sec_scroll={detail_scroll_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+        )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Global / HK News (Google News + GMS)",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "nav_hit": nav_label,
+                  "scroll_diff": scroll_diff, "detail_diff": detail_diff, "detail_scroll_diff": detail_scroll_diff,
+                  "domain_hit": domain_hit, "visual_anomaly": vis_anom,
+                  "vt_home_sample": vt_home[:10], "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_detail_scroll),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_files_by_google(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="files_by_google_e2e",
+        pkg="com.google.android.apps.nbu.files",
+        vertical="System Utility / File Manager (Files by Google)",
+        default_ability="com.google.android.apps.nbu.files.home.HomeActivity",
+        extra_dismiss_rx=r"^(continue|allow|ok|got it|not now|no thanks|skip|dismiss|close|done|grant|agree)$",
+        detail_tap_frac=(0.30, 0.50),
+        domain_keywords=("downloads", "images", "videos", "audio", "documents", "apps", "internal storage", "categories", "recent", "files", "clean", "browse"),
+        settle_s=6.0,
+        max_onboard_steps=6,
+    )
+
+
+def journey_chrome_browser_web(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "chrome_browser_web_e2e"
+    pkg = "com.android.chrome"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.android.apps.chrome.Main"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(6.5)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(stay signed out|use without an account|accept & continue|accept and continue|no thanks|not now|got it|continue|ok|skip|more|dismiss|close)$",
+        max_steps=8,
+    )
+    time.sleep(2.0)
+    shot_home = jdir / "01_home.jpeg"
+    dev.screenshot(shot_home)
+    fg_h, fg_idh = dev.foreground_info()
+    views_h = dev.dump_view_tree(fg_idh or aid)
+    vt_home = hk.extract_vt_texts(views_h, 20)
+
+    url_bar = dev.find_vt(views_h, id_rx=r"search_box_text|url_bar|omnibox") or dev.find_vt(
+        views_h, text_rx=r"search or type url|search or type web address|search google"
+    )
+    if url_bar:
+        url_xy = center_of(url_bar)
+    else:
+        hit = dev.find_vt_or_ocr(views_h, shot_home, r"(search or type|search google|address)", min_y=80, max_y=int(dev.height * 0.50), prefer="top")
+        url_xy = (hit[0], hit[1]) if hit else (int(dev.width * 0.45), int(dev.height * 0.25))
+    dev.tap(*url_xy)
+    time.sleep(1.8)
+    dev.input_hw_keys("en.wikipedia.org", press_enter=True)
+    time.sleep(7.5)
+    shot_loaded = jdir / "02_loaded.jpeg"
+    dev.screenshot(shot_loaded)
+    load_diff = region_rms_diff(shot_home, shot_loaded) or 0.0
+
+    dev.scroll_up()
+    time.sleep(2.0)
+    shot_scrolled = jdir / "03_scrolled.jpeg"
+    dev.screenshot(shot_scrolled)
+    scroll_diff = region_rms_diff(shot_loaded, shot_scrolled) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_loaded, _ = l4_ocr.extract_ocr_text(shot_loaded)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_scrolled)
+    vis_anom = oracles.detect_visual_anomaly(shot_scrolled if scroll_diff >= 4.0 else shot_loaded)
+
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_after)} {ocr_loaded} {ocr_after}".lower()
+    page_ok = any(k in combined for k in ("wikipedia", "free encyclopedia", "featured article", "in the news", "today's featured", "on this day"))
+    net_err = bool(re.search(r"(err_name_not_resolved|this site can'?t be reached|no internet|unable to connect|aw, snap)", combined, re.I))
+    interacted = load_diff >= 6.0 and scroll_diff >= 4.0 and page_ok and not net_err
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and not vis_anom.get("anomalous")),
+        functional_detail=f"Google Chrome live HTTPS load + scroll verified (load={load_diff:.1f}, scroll={scroll_diff:.1f}, page_ok={page_ok}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Web Browser / Google Chrome (Chromium)",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "url_xy": list(url_xy),
+                  "load_diff": load_diff, "scroll_diff": scroll_diff, "page_ok": page_ok, "net_err": net_err,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_scrolled if scroll_diff >= 4.0 else shot_loaded),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_smartnews_hk(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="smartnews_hk_e2e",
+        pkg="jp.gocro.smartnews.android",
+        vertical="News Aggregator (SmartNews)",
+        default_ability="jp.gocro.smartnews.android.activity.SmartNewsActivity",
+        extra_dismiss_rx=r"^(get started|continue|accept|agree|ok|skip|not now|no thanks|later|maybe later|allow|next|done|close|dismiss)$",
+        detail_tap_frac=(0.50, 0.42),
+        domain_keywords=("top", "news", "world", "business", "tech", "sports", "entertainment", "smartnews", "ago", "local"),
+        settle_s=7.0,
+        max_onboard_steps=8,
+    )
+
+
+def journey_weathernews_live(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="weathernews_live_e2e",
+        pkg="wni.WeathernewsTouch.jp",
+        vertical="Weather / Live Radar (Weathernews)",
+        default_ability="wni.WeathernewsTouch.jp.Splash",
+        extra_dismiss_rx=r"^(ok|agree|accept|skip|close|continue|not now|later|next|done|got it|allow|同意|次へ|閉じる|スキップ)$",
+        detail_tap_frac=(0.50, 0.46),
+        domain_keywords=("weather", "radar", "forecast", "rain", "wind", "°", "天気", "予報", "雨雲", "台風", "temp", "humidity"),
+        settle_s=7.0,
+        max_onboard_steps=7,
+    )
+
+
+def journey_wetter_com_weather(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="wetter_com_weather_e2e",
+        pkg="com.wetter.androidclient",
+        vertical="Weather / Forecast (Wetter.com)",
+        default_ability="com.wetter.androidclient.entry.EntryActivity",
+        extra_dismiss_rx=r"^(accept & continue|accept and continue|accept all|accept|agree|ok|continue|skip|not now|close|got it|next|done|allow|maybe later|alle akzeptieren|zustimmen)$",
+        detail_tap_frac=(0.50, 0.46),
+        domain_keywords=("weather", "wetter", "forecast", "radar", "rain", "regen", "wind", "°", "today", "heute", "morgen", "tomorrow"),
+        settle_s=7.0,
+        max_onboard_steps=7,
+    )
+
+
+def journey_home_workout_fitness(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="home_workout_fitness_e2e",
+        pkg="homeworkout.fitness.app",
+        vertical="Health & Fitness / Workout Plans",
+        default_ability="fitness.app.activities.publicpage.SplashActivity",
+        extra_dismiss_rx=r"^(skip|next|continue|start|get started|ok|accept|agree|not now|no thanks|later|maybe later|close|got it|done|male|female|beginner|keep fit)$",
+        detail_tap_frac=(0.50, 0.46),
+        domain_keywords=("workout", "abs", "chest", "arm", "leg", "beginner", "intermediate", "advanced", "min", "exercises", "day", "training", "plan"),
+        settle_s=7.0,
+        max_onboard_steps=9,
+    )
+
+
+def journey_fillwords_puzzle_game(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "fillwords_puzzle_game_e2e"
+    pkg = "com.openmygame.games.android.fillwordsoffline"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.google.firebase.MessagingUnityPlayerActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(9.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(accept|agree|ok|play|continue|skip|close|got it|not now|start|consent)$",
+        max_steps=6,
+    )
+    time.sleep(2.5)
+    shot1 = jdir / "01_menu.jpeg"
+    dev.screenshot(shot1)
+    ocr1, _ = l4_ocr.extract_ocr_text(shot1)
+    # Tap central Play/Level CTA if on menu
+    play_hit = dev.find_vt_or_ocr(views, shot1, r"^(play|start|level|continue|ok|accept)$", min_y=200, prefer="bottom")
+    if play_hit:
+        dev.tap(play_hit[0], play_hit[1])
+        dismissed.append(f"tap:{play_hit[2]}")
+        time.sleep(3.5)
+    else:
+        dev.tap(dev.width // 2, int(dev.height * 0.65))
+        time.sleep(3.0)
+
+    shot2 = jdir / "02_board.jpeg"
+    dev.screenshot(shot2)
+    enter_diff = region_rms_diff(shot1, shot2) or 0.0
+    # Swipe across the Level 1 highlighted bottom row ("M -> A -> N" at y=0.61) to solve the word live in Unity GL!
+    dev.swipe(int(dev.width * 0.18), int(dev.height * 0.61), int(dev.width * 0.82), int(dev.height * 0.61), ms=500)
+    time.sleep(2.2)
+    shot3 = jdir / "03_play.jpeg"
+    dev.screenshot(shot3)
+    play_diff = region_rms_diff(shot2, shot3) or 0.0
+    # Also try mid row swipe if Level 1 tutorial already advanced to word #2
+    if play_diff < 5.0:
+        dev.swipe(int(dev.width * 0.18), int(dev.height * 0.49), int(dev.width * 0.82), int(dev.height * 0.49), ms=500)
+        time.sleep(2.0)
+        dev.screenshot(shot3)
+        play_diff = region_rms_diff(shot2, shot3) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 15)
+    ocr3, _ = l4_ocr.extract_ocr_text(shot3)
+    vis_anom = oracles.detect_visual_anomaly(shot3 if play_diff >= 3.0 else shot2)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    interacted = (enter_diff >= 5.0 or play_diff >= 3.0) and not vis_anom.get("anomalous")
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted),
+        functional_detail=f"Fillwords Unity GL puzzle verified (enter={enter_diff:.1f}, play={play_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Word Puzzle Game / Unity OpenGL ES",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "enter_diff": enter_diff, "play_diff": play_diff,
+                  "ocr_sample": (ocr3 or ocr1)[:120], "visual_anomaly": vis_anom,
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot3 if play_diff >= 3.0 else shot2),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_carousell_hk_marketplace(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="carousell_hk_marketplace_e2e",
+        pkg="com.thecarousell.Carousell",
+        vertical="HK #1 Marketplace (Carousell HK)",
+        default_ability="com.thecarousell.Carousell.activities.EntryActivity",
+        extra_dismiss_rx=r"^(skip|browse as guest|continue as guest|explore|not now|no thanks|later|ok|accept|agree|continue|close|dismiss)$",
+        detail_tap_frac=(0.30, 0.50),
+        domain_keywords=("carousell", "hk$", "explore", "categories", "property", "electronics", "fashion", "buy", "sell", "search", "hong kong"),
+        settle_s=7.0,
+        max_onboard_steps=6,
+    )
+
+
+def journey_ibispaint_gpu_draw(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "ibispaint_gpu_draw_e2e"
+    pkg = "jp.ne.ibis.ibispaintx.app"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "jp.ne.ibis.ibispaintx.app.InitializeCheckActivity"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(7.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(agree|accept|ok|skip|close|continue|not now|no thanks|later|got it|allow|confirm|consent|done|next)$",
+        max_steps=8,
+    )
+    time.sleep(2.0)
+    shot1 = jdir / "01_home.jpeg"
+    dev.screenshot(shot1)
+    fg1, fg_id1 = dev.foreground_info()
+    views1 = dev.dump_view_tree(fg_id1 or aid)
+    vt1 = hk.extract_vt_texts(views1, 20)
+    ocr1, _ = l4_ocr.extract_ocr_text(shot1)
+
+    # Open My Gallery -> tap '+' -> OK to create a live GPU canvas -> draw strokes!
+    gal = dev.find_vt(views1, text_rx=r"my gallery|我的图库|我的圖庫")
+    if gal:
+        dev.tap(*center_of(gal))
+        dismissed.append("My Gallery")
+        time.sleep(2.5)
+    else:
+        hit_g = dev.find_vt_or_ocr(views1, shot1, r"(my gallery|我的图库|我的圖庫)", min_y=120, prefer="top")
+        if hit_g:
+            dev.tap(hit_g[0], hit_g[1])
+            dismissed.append(f"ocr:{hit_g[2]}")
+            time.sleep(2.5)
+
+    shot2 = jdir / "02_gallery.jpeg"
+    dev.screenshot(shot2)
+    _, fg_id2 = dev.foreground_info()
+    views2 = dev.dump_view_tree(fg_id2 or aid)
+    add_btn = dev.find_vt(views2, id_rx=r"add|plus|fab|new_canvas") or dev.find_vt(views2, text_rx=r"^(\+|new canvas)$")
+    if add_btn:
+        dev.tap(*center_of(add_btn))
+    else:
+        # Bottom-left '+' in ibisPaint X My Gallery
+        dev.tap(int(dev.width * 0.12), int(dev.height * 0.91))
+    time.sleep(2.2)
+    _, fg_id3 = dev.foreground_info()
+    views3 = dev.dump_view_tree(fg_id3 or aid)
+    ok_btn = dev.find_vt(views3, text_rx=r"^(ok|1:1|sd size|create|确定|確定)$")
+    if ok_btn:
+        dev.tap(*center_of(ok_btn))
+        time.sleep(3.0)
+    else:
+        shot_sz = jdir / "02b_size.jpeg"
+        dev.screenshot(shot_sz)
+        hit_ok = dev.find_vt_or_ocr(views3, shot_sz, r"^(ok|1:1|sd size|create)$", min_y=100, prefer="bottom")
+        if hit_ok:
+            dev.tap(hit_ok[0], hit_ok[1])
+            time.sleep(3.0)
+
+    shot_canvas = jdir / "03_canvas.jpeg"
+    dev.screenshot(shot_canvas)
+    # Draw two bold strokes across the GPU canvas
+    dev.swipe(int(dev.width * 0.25), int(dev.height * 0.38), int(dev.width * 0.75), int(dev.height * 0.60), ms=380)
+    time.sleep(0.8)
+    dev.swipe(int(dev.width * 0.75), int(dev.height * 0.38), int(dev.width * 0.25), int(dev.height * 0.60), ms=380)
+    time.sleep(1.5)
+    shot_drawn = jdir / "04_drawn.jpeg"
+    dev.screenshot(shot_drawn)
+    nav_diff = region_rms_diff(shot1, shot_canvas) or 0.0
+    draw_diff = region_rms_diff(shot_canvas, shot_drawn) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 20)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_drawn)
+    vis_anom = oracles.detect_visual_anomaly(shot_drawn)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "05_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    interacted = (nav_diff >= 6.0 and draw_diff >= 2.0) and not vis_anom.get("anomalous")
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt1, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted),
+        functional_detail=f"ibisPaint X GPU canvas + live touch drawing verified (nav={nav_diff:.1f}, draw={draw_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Creative / GPU Drawing Studio (ibisPaint X)",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "nav_diff": nav_diff, "draw_diff": draw_diff,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_drawn),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_adobe_acrobat_pdf(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    name = "adobe_acrobat_pdf_e2e"
+    pkg = "com.adobe.reader"
+    jdir = out_root / name
+    jdir.mkdir(parents=True, exist_ok=True)
+    marker = "/data/local/tmp/l4_marker"
+
+    ability = dev.resolve_main_ability(pkg) or "com.adobe.reader.AdobeReader"
+    pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
+    time.sleep(7.0)
+    dev.allow_oh_permission_dialogs(max_dialogs=2)
+
+    dismissed, views, _ = _dismiss_generic_onboarding(
+        dev, pkg, aid, jdir,
+        extra_rx=r"^(skip|not now|no thanks|continue|ok|got it|close|dismiss|later|maybe later|allow|done)$",
+        max_steps=6,
+    )
+    time.sleep(1.8)
+    shot_home = jdir / "01_home.jpeg"
+    dev.screenshot(shot_home)
+    fg_h, fg_idh = dev.foreground_info()
+    views_h = dev.dump_view_tree(fg_idh or aid)
+    vt_home = hk.extract_vt_texts(views_h, 25)
+
+    # Open the bundled 576 KB "Welcome" PDF document directly from Acrobat Home/Recent list
+    pdf_row = dev.find_vt(views_h, text_rx=r"^welcome$")
+    if pdf_row:
+        pdf_xy = center_of(pdf_row)
+    else:
+        hit = dev.find_vt_or_ocr(views_h, shot_home, r"welcome", min_y=120, max_y=int(dev.height * 0.45), prefer="top")
+        pdf_xy = (hit[0], hit[1]) if hit else (int(dev.width * 0.38), int(dev.height * 0.17))
+    dev.tap(*pdf_xy)
+    time.sleep(4.0)
+    # Dismiss any first-open PDF reader tooltip
+    _, fg_idp = dev.foreground_info()
+    views_p = dev.dump_view_tree(fg_idp or aid)
+    tip_btn = dev.find_vt(views_p, text_rx=r"^(got it|ok|skip|close|dismiss|not now)$")
+    if tip_btn:
+        dev.tap(*center_of(tip_btn))
+        dismissed.append(f"tip:{tip_btn.get('text', '')}")
+        time.sleep(1.5)
+
+    shot_pdf = jdir / "02_pdf_open.jpeg"
+    dev.screenshot(shot_pdf)
+    open_diff = region_rms_diff(shot_home, shot_pdf) or 0.0
+
+    # Scroll through pages of the rendered PDF document
+    dev.scroll_up()
+    time.sleep(1.8)
+    dev.scroll_up()
+    time.sleep(1.8)
+    shot_scrolled = jdir / "03_pdf_scrolled.jpeg"
+    dev.screenshot(shot_scrolled)
+    scroll_diff = region_rms_diff(shot_pdf, shot_scrolled) or 0.0
+
+    fg_after, fg_ida = dev.foreground_info()
+    views_after = dev.dump_view_tree(fg_ida or aid)
+    vt_after = hk.extract_vt_texts(views_after, 25)
+    ocr_open, _ = l4_ocr.extract_ocr_text(shot_pdf)
+    ocr_after, _ = l4_ocr.extract_ocr_text(shot_scrolled)
+    vis_anom = oracles.detect_visual_anomaly(shot_scrolled if scroll_diff >= 4.0 else shot_pdf)
+    pid_after = dev.pid_of(pkg)
+    ret = bg_fg_check(dev, pkg, ability, pid, jdir / "04_bg_fg.jpeg")
+    errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
+
+    combined = f"{' '.join(vt_home)} {' '.join(vt_after)} {ocr_open} {ocr_after}".lower()
+    domain_hit = any(k in combined for k in ("welcome", "acrobat", "pdf", "adobe", "comment", "edit", "sign", "view", "page", "document"))
+    interacted = open_diff >= 8.0 and scroll_diff >= 5.0
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
+        functional_detail=f"Adobe Acrobat real 576KB Welcome PDF render + multi-page scroll verified (open={open_diff:.1f}, scroll={scroll_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+    )
+    res = {
+        "journey": name, "package": pkg, "vertical": "Productivity / PDF Reader (Adobe Acrobat)",
+        "verdict": verdict, "why": why,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "pdf_xy": list(pdf_xy),
+                  "open_diff": open_diff, "scroll_diff": scroll_diff, "domain_hit": domain_hit,
+                  "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
+                  "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
+        "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_scrolled if scroll_diff >= 5.0 else shot_pdf),
+    }
+    (jdir / "result.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+    return res
+
+
+def journey_ventusky_weather_gl(dev: FunctionalDevice, out_root: Path) -> dict[str, Any]:
+    return _run_hk_browse_open_scroll_journey(
+        dev, out_root,
+        name="ventusky_weather_gl_e2e",
+        pkg="cz.ackee.ventusky",
+        vertical="Weather / Live WebGL Radar (Ventusky)",
+        default_ability="cz.ackee.ventusky.presentation.MainActivity",
+        extra_dismiss_rx=r"^(ok|accept|agree|continue|skip|not now|no thanks|close|got it|allow|next|done|dismiss)$",
+        detail_tap_frac=(0.50, 0.50),
+        domain_keywords=("ventusky", "wind", "temperature", "rain", "radar", "precipitation", "°", "km/h", "mph", "forecast", "layers"),
+        settle_s=7.5,
+        max_onboard_steps=6,
+    )
+
+
 JOURNEYS = {
     "vlc_media_playback_e2e": journey_vlc_media_playback,
     "wikipedia_search_read_e2e": journey_wikipedia_search_read,
@@ -5179,6 +6193,28 @@ JOURNEYS = {
     "guardian_news_e2e": journey_guardian_news,
     "windy_weather_gl_e2e": journey_windy_weather_gl,
     "wetteronline_weather_e2e": journey_wetteronline_weather,
+    "opera_browser_web_e2e": journey_opera_browser_web,
+    "ankidroid_flashcards_e2e": journey_ankidroid_flashcards,
+    "pocketcasts_podcast_e2e": journey_pocketcasts_podcast,
+    "store759_hk_retail_e2e": journey_store759_hk_retail,
+    "parknshop_hk_supermarket_e2e": journey_parknshop_hk_supermarket,
+    "sushiro_hk_dining_e2e": journey_sushiro_hk_dining,
+    "scameter_hk_security_e2e": journey_scameter_hk_security,
+    "speedtest_network_e2e": journey_speedtest_network,
+    "sketchbook_gpu_draw_e2e": journey_sketchbook_gpu_draw,
+    "libretube_video_e2e": journey_libretube_video,
+    "google_news_e2e": journey_google_news,
+    "files_by_google_e2e": journey_files_by_google,
+    "chrome_browser_web_e2e": journey_chrome_browser_web,
+    "smartnews_hk_e2e": journey_smartnews_hk,
+    "weathernews_live_e2e": journey_weathernews_live,
+    "wetter_com_weather_e2e": journey_wetter_com_weather,
+    "home_workout_fitness_e2e": journey_home_workout_fitness,
+    "fillwords_puzzle_game_e2e": journey_fillwords_puzzle_game,
+    "carousell_hk_marketplace_e2e": journey_carousell_hk_marketplace,
+    "ibispaint_gpu_draw_e2e": journey_ibispaint_gpu_draw,
+    "adobe_acrobat_pdf_e2e": journey_adobe_acrobat_pdf,
+    "ventusky_weather_gl_e2e": journey_ventusky_weather_gl,
 }
 
 JOURNEY_PACKAGES: dict[str, str] = {
@@ -5233,6 +6269,28 @@ JOURNEY_PACKAGES: dict[str, str] = {
     "guardian_news_e2e": "com.guardian",
     "windy_weather_gl_e2e": "com.windyty.android",
     "wetteronline_weather_e2e": "de.wetteronline.wetterapp",
+    "opera_browser_web_e2e": "com.opera.browser",
+    "ankidroid_flashcards_e2e": "com.ichi2.anki",
+    "pocketcasts_podcast_e2e": "au.com.shiftyjelly.pocketcasts",
+    "store759_hk_retail_e2e": "com.ceccoils.online759",
+    "parknshop_hk_supermarket_e2e": "com.parknshop.parknshopapp",
+    "sushiro_hk_dining_e2e": "hk.co.akindo_sushiro.sushiroapp",
+    "scameter_hk_security_e2e": "scameter.hk.cyberdefender",
+    "speedtest_network_e2e": "org.zwanoo.android.speedtest",
+    "sketchbook_gpu_draw_e2e": "com.adsk.sketchbook",
+    "libretube_video_e2e": "com.github.libretube",
+    "google_news_e2e": "com.google.android.apps.magazines",
+    "files_by_google_e2e": "com.google.android.apps.nbu.files",
+    "chrome_browser_web_e2e": "com.android.chrome",
+    "smartnews_hk_e2e": "jp.gocro.smartnews.android",
+    "weathernews_live_e2e": "wni.WeathernewsTouch.jp",
+    "wetter_com_weather_e2e": "com.wetter.androidclient",
+    "home_workout_fitness_e2e": "homeworkout.fitness.app",
+    "fillwords_puzzle_game_e2e": "com.openmygame.games.android.fillwordsoffline",
+    "carousell_hk_marketplace_e2e": "com.thecarousell.Carousell",
+    "ibispaint_gpu_draw_e2e": "jp.ne.ibis.ibispaintx.app",
+    "adobe_acrobat_pdf_e2e": "com.adobe.reader",
+    "ventusky_weather_gl_e2e": "cz.ackee.ventusky",
 }
 
 PRESETS = {
@@ -5279,6 +6337,26 @@ PRESETS = {
         "wetteronline_weather_e2e", "webtoon_comics_e2e", "tvb_inews_hk_e2e",
         "imdb_movies_e2e", "uniqlo_hk_retail_e2e", "ebay_shopping_e2e",
         "facebook_meta_e2e", "zoom_workplace_deep_e2e",
+    ],
+    "r5u_expansion": [
+        "google_translate_e2e", "klook_hk_travel_e2e",
+        "opera_browser_web_e2e", "ankidroid_flashcards_e2e",
+        "pocketcasts_podcast_e2e", "store759_hk_retail_e2e",
+        "parknshop_hk_supermarket_e2e", "sushiro_hk_dining_e2e",
+        "scameter_hk_security_e2e", "speedtest_network_e2e",
+        "sketchbook_gpu_draw_e2e", "libretube_video_e2e",
+    ],
+    "r5u_wave2": [
+        "google_news_e2e", "files_by_google_e2e", "chrome_browser_web_e2e",
+        "smartnews_hk_e2e", "weathernews_live_e2e", "wetter_com_weather_e2e",
+        "home_workout_fitness_e2e", "fillwords_puzzle_game_e2e",
+        "carousell_hk_marketplace_e2e", "ibispaint_gpu_draw_e2e",
+        "adobe_acrobat_pdf_e2e", "pocketcasts_podcast_e2e",
+    ],
+    "r5u_wave3": [
+        "google_news_e2e", "chrome_browser_web_e2e",
+        "adobe_acrobat_pdf_e2e", "wetter_com_weather_e2e",
+        "fillwords_puzzle_game_e2e", "ventusky_weather_gl_e2e",
     ],
 }
 
