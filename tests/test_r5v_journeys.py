@@ -68,7 +68,7 @@ class TestR5vJourneys(unittest.TestCase):
         # Guard 7: bg_fg_check single retry on transient empty surface capture
         m_bg = re.search(r"def bg_fg_check.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m_bg)
-        self.assertIn("if std is None:", m_bg.group(0))
+        self.assertIn("if std is None", m_bg.group(0))
 
 
 if __name__ == "__main__":

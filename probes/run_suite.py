@@ -536,15 +536,20 @@ class HilogStream:
     def __init__(self, transport: list[str], grep_args: str):
         self._transport = list(transport)
         self._grep_args = grep_args
+        self._pidfile = f"/data/local/tmp/wl_hilog_{os.getpid()}_{id(self)}.pid"
         self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._lines: list[str] = []
 
     def start(self) -> None:
+        # Record the exact device-side hilog PID via `sh -c 'echo $$ > pidfile; exec hilog'`
+        # so stop() can reap the remote hilog process cleanly (terminating host hdc.exe alone
+        # leaves hdcd child hilog processes running at ~35% CPU each and starves audio/WMS probes).
         cmd = self._transport + [
             "shell",
-            f"hilog 2>/dev/null | grep -F --line-buffered {self._grep_args} 2>/dev/null",
+            f"sh -c 'echo $$ > {self._pidfile}; exec hilog 2>/dev/null' "
+            f"| grep -F --line-buffered {self._grep_args} 2>/dev/null",
         ]
         try:
             self._proc = subprocess.Popen(
@@ -583,6 +588,22 @@ class HilogStream:
         self._proc = None
         if proc is None:
             return
+        # Reap the exact device-side hilog PID first so the remote pipeline exits cleanly on EOF.
+        try:
+            subprocess.run(
+                self._transport + [
+                    "shell",
+                    f"if [ -f {self._pidfile} ]; then kill -9 $(cat {self._pidfile}) 2>/dev/null || true; "
+                    f"rm -f {self._pidfile}; fi",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+                check=False,
+            )
+        except Exception:
+            pass
         try:
             proc.terminate()
             proc.wait(timeout=2.0)
@@ -680,7 +701,13 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
 
     start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
     if "screen cannot be unlocked" in start_out.lower():
-        device.shell("power-shell wakeup >/dev/null 2>&1; uinput -T -m 540 2000 540 500 250 >/dev/null 2>&1", timeout=15)
+        device.shell(
+            "power-shell setmode 602 >/dev/null 2>&1 || true; "
+            "power-shell wakeup >/dev/null 2>&1; sleep 0.5; "
+            "uinput -T -m 540 2100 540 400 300 >/dev/null 2>&1; sleep 0.8; "
+            "uinput -T -m 540 2100 540 400 300 >/dev/null 2>&1",
+            timeout=15,
+        )
         time.sleep(1.0)
         start_out = device.shell(f"aa start -b {pkg} -a {ability}", timeout=30)
     if "error:" in start_out.lower() and "successfully" not in start_out.lower():
