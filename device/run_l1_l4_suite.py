@@ -54,18 +54,18 @@ import l4_confidence as l4_conf  # noqa: E402
 # - `full_core`: `wire_core` + `peripheral-contracts` (Camera2, AudioRecord, H.264 encoder, sensors, storage).
 L2_PRESETS: dict[str, list[str]] = {
     "wire_core": [
+        "wms-contracts",
         "provider-manifest",
         "dialog-before-window",
-        "wms-contracts",
         "gl-contracts",
         "media-contracts",
         "compat-contracts",
         "security-isolation",
     ],
     "full_core": [
+        "wms-contracts",
         "provider-manifest",
         "dialog-before-window",
-        "wms-contracts",
         "gl-contracts",
         "media-contracts",
         "compat-contracts",
@@ -242,18 +242,31 @@ def resolve_l2_selection(l2_only: str, l2_preset: str) -> list[str]:
     return []
 
 
+def keep_screen_awake(hdc: str, serial: str) -> None:
+    """Wake display, extend timeout, and swipe-dismiss lockscreen if SCBScreenLock is visible."""
+    hdc_shell(
+        hdc,
+        serial,
+        "power-shell wakeup >/dev/null 2>&1; power-shell setmode 602 >/dev/null 2>&1; "
+        "power-shell timeout -o 86400000 >/dev/null 2>&1",
+        timeout=15,
+    )
+    wms = hdc_shell(hdc, serial, "hidumper -s WindowManagerService -a -a", timeout=12)
+    # Only swipe-unlock if SCBScreenLock is actually in the active visible section (above '---' separator)
+    top_section = wms.split("---------------------------------------------------------------------------------------", 1)[0]
+    if "SCBScreenLock" in top_section:
+        hdc_shell(hdc, serial, "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1; sleep 1", timeout=12)
+
+
 def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     """Delegate L2 white-box contract verification directly to probes/run_suite.py --mode bms."""
     l2_dir = out_dir / "l2"
     l2_dir.mkdir(parents=True, exist_ok=True)
-    # Wake and keep display on so WMS focus/draw contract probes (e.g. rc54/rc72) never flake on a sleeping screen.
-    hdc_shell(
-        args.hdc,
-        args.serial,
-        "power-shell wakeup >/dev/null 2>&1; power-shell timeout -o 86400000 >/dev/null 2>&1; "
-        "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1",
-        timeout=15,
-    )
+    keep_screen_awake(args.hdc, args.serial)
+    # Return to OHOS desktop before L2 so stale landscape/fullscreen apps from prior runs
+    # do not sit directly underneath multi-Activity WMS probes (e.g. wms-contracts).
+    hdc_shell(args.hdc, args.serial, "uinput -K -d 1 -u 1 >/dev/null 2>&1 || true", timeout=10)
+    time.sleep(1.5)
     results_json = l2_dir / "probe-results.json"
     if results_json.exists():
         results_json.unlink()
@@ -273,13 +286,7 @@ def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     for item in resolve_l2_selection(args.l2_only, getattr(args, "l2_preset", "")):
         cmd += ["--only", item]
 
-    rc = 1
-    out = ""
-    err = ""
-    try:
-        rc, out, err = run_cmd(cmd, timeout=900)
-    finally:
-        hdc_shell(args.hdc, args.serial, "power-shell timeout -r >/dev/null 2>&1", timeout=10)
+    rc, out, err = run_cmd(cmd, timeout=900)
     (l2_dir / "run_suite.log").write_text(out + ("\nSTDERR:\n" + err if err else ""), encoding="utf-8", errors="replace")
 
     totals = {"suites_run": 0, "suites_passed": 0, "contracts_pass": 0, "contracts_absent": 0, "contracts_fail": 0}
@@ -601,24 +608,32 @@ def main() -> int:
             return 2
 
     l2_results_path: Path | None = args.l2_results if (args.l2_results and args.l2_results.exists()) else None
-    if "L2" in layers:
-        print("=== [L2] Framework & Subsystem Contract Suites ===", flush=True)
-        card["L2"] = run_l2(args, args.out)
-        cand = args.out / "l2" / "probe-results.json"
-        if cand.exists():
-            l2_results_path = cand
-    if "L1" in layers:
-        print("=== [L1] Host, Wire Contract, GMS D2 & Security Audit ===", flush=True)
-        card["L1"] = run_l1(args, args.out, l2_results_json=l2_results_path)
-    if "L3" in layers:
-        print(f"=== [L3] HK1000 Batch Stability Gate ({args.l3_set}) ===", flush=True)
-        card["L3"] = run_l3(args, args.out)
-    if "L4" in layers:
-        print(f"=== [L4] Deep Functional Journeys ({args.l4_preset or args.l4_only}) ===", flush=True)
-        card["L4"] = run_l4(args, args.out)
-    if "SOAK" in layers:
-        print(f"=== [SOAK] Multi-App Endurance & Leak Gate (cycles={args.soak_cycles}) ===", flush=True)
-        card["SOAK"] = run_soak(args, args.out)
+    needs_display = any(layer in layers for layer in ("L2", "L3", "L4", "SOAK"))
+    try:
+        if "L2" in layers:
+            print("=== [L2] Framework & Subsystem Contract Suites ===", flush=True)
+            card["L2"] = run_l2(args, args.out)
+            cand = args.out / "l2" / "probe-results.json"
+            if cand.exists():
+                l2_results_path = cand
+        if "L1" in layers:
+            print("=== [L1] Host, Wire Contract, GMS D2 & Security Audit ===", flush=True)
+            card["L1"] = run_l1(args, args.out, l2_results_json=l2_results_path)
+        if "L3" in layers:
+            keep_screen_awake(args.hdc, args.serial)
+            print(f"=== [L3] HK1000 Batch Stability Gate ({args.l3_set}) ===", flush=True)
+            card["L3"] = run_l3(args, args.out)
+        if "L4" in layers:
+            keep_screen_awake(args.hdc, args.serial)
+            print(f"=== [L4] Deep Functional Journeys ({args.l4_preset or args.l4_only}) ===", flush=True)
+            card["L4"] = run_l4(args, args.out)
+        if "SOAK" in layers:
+            keep_screen_awake(args.hdc, args.serial)
+            print(f"=== [SOAK] Multi-App Endurance & Leak Gate (cycles={args.soak_cycles}) ===", flush=True)
+            card["SOAK"] = run_soak(args, args.out)
+    finally:
+        if needs_display:
+            hdc_shell(args.hdc, args.serial, "power-shell timeout -r >/dev/null 2>&1", timeout=10)
 
     card["overall_passed"] = compute_overall_passed(card)
     card["cake_confidence"] = compute_suite_cake_confidence(card)
