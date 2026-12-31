@@ -168,8 +168,14 @@ def accumulate_lines(acc: list[str], seen: set[str], incoming: list[str]) -> Non
 def filter_suite_for_mode(suite: list[dict[str, Any]], mode: str, only: list[str] | None = None) -> list[dict[str, Any]]:
     """Select probes for the target mode; skip westlake_only probes in android mode unless explicitly named."""
     if only:
-        want = set(only)
-        return [p for p in suite if p["name"] in want]
+        by_name = {p["name"]: p for p in suite}
+        seen: set[str] = set()
+        ordered: list[dict[str, Any]] = []
+        for name in only:
+            if name in by_name and name not in seen:
+                seen.add(name)
+                ordered.append(by_name[name])
+        return ordered
     if mode == "android":
         return [p for p in suite if not p.get("westlake_only")]
     return list(suite)
@@ -674,6 +680,8 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
     if "successfully" not in inst_out.lower():
         device.shell(f"rm -rf {remote_dir}", timeout=20)
         return {**result, "verdict": f"not run: bm install failed: {inst_out.strip()[-180:]}"}
+    # Let OHOS SceneBoard finish async PACKAGE_ADDED desktop/session registration before aa start.
+    time.sleep(2.0)
 
     bm_dump = device.shell(f"bm dump -n {pkg}", timeout=30)
     ability = parse_main_element_name(bm_dump) or f"{pkg}.MainActivity"
@@ -774,6 +782,9 @@ def run_probe_bms(probe: dict[str, Any], args: argparse.Namespace, device: Devic
             f"rm -rf {remote_dir}",
             timeout=30,
         )
+        # Let OHOS SceneBoard finish async PACKAGE_REMOVED / SceneSession teardown (~1.5s)
+        # before the next probe installs and starts its Activity.
+        time.sleep(2.5)
 
     if hilog_hits:
         lines += ["(hilog) " + h.strip() for h in hilog_hits[:2]]
