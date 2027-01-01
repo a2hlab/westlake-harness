@@ -87,7 +87,7 @@ class TestR5sMultiprocessAndJourneys(unittest.TestCase):
             self.assertFalse(ret_dead["same_pid"])
 
     def test_mangaplus_dismiss_regex_anchored_does_not_match_tos_sentence(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         m = re.search(r'def journey_mangaplus_reader.*?extra_dismiss_rx=r"([^"]+)"', src, re.S)
         self.assertIsNotNone(m)
         rx = re.compile(m.group(1), re.I)
@@ -98,7 +98,7 @@ class TestR5sMultiprocessAndJourneys(unittest.TestCase):
         self.assertIsNone(rx.search("Terms of Service and Privacy Policy (English)"))
 
     def test_anti_false_pass_guards_present_for_flipboard_trip_and_google_search(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Flipboard topic-picker anti-false-pass guard
         self.assertIn("what interests you|choose at least 3 to continue|follow #topics", src)
         self.assertIn("len(picked) >= 3", src)

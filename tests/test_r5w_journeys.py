@@ -45,7 +45,7 @@ class TestR5wJourneys(unittest.TestCase):
                 self.assertIn(j, fj.JOURNEYS)
 
     def test_r5w_anti_false_pass_guards_present(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Guard 1: Geo-block & empty offline fallback ("not available in your country" / "My Downloads -> No items")
         self.assertIn('verdict = "BLOCKED_GEO"', src)
         self.assertIn("not available in your country|not available in your region", src)

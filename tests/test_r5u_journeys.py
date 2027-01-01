@@ -46,7 +46,7 @@ class TestR5uJourneys(unittest.TestCase):
                 self.assertIn(j, fj.JOURNEYS)
 
     def test_r5u_welcome_carousel_and_cloudflare_guards_present(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Guard 1: Welcome carousel ("Get Started" + "Log in" / "Sign in") caught during Pocket Casts visual audit
         self.assertIn('"get started" in after_low', src)
         self.assertIn('for k in ("log in", "sign in", "create account", "sign up")', src)
@@ -55,7 +55,7 @@ class TestR5uJourneys(unittest.TestCase):
         self.assertIn('verdict = "BLOCKED_CAPTCHA"', src)
 
     def test_r5u_targeted_onboarding_regexes(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Chrome: "Stay signed out"
         m_chrome = re.search(r"def journey_chrome_browser_web.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m_chrome)

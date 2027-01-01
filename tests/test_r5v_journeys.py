@@ -41,7 +41,7 @@ class TestR5vJourneys(unittest.TestCase):
                 self.assertIn(j, fj.JOURNEYS)
 
     def test_r5v_anti_false_pass_guards_present(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         drv_src = (REPO / "device" / "ui_state_driver.py").read_text(encoding="utf-8")
         # Guard 1: Pro subscription upsell ("START LIKE A PRO / Unlock All Features") caught via generic UiStateDriver
         self.assertIn("start like a pro|unlock all features", drv_src)

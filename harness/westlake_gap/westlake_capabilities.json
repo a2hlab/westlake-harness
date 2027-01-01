@@ -1,0 +1,142 @@
+{
+  "schema_version": "westlake-capabilities/v1",
+  "profiles": {
+    "westlake_r6c_v3_op6t": {
+      "description": "Westlake v2 r6c v3 on OnePlus 6T (OpenHarmony 7.0.0.38, arm64-only, Mesa FD630, microG/GMS D2 optional)",
+      "runtime_jar_sha256": "63f22f0350a5c32915c788c01844c2d3150c930fccd10809380e1f1166044bbd",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "supported_abis": ["arm64-v8a"],
+      "api_level": 37,
+      "gms_d2_enabled": false,
+      "capabilities": {
+        "launcher_activity_startup": {
+          "status": "SUPPORTED",
+          "evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "splash_exit_listener": {
+          "status": "SUPPORTED",
+          "evidence": "r6c SplashScreenHandoff (a2hlab/westlake#253, verified on apps.r.calculator)"
+        },
+        "ui_views_material_compose": {
+          "status": "SUPPORTED",
+          "evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "local_storage_sqlite_room": {
+          "status": "SUPPORTED",
+          "evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "audio_playback_unmuted": {
+          "status": "SUPPORTED",
+          "evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "foreground_service_bg_audio": {
+          "status": "SUPPORTED",
+          "evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "webview_rendering": {
+          "status": "SUPPORTED",
+          "evidence": "OH ArkWeb/Chromium WebView bridge"
+        },
+        "opengl_es_canvas": {
+          "status": "SUPPORTED",
+          "evidence": "L2 gl-contracts PASS (freedreno FD630, OpenGL ES 3.2 Mesa 25.0.1)"
+        },
+        "flutter_engine": {
+          "status": "SUPPORTED",
+          "evidence": "arm64 libflutter.so + SurfaceView/EGL bridge"
+        },
+        "unity_engine": {
+          "status": "SUPPORTED",
+          "evidence": "arm64 libunity.so + EGL/AudioTrack bridge"
+        },
+        "godot_engine": {
+          "status": "DEGRADED",
+          "evidence": "arm64 libgodot_android.so runs basic scenes, but Godot 4 apps requesting HarmonyOS fonts or MANAGE_ALL_FILES_ACCESS_PERMISSION can exit (caught blind on io.gitlab.derjosef.jigsaw in r6d run3)"
+        },
+        "manage_external_storage_intent": {
+          "status": "DEGRADED",
+          "evidence": "OH_IntentWantConverter logs [NO-EQUIV] START_INTENT_NOT_RESOLVED for android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION / MANAGE_ALL_FILES_ACCESS_PERMISSION (caught blind on io.gitlab.derjosef.jigsaw in r6d run3)"
+        },
+        "network_http_tls": {
+          "status": "SUPPORTED",
+          "evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "keystore_basic_crypto": {
+          "status": "SUPPORTED",
+          "evidence": "AndroidKeyStore / JCA software keystore"
+        },
+        "keystore_strongbox_attestation": {
+          "status": "UNSUPPORTED",
+          "evidence": "No hardware StrongBox Keymaster SE inside OH container"
+        },
+        "exact_alarm_wakeup": {
+          "status": "DEGRADED",
+          "evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "workmanager_deferred": {
+          "status": "DEGRADED",
+          "evidence": "In-process WorkManager executes; post-kill OH JobScheduler deferred restarts are unreliable"
+        },
+        "app_widgets_homescreen": {
+          "status": "UNSUPPORTED",
+          "evidence": "OH launcher does not host Android AppWidgetProvider widgets"
+        },
+        "vpn_service": {
+          "status": "UNSUPPORTED",
+          "evidence": "android.net.VpnService TUN broker is not implemented in OH container"
+        },
+        "root_su_access": {
+          "status": "UNSUPPORTED",
+          "evidence": "App sandbox has no Android su root binary or /etc/hosts write privilege"
+        },
+        "accessibility_service": {
+          "status": "UNSUPPORTED",
+          "evidence": "Android AccessibilityService system binding is not bridged to OH"
+        },
+        "device_admin_dpm": {
+          "status": "UNSUPPORTED",
+          "evidence": "DeviceAdminReceiver / DevicePolicyManager owner enforcement absent"
+        },
+        "nfc_hardware": {
+          "status": "UNSUPPORTED",
+          "evidence": "Android NFC HCE / tag dispatch not bridged"
+        },
+        "bluetooth_ble": {
+          "status": "UNSUPPORTED",
+          "evidence": "Android Bluetooth GATT/BLE stack not bridged"
+        },
+        "camera2_capture": {
+          "status": "DEGRADED",
+          "evidence": "Basic Camera2 preview bridged; advanced CameraX/capture pipelines partial"
+        },
+        "play_integrity_safetynet": {
+          "status": "UNSUPPORTED",
+          "evidence": "Hardware Play Integrity / SafetyNet attestation fails on microG/Westlake"
+        },
+        "gms_core_required": {
+          "status": "DEGRADED",
+          "evidence": "Depends on runtime gms_d2 state; optional GMS degrades gracefully, hard GMS walls block when gms_d2=false"
+        },
+        "abi_arm64_missing": {
+          "status": "UNSUPPORTED",
+          "evidence": "Westlake runtime is 64-bit-only (arm64-v8a); 32-bit-only native .so APKs fail dlopen/UnsatisfiedLinkError"
+        }
+      }
+    },
+    "westlake_pre_r6b_legacy": {
+      "description": "Pre-r6b legacy runtime (missing SplashScreen.OnExitAnimationListener handoff; used to verify historical failure prediction)",
+      "runtime_jar_sha256": "a59cc87e74a86ba2c03aa1bedd6889d76a67829d93839bb2cb922cc16ef39f22",
+      "bridge_so_sha256": "288a64d7e90cd597391a28d47a8b65c518eca68bf4fd5f0b7e37ef003ccf9a1c",
+      "supported_abis": ["arm64-v8a"],
+      "api_level": 37,
+      "gms_d2_enabled": false,
+      "extends": "westlake_r6c_v3_op6t",
+      "overrides": {
+        "splash_exit_listener": {
+          "status": "UNSUPPORTED",
+          "evidence": "Pre-r6b build lacked SplashScreenHandoff; apps waiting on OnExitAnimationListener stall on splash icon"
+        }
+      }
+    }
+  }
+}

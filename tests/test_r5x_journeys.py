@@ -47,7 +47,7 @@ class TestR5xJourneys(unittest.TestCase):
                 self.assertIn(j, fj.JOURNEYS)
 
     def test_r5x_anti_false_pass_guards_present(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Guard 1: Animated-marquee Create Account / Login splash wall (caught on Audiomack audit)
         self.assertIn(r're.search(r"\bcreate account\b", after_low)', src)
         self.assertIn(r're.search(r"\b(login|log in|sign in)\b", after_low)', src)

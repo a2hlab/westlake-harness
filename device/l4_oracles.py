@@ -346,11 +346,47 @@ def parse_sa3001_hpae_audio(
     }
 
 
+def parse_sa3009_system_volume(raw_dump: str, stream: str = "MUSIC") -> dict[str, Any]:
+    """Parse OpenHarmony SA 3009 volume dump (`hidumper -s 3009 -a -v`) fail-closed.
+
+    Prevents the classic audio false-PASS where an app's AudioTrack/HPAE hardware frames
+    advance normally while the system MUSIC stream is muted (`MUSIC: 0` or `mute = 1`).
+    """
+    stream_upper = stream.upper()
+    m_lvl = re.search(rf"(?m)^\s*-\s*{re.escape(stream_upper)}\s*:\s*(\d+)\b", raw_dump)
+    m_cfg = re.search(
+        rf"(?m)^\s*{re.escape(stream_upper)}\s*:\s*mute\s*=\s*(\d+)\s+minLevel\s*=\s*(\d+)\s+maxLevel\s*=\s*(\d+)",
+        raw_dump,
+    )
+    available = bool(m_lvl or m_cfg)
+    level = int(m_lvl.group(1)) if m_lvl else 0
+    muted_flag = int(m_cfg.group(1)) if m_cfg else 1
+    max_level = int(m_cfg.group(3)) if m_cfg else 15
+    speaker_enabled = bool(available and level > 0 and muted_flag == 0)
+    reason = "ok"
+    if not available:
+        reason = "volume_dump_unavailable"
+    elif muted_flag != 0:
+        reason = f"stream_{stream_upper.lower()}_mute_flag_set"
+    elif level <= 0:
+        reason = f"stream_{stream_upper.lower()}_volume_zero"
+    return {
+        "available": available,
+        "stream": stream_upper,
+        "level": level,
+        "max_level": max_level,
+        "muted_flag": muted_flag,
+        "speaker_enabled": speaker_enabled,
+        "reason": reason,
+    }
+
+
 def merge_audio_probes(
     sa3009: dict[str, Any],
     sa3001: dict[str, Any] | None = None,
+    sa3009_volume: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Combine SA 3009 policy dump and SA 3001 HPAE hardware sink dump fail-closed."""
+    """Combine SA 3009 policy dump, SA 3001 HPAE hardware sink dump, and system stream volume fail-closed."""
     out = dict(sa3009)
     if sa3001 and sa3001.get("available"):
         out["hpae_sa3001"] = sa3001
@@ -360,6 +396,12 @@ def merge_audio_probes(
         out["hpae_verified"] = bool(sa3001.get("active"))
     else:
         out["hpae_verified"] = False
+    if sa3009_volume is not None:
+        out["system_volume"] = sa3009_volume
+        out["speaker_enabled"] = bool(sa3009_volume.get("speaker_enabled"))
+        if not out["speaker_enabled"]:
+            out["active"] = False
+            out["muted_reason"] = str(sa3009_volume.get("reason") or "system_stream_muted")
     return out
 
 
