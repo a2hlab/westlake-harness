@@ -45,7 +45,8 @@ class TestR5zJourneys(unittest.TestCase):
         # Guard 1: bg_fg_check retries transient splash/wallpaper and refuses ANY visual anomaly (e.g., FLAG_SECURE black screen)
         m_bg = re.search(r"def bg_fg_check\(.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m_bg)
-        self.assertIn('("blurred_wallpaper", "dead_white_void")', m_bg.group(0))
+        self.assertIn('"blurred_wallpaper"', m_bg.group(0))
+        self.assertIn('"dead_white_void"', m_bg.group(0))
         self.assertIn('not bg_anom.get("anomalous")', m_bg.group(0))
         # Guard 2: Le Monde exercises live OH 7.0 system Back (uinput -K -d 2 -u 2) and refuses GDPR cookie wall
         m_lm = re.search(r"def journey_lemonde_news\(.*?(?=\ndef )", src, re.S)

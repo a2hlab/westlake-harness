@@ -378,6 +378,10 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cmd += ["--preset", effective_preset]
     if args.l4_only:
         cmd += ["--only", args.l4_only]
+    if getattr(args, "l4_auto_install", False):
+        cmd += ["--auto-install"]
+    if getattr(args, "l4_cleanup_installed", False):
+        cmd += ["--cleanup-installed"]
     summary_path = l4_dir / "summary.json"
     rc, summary = run_with_summary(cmd, summary_path, "L4")
     return {
@@ -583,6 +587,8 @@ def main() -> int:
     ap.add_argument("--l3-limit", type=int, default=0)
     ap.add_argument("--l4-preset", default=None)
     ap.add_argument("--l4-only", default="")
+    ap.add_argument("--l4-auto-install", action="store_true", help="Pass --auto-install to L4 runner (avoids pre-L2 bm install races)")
+    ap.add_argument("--l4-cleanup-installed", action="store_true", help="Pass --cleanup-installed to L4 runner")
     ap.add_argument("--soak-cycles", type=int, default=3)
     ap.add_argument("--strict-exit", action="store_true", help="Exit 1 when overall_passed is False")
     ap.add_argument("--out", type=Path, required=True)
