@@ -242,8 +242,16 @@ def resolve_l2_selection(l2_only: str, l2_preset: str) -> list[str]:
     return []
 
 
-def keep_screen_awake(hdc: str, serial: str) -> None:
-    """Wake display, extend timeout, and swipe-dismiss lockscreen if SCBScreenLock is visible."""
+def is_wms_screen_locked(wms_dump: str) -> bool:
+    """Return True iff SCBScreenLock appears in the active visible WMS section above the separator."""
+    top_section = (wms_dump or "").split(
+        "---------------------------------------------------------------------------------------", 1
+    )[0]
+    return "SCBScreenLock" in top_section
+
+
+def keep_screen_awake(hdc: str, serial: str, *, max_unlock_attempts: int = 3) -> bool:
+    """Wake display, extend timeout, and verify SCBScreenLock is dismissed with bounded retries."""
     hdc_shell(
         hdc,
         serial,
@@ -251,11 +259,16 @@ def keep_screen_awake(hdc: str, serial: str) -> None:
         "power-shell timeout -o 86400000 >/dev/null 2>&1",
         timeout=15,
     )
-    wms = hdc_shell(hdc, serial, "hidumper -s WindowManagerService -a -a", timeout=12)
-    # Only swipe-unlock if SCBScreenLock is actually in the active visible section (above '---' separator)
-    top_section = wms.split("---------------------------------------------------------------------------------------", 1)[0]
-    if "SCBScreenLock" in top_section:
-        hdc_shell(hdc, serial, "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1; sleep 1", timeout=12)
+    time.sleep(0.6)
+    for attempt in range(max(1, max_unlock_attempts)):
+        wms = hdc_shell(hdc, serial, "hidumper -s WindowManagerService -a -a", timeout=12)
+        if not is_wms_screen_locked(wms):
+            return True
+        # Swipe straight up across the center to dismiss OHOS 7.0 SCBScreenLock, then re-verify
+        hdc_shell(hdc, serial, "uinput -T -m 540 2000 540 500 200 >/dev/null 2>&1", timeout=12)
+        time.sleep(1.0)
+    wms_final = hdc_shell(hdc, serial, "hidumper -s WindowManagerService -a -a", timeout=12)
+    return not is_wms_screen_locked(wms_final)
 
 
 def run_l2(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
@@ -384,14 +397,16 @@ def run_l4(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         cmd += ["--cleanup-installed"]
     summary_path = l4_dir / "summary.json"
     rc, summary = run_with_summary(cmd, summary_path, "L4")
+    journeys = [
+        {"journey": j["journey"], "package": j["package"], "verdict": j["verdict"], "why": j["why"]}
+        for j in summary.get("journeys", [])
+    ]
     return {
         "rc": rc,
         "preset": effective_preset,
         "counts": summary.get("counts", {}),
-        "journeys": [
-            {"journey": j["journey"], "package": j["package"], "verdict": j["verdict"], "why": j["why"]}
-            for j in summary.get("journeys", [])
-        ],
+        "failure_buckets": l4_conf.summarize_failure_buckets(journeys),
+        "journeys": journeys,
         "summary_json": str(summary_path),
     }
 
@@ -561,6 +576,15 @@ def render_markdown(card: dict[str, Any]) -> str:
     if "L4" in card:
         lines.append(f"## L4 — Deep Functional End-to-End Journeys (`{card['L4'].get('preset') or 'custom'}`)")
         lines.append(f"- Verdict counts: `{json.dumps(card['L4']['counts'])}`")
+        fb = card["L4"].get("failure_buckets") or {}
+        if fb:
+            lines.append(
+                f"- Failure taxonomy (strict; `APP_WORKING_UI_SCRIPT_BLOCKED` never counts as PASS): "
+                f"`PASS={fb.get('pass_count', 0)}`, "
+                f"`PLATFORM_DEFECT={fb.get('platform_defect_count', 0)}`, "
+                f"`APP_WORKING_UI_SCRIPT_BLOCKED={fb.get('ui_script_blocked_count', 0)}`, "
+                f"`EXTERNAL_GATE={fb.get('external_gate_count', 0)}`"
+            )
         lines.append("")
         lines.append("| Journey | Package | Verdict | Evidence |")
         lines.append("| :--- | :--- | :--- | :--- |")

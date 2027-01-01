@@ -243,3 +243,29 @@ def summarize_scorecard_confidence(apps: list[dict[str, Any]]) -> dict[str, Any]
         "l3_same_pid_pass_ratio_pct": round((same_pid_pass / max(1, len(pass_apps))) * 100.0, 2),
         "l3_non_blank_pass_ratio_pct": round((non_blank_pass / max(1, len(pass_apps))) * 100.0, 2),
     }
+
+
+def summarize_failure_buckets(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Partition L4 journey outcomes into PASS / APP_WORKING_UI_SCRIPT_BLOCKED / EXTERNAL_GATE / PLATFORM_DEFECT."""
+    import l4_oracles as _oracles
+
+    buckets: dict[str, list[str]] = {
+        "PASS": [],
+        "APP_WORKING_UI_SCRIPT_BLOCKED": [],
+        "EXTERNAL_GATE": [],
+        "PLATFORM_DEFECT": [],
+    }
+    for row in rows or []:
+        verdict = str(row.get("verdict") or "")
+        detail = str(row.get("why") or "")
+        label = str(row.get("journey") or row.get("package") or "unknown")
+        b = _oracles.classify_failure_bucket(verdict, detail)
+        buckets.setdefault(b, []).append(label)
+    return {
+        "counts": {k: len(v) for k, v in buckets.items()},
+        "items": buckets,
+        "platform_defect_count": len(buckets["PLATFORM_DEFECT"]),
+        "ui_script_blocked_count": len(buckets["APP_WORKING_UI_SCRIPT_BLOCKED"]),
+        "external_gate_count": len(buckets["EXTERNAL_GATE"]),
+        "pass_count": len(buckets["PASS"]),
+    }
