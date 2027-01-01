@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hk1000_journey as hk  # noqa: E402
 import l4_ocr  # noqa: E402
 import l4_oracles as oracles  # noqa: E402
+import ui_state_driver  # noqa: E402
 
 KEYCODE_ENTER = 2054
 
@@ -472,14 +473,20 @@ def bg_fg_check(dev: FunctionalDevice, pkg: str, ability: str, orig_pid: int | N
     std = hk.image_stddev(out_shot)
     bg_anom = oracles.detect_visual_anomaly(out_shot) if std is not None else {"anomalous": True, "kind": "empty"}
     if std is None or bg_anom.get("kind") in ("blurred_wallpaper", "dead_white_void", "blank_low_stddev", "dead_black_void"):
-        # Retry once if RenderService surface capture returned transiently empty, blurred
-        # SceneBoard transition wallpaper, or a transient launcher-trampoline/black redraw during BG/FG resume.
-        if bg_anom.get("kind") == "blurred_wallpaper":
-            dev.shell(f"aa start -b '{pkg}' -a '{ability}' >/dev/null 2>&1", timeout=12)
-        time.sleep(2.8)
-        dev.screenshot(out_shot)
-        std = hk.image_stddev(out_shot)
-        bg_anom = oracles.detect_visual_anomaly(out_shot) if std is not None else {"anomalous": True, "kind": "empty"}
+        # Retry up to 3 times if RenderService surface capture returned transiently empty, blurred
+        # SceneBoard transition wallpaper, or a transient launcher-trampoline/black redraw during BG/FG resume
+        # (heavy apps like Wikipedia can take ~7-8s in Fragment.dispatchResume before relayout VISIBLE).
+        # Avoid re-sending aa start on attempt 0 when fg_pkg == pkg so we don't interrupt an active onResume.
+        for _retry_i in range(3):
+            if bg_anom.get("kind") == "blurred_wallpaper" and (_retry_i >= 1 or fg_pkg != pkg):
+                dev.shell(f"aa start -b '{pkg}' -a '{resume_ability}' >/dev/null 2>&1", timeout=12)
+            time.sleep(3.0)
+            fg_pkg, fg_id = dev.foreground_info()
+            dev.screenshot(out_shot)
+            std = hk.image_stddev(out_shot)
+            bg_anom = oracles.detect_visual_anomaly(out_shot) if std is not None else {"anomalous": True, "kind": "empty"}
+            if std is not None and bg_anom.get("kind") not in ("blurred_wallpaper", "dead_white_void", "blank_low_stddev", "dead_black_void"):
+                break
     same_pid = bool(orig_pid is not None and (pid_ret == orig_pid or orig_pid in live_pids))
     return {
         "in_front": fg_pkg == pkg,
@@ -800,7 +807,15 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
         dev.tap(*(sp[:2] if sp else (dev.width // 2, int(dev.height * 0.152))))
         time.sleep(1.8)
     # Verify the actual SearchActivity EditText is open (Wikipedia SearchActivity cold-launch can take 6-12s!)
-    for _focus_i in range(4):
+    # First wait up to 10s for the tap above to launch SearchActivity before ever tapping a second time,
+    # so we don't stack two SearchActivity instances on top of each other.
+    for _wait_init in range(5):
+        fg_pkg, fg_id = dev.foreground_info()
+        views_pre = dev.dump_view_tree(fg_id or aid)
+        if any(v.get("id") == "search_src_text" or "edittext" in (v.get("cls") or "").lower() for v in views_pre):
+            break
+        time.sleep(2.0)
+    for _focus_i in range(3):
         fg_pkg, fg_id = dev.foreground_info()
         views_pre = dev.dump_view_tree(fg_id or aid)
         has_search_input = any(
@@ -844,49 +859,93 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     time.sleep(1.0)
     dev.input_text("hong kong", xy=None, press_enter=True)
     shot_search = jdir / "03_search_results.jpeg"
-    # Poll up to 10s for Wikipedia HTTPS search results to arrive (past the progress bar!)
+    # Poll up to 12s for Wikipedia HTTPS search results to arrive (past the progress bar!).
+    # If SearchActivity still shows "Recent searches: hong kong" (IME didn't commit), tap the
+    # recent-search entry once so live HTTPS results populate before Step C.
     vt_search: list[str] = []
     ocr_search_txt = ""
     views_res: list[dict[str, Any]] = []
-    for _sr_i in range(5):
+    _tapped_recent = False
+    _result_desc_rx = r"(special administrative region|international airport|university of hong kong|disneyland|tramways|telecommunications|cantonese|protests|passport)"
+    for _sr_i in range(6):
         time.sleep(2.2)
         dev.screenshot(shot_search)
         fg_pkg, fg_id = dev.foreground_info()
         views_res = dev.dump_view_tree(fg_id or aid)
         vt_search = hk.extract_vt_texts(views_res, 20)
         ocr_search_txt, _ = l4_ocr.extract_ocr_text(shot_search)
-        # Require at least one result description/title beyond the search query box itself
-        if re.search(r"(special administrative region|telecommunications|cantonese|city|island|protests|passport|territory)", f"{' | '.join(vt_search)} | {ocr_search_txt}", re.I):
+        combined_sr = f"{' | '.join(vt_search)} | {ocr_search_txt}"
+        if re.search(_result_desc_rx, combined_sr, re.I):
             break
+        if (not _tapped_recent) and _sr_i >= 1 and re.search(r"recent searches", combined_sr, re.I):
+            recent_hit = dev.find_vt_or_ocr(
+                views_res,
+                shot_search,
+                r"^hong kong$",
+                min_y=int(dev.height * 0.16),
+                max_y=int(dev.height * 0.50),
+                prefer="top",
+            )
+            if recent_hit:
+                dev.tap(recent_hit[0], recent_hit[1])
+                _tapped_recent = True
     has_hk_result = any("hong kong" in t.lower() for t in vt_search) or ("hong kong" in ocr_search_txt.lower())
 
     # Step C: Tap first search result -> verify ObservableWebView article opens & scrolls (never onboarding!)
     in_article_already = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_res)
     if not in_article_already and fg_pkg == pkg:
+        # Prefer the result subtitle ("Special administrative region...") so we never tap the
+        # Search EditText or a "Recent searches" row by mistake.
         res_hit = dev.find_vt_or_ocr(
             views_res,
             shot_search,
-            r"^(hong kong|special administrative region)",
+            r"(special administrative region|international airport|university of hong kong)",
             min_y=int(dev.height * 0.14),
             max_y=int(dev.height * 0.65),
+            prefer="top",
+        ) or dev.find_vt_or_ocr(
+            views_res,
+            shot_search,
+            r"^hong kong$",
+            min_y=int(dev.height * 0.14),
+            max_y=int(dev.height * 0.55),
             prefer="top",
         )
         tap_res_xy = res_hit[:2] if res_hit else (dev.width // 2, int(dev.height * 0.22))
         dev.tap(*tap_res_xy)
-        time.sleep(4.5)
+        # Wait up to 24s for PageActivity + cold Chromium WebView init to finish attaching
+        # (breaks immediately on first match when warm; cold WebView init after heavy L3
+        # runs can take 15-20s for Fragment dispatchResume + VRI[PageActivity] first draw).
+        for _art_w in range(12):
+            time.sleep(2.0)
+            fg_pkg, fg_id = dev.foreground_info()
+            views_art = dev.dump_view_tree(fg_id or aid)
+            vt_art_w = hk.extract_vt_texts(views_art, 20)
+            if (
+                any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_art)
+                or any(t.lower() in ("find in article", "contents") for t in vt_art_w)
+            ):
+                break
 
-    # Dismiss 'Got it' toolbar tooltip if shown on article page
-    fg_pkg, fg_id = dev.foreground_info()
-    views_art = dev.dump_view_tree(fg_id or aid)
-    got_it = dev.find_vt(views_art, text_rx=r"^got it$")
-    if got_it:
-        dev.tap(*center_of(got_it))
-        time.sleep(1.0)
-        views_art = dev.dump_view_tree(fg_id or aid)
-    article_vt_confirmed = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_art)
-
+    # Wait up to 10s for PageActivity's WebView body text (past the top loading progress bar
+    # and hero Bauhinia flag banner) to finish painting, and dismiss any 'Got it' toolbar popup.
     shot_art1 = jdir / "04_article.jpeg"
-    dev.screenshot(shot_art1)
+    ocr_art_txt = ""
+    for _body_w in range(4):
+        time.sleep(2.5)
+        dev.screenshot(shot_art1)
+        fg_pkg, fg_id = dev.foreground_info()
+        views_art = dev.dump_view_tree(fg_id or aid)
+        got_it = dev.find_vt_or_ocr(views_art, shot_art1, r"^got it$", min_y=60, max_y=int(dev.height * 0.50), prefer="top")
+        if got_it:
+            dev.tap(got_it[0], got_it[1])
+            time.sleep(1.0)
+            dev.screenshot(shot_art1)
+            views_art = dev.dump_view_tree(fg_id or aid)
+        ocr_art_txt, _ = l4_ocr.extract_ocr_text(shot_art1)
+        if "hong kong" in ocr_art_txt.lower() or "special administrative region" in ocr_art_txt.lower():
+            break
+    article_vt_confirmed = any(v.get("id") in ("page_web_view", "page_save", "page_header_view") for v in views_art)
     art_diff = region_rms_diff(shot_feed, shot_art1)
 
     dev.scroll_up()
@@ -896,7 +955,6 @@ def journey_wikipedia_search_read(dev: FunctionalDevice, out_root: Path) -> dict
     shot_art2 = jdir / "05_article_scrolled.jpeg"
     dev.screenshot(shot_art2)
     scroll_diff = region_rms_diff(shot_art1, shot_art2)
-    ocr_art_txt, _ = l4_ocr.extract_ocr_text(shot_art1)
     ocr_art2_txt, _ = l4_ocr.extract_ocr_text(shot_art2)
     stuck_on_onboarding = bool(wiki_onboard_re.search(f"{ocr_art_txt} | {ocr_art2_txt}"))
     ocr_art_has_hk = "hong kong" in f"{ocr_art_txt} {ocr_art2_txt}".lower()
@@ -7327,32 +7385,24 @@ def journey_digital_compass(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     ability = dev.resolve_main_ability(pkg) or "com.compassfree.digitalcompass.forandroid.app.MainActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
     time.sleep(6.5)
-    dev.allow_oh_permission_dialogs(max_dialogs=2)
 
-    dismissed, _, _ = _dismiss_generic_onboarding(
-        dev, pkg, aid, jdir,
-        extra_rx=r"^(accept|agree|continue|ok|allow|skip|not now|no thanks|close|got it|next|done|dismiss)$",
-        max_steps=6,
+    drv = ui_state_driver.run_device_ui_driver(
+        dev,
+        pkg,
+        aid,
+        jdir,
+        ocr_module=l4_ocr,
+        max_steps=8,
+        max_repeats=2,
+        live_domain_hints=("compass", "north", "south", "east", "west", "magnetic", "heading", "level", "°"),
+        post_action_sleep_s=2.6,
+        shot_prefix="00_compass_drv",
     )
-    time.sleep(2.0)
+    dismissed = list(drv.actions_taken)
+    time.sleep(1.5)
     shot_home = jdir / "01_compass.jpeg"
     dev.screenshot(shot_home)
     ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
-    # Dismiss "Choose language" first-run screen (blue checkmark at top-right)
-    if re.search(r"choose language", ocr_home, re.I):
-        dev.tap(int(dev.width * 0.89), int(dev.height * 0.08))
-        dismissed.append("tap:choose_lang_check")
-        time.sleep(3.5)
-        dev.allow_oh_permission_dialogs(max_dialogs=2)
-        dev.screenshot(shot_home)
-        ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
-    # If the "START LIKE A PRO" paywall is still up, close it via top-left X
-    if re.search(r"(start like a pro|unlock all features)", ocr_home, re.I):
-        dev.tap(int(dev.width * 0.073), int(dev.height * 0.078))
-        dismissed.append("tap:pro_paywall_x_post")
-        time.sleep(2.5)
-        dev.screenshot(shot_home)
-        ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
 
     fg_h, fg_idh = dev.foreground_info()
     views_h = dev.dump_view_tree(fg_idh or aid)
@@ -7375,11 +7425,22 @@ def journey_digital_compass(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     dev.screenshot(shot_mode)
     mode_diff = region_rms_diff(shot_home, shot_mode) or 0.0
 
-    # Dismiss secondary upsell if switching tabs opened one, else interact with another control
+    # If switching tabs triggered a secondary paywall/ad overlay, let generic UiStateDriver dismiss it once
     ocr_m, _ = l4_ocr.extract_ocr_text(shot_mode)
-    if re.search(r"(start like a pro|unlock all features)", ocr_m, re.I):
-        dev.tap(int(dev.width * 0.073), int(dev.height * 0.078))
-        time.sleep(2.0)
+    post_obs = ui_state_driver.classify_ui_state(
+        dev.dump_view_tree(dev.foreground_info()[1] or aid), ocr_m, dev.width, dev.height
+    )
+    if post_obs.state in (
+        ui_state_driver.STATE_PAYWALL_CLOSE,
+        ui_state_driver.STATE_AD_INTERSTITIAL,
+        ui_state_driver.STATE_PERMISSION_DIALOG,
+    ):
+        drv2 = ui_state_driver.run_device_ui_driver(
+            dev, pkg, aid, jdir, ocr_module=l4_ocr, max_steps=3, max_repeats=2,
+            live_domain_hints=("compass", "north", "magnetic", "level", "°"),
+            post_action_sleep_s=2.0, shot_prefix="02_compass_post",
+        )
+        dismissed.extend(drv2.actions_taken)
         dev.tap(int(dev.width * 0.25), int(dev.height * 0.90))
         time.sleep(2.2)
         dev.screenshot(shot_mode)
@@ -7395,26 +7456,26 @@ def journey_digital_compass(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     combined = f"{' '.join(vt_home)} {' '.join(vt_after)} {ocr_home} {ocr_after}".lower()
-    after_low = f"{' '.join(vt_after)} {ocr_after}".lower()
-    paywall_stuck = bool(re.search(r"(start like a pro|unlock all features|choose language|default english)", after_low, re.I))
-    domain_hit = (not paywall_stuck) and any(k in combined for k in ("compass", "°", "north", "south", "east", "west", "magnetic", "heading", "altitude", "level", "sensor", "μt", "ut"))
+    final_obs = ui_state_driver.classify_ui_state(views_after, ocr_after, dev.width, dev.height)
+    overlay_stuck = final_obs.state in ui_state_driver.BLOCKING_OVERLAY_STATES
+    domain_hit = (not overlay_stuck) and any(k in combined for k in ("compass", "°", "north", "south", "east", "west", "magnetic", "heading", "altitude", "level", "sensor", "μt", "ut"))
     interacted = mode_diff >= 6.0
-    if paywall_stuck:
-        verdict, why = "BLOCKED_PAYWALL", "BLOCKED_PAYWALL: stuck on subscription upsell (refusing false pass)"
-    else:
-        verdict, why = oracles.evaluate_journey_verdict(
-            pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
-            faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
-            bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
-            vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
-            functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
-            functional_detail=f"Digital Compass live sensor dial + {nav_label} interaction verified (mode_diff={mode_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
-        )
+    verdict, why = oracles.evaluate_journey_verdict(
+        pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
+        faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
+        bg_fg_ok=bool(ret.get("in_front") and ret.get("alive") and ret.get("same_pid") and ret.get("non_blank")),
+        vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
+        functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
+        functional_detail=f"Digital Compass live sensor dial + {nav_label} interaction verified (mode_diff={mode_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+        ui_script_blocked=bool(drv.ui_script_blocked or overlay_stuck),
+        ui_script_block_reason=f"APP_WORKING_UI_SCRIPT_BLOCKED: overlay={final_obs.state} driver={drv.stopped_reason} (same_pid=True, 0 faults, BG/FG OK)",
+    )
     res = {
         "journey": name, "package": pkg, "vertical": "Sensor Utility / Digital Compass",
         "verdict": verdict, "why": why,
-        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "nav_hit": nav_label,
-                  "mode_diff": mode_diff, "domain_hit": domain_hit, "paywall_stuck": paywall_stuck,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "driver_state": drv.final_state,
+                  "driver_reason": drv.stopped_reason, "nav_hit": nav_label,
+                  "mode_diff": mode_diff, "domain_hit": domain_hit, "overlay_stuck": overlay_stuck,
                   "visual_anomaly": vis_anom, "vt_home_sample": vt_home[:10], "vt_after_sample": vt_after[:10],
                   "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},
         "hilog_errors": errs, "faults": faults, "hero_shot": str(shot_mode),
@@ -8799,52 +8860,29 @@ def journey_apps_r_calculator(dev: FunctionalDevice, out_root: Path) -> dict[str
 
     ability = dev.resolve_main_ability(pkg) or "apps.r.calculator.Theme.LightGreen"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
-    # Wait past cold-start SplashScreenHandoff + ZipoApps PremiumHelper upsell until keypad renders
-    views1: list[dict[str, Any]] = []
-    dismissed: list[str] = []
-    for _ in range(13):
-        time.sleep(2.0)
-        dev.allow_oh_permission_dialogs(max_dialogs=1)
-        _, fg_id1 = dev.foreground_info()
-        views1 = dev.dump_view_tree(fg_id1 or aid)
-        vt_blob = " ".join(hk.extract_vt_texts(views1, 25)).lower()
-        if "start like a pro" in vt_blob or "unlock all features" in vt_blob:
-            close_btn = dev.find_vt(views1, text_rx=r"^close button$") or dev.find_vt(views1, id_rx=r"close")
-            if close_btn:
-                dev.tap(*center_of(close_btn))
-                dismissed.append("vt:Close button")
-            else:
-                dev.tap(int(dev.width * 0.075), int(dev.height * 0.038))
-                dismissed.append("tap:pro_paywall_x_top")
-            time.sleep(2.2)
-            continue
-        if dev.find_vt(views1, text_rx=r"^8$") and dev.find_vt(views1, text_rx=r"^=$"):
-            break
-
-    d_more, _, _ = _dismiss_generic_onboarding(
-        dev, pkg, aid, jdir,
-        extra_rx=r"^(accept|agree|ok|skip|not now|no thanks|close|close button|got it|next|done|dismiss)$",
-        max_steps=4,
+    # Wait briefly for SplashScreenHandoff, then drive past ZipoApps paywall/consent via generic UiStateDriver
+    time.sleep(4.5)
+    drv = ui_state_driver.run_device_ui_driver(
+        dev,
+        pkg,
+        aid,
+        jdir,
+        ocr_module=l4_ocr,
+        max_steps=10,
+        max_repeats=2,
+        live_domain_hints=("sin", "cos", "tan", "deg", "rad", "ac"),
+        target_ready_fn=lambda v, _o: bool(
+            dev.find_vt(v, text_rx=r"^8$") and dev.find_vt(v, text_rx=r"^=$")
+        ),
+        post_action_sleep_s=2.2,
+        shot_prefix="00_calc_drv",
     )
-    dismissed.extend(d_more)
-    time.sleep(1.2)
+    dismissed = list(drv.actions_taken)
+    time.sleep(1.0)
     shot_init = jdir / "01_init.jpeg"
     dev.screenshot(shot_init)
-    ocr_init, _ = l4_ocr.extract_ocr_text(shot_init)
     _, fg_id1 = dev.foreground_info()
     views1 = dev.dump_view_tree(fg_id1 or aid)
-    if re.search(r"(start like a pro|unlock all features)", f"{' '.join(hk.extract_vt_texts(views1, 25))} {ocr_init}", re.I):
-        close_btn = dev.find_vt(views1, text_rx=r"^close button$") or dev.find_vt(views1, id_rx=r"close")
-        if close_btn:
-            dev.tap(*center_of(close_btn))
-            dismissed.append("vt:Close button_post")
-        else:
-            dev.tap(int(dev.width * 0.075), int(dev.height * 0.038))
-            dismissed.append("tap:pro_paywall_x_top_post")
-        time.sleep(2.5)
-        dev.screenshot(shot_init)
-        _, fg_id1 = dev.foreground_info()
-        views1 = dev.dump_view_tree(fg_id1 or aid)
 
     # Real interactive calculation: 8 * 9 = 72 (apps.r.calculator computes live preview 72 on 8 x 9;
     # check live 72 BEFORE tapping '=' because the free version fires a full-screen AdMob ad on '=')
@@ -8883,10 +8921,17 @@ def journey_apps_r_calculator(dev: FunctionalDevice, out_root: Path) -> dict[str
             views_after = dev.dump_view_tree(fg_ida or aid)
             vt_after = hk.extract_vt_texts(views_after, 25)
             ocr_after, _ = l4_ocr.extract_ocr_text(shot_res)
-    # If an ad interstitial popped up mid-calculation, dismiss via OH 7.0 system Back and re-verify
-    if not re.search(r"\b72\b", f"{' '.join(vt_after)} {ocr_after}") and re.search(r"(install|google play|ad|don't worry)", ocr_after, re.I):
-        dev.shell("uinput -K -d 2 -u 2", timeout=10)
-        time.sleep(2.2)
+    # If an ad/paywall interstitial popped up mid-calculation, dismiss via generic UiStateDriver
+    mid_obs = ui_state_driver.classify_ui_state(views_after, ocr_after, dev.width, dev.height)
+    if not re.search(r"\b72\b", f"{' '.join(vt_after)} {ocr_after}") and mid_obs.state in (
+        ui_state_driver.STATE_AD_INTERSTITIAL,
+        ui_state_driver.STATE_PAYWALL_CLOSE,
+    ):
+        drv_mid = ui_state_driver.run_device_ui_driver(
+            dev, pkg, aid, jdir, ocr_module=l4_ocr, max_steps=3, max_repeats=2,
+            post_action_sleep_s=2.0, shot_prefix="02_calc_ad",
+        )
+        dismissed.extend(drv_mid.actions_taken)
         dev.screenshot(shot_res)
         calc_diff = region_rms_diff(shot_init, shot_res) or 0.0
         fg_after, fg_ida = dev.foreground_info()
@@ -8901,6 +8946,7 @@ def journey_apps_r_calculator(dev: FunctionalDevice, out_root: Path) -> dict[str
 
     combined = f"{' '.join(vt_after)} {ocr_after}"
     got_72 = bool(re.search(r"\b72\b", combined))
+    final_obs = ui_state_driver.classify_ui_state(views_after, ocr_after, dev.width, dev.height)
     interacted = len(tapped) >= 3 and got_72 and calc_diff >= 2.0
     verdict, why = oracles.evaluate_journey_verdict(
         pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
@@ -8909,11 +8955,14 @@ def journey_apps_r_calculator(dev: FunctionalDevice, out_root: Path) -> dict[str
         vt_texts=vt_after, visual_anomaly=vis_anom,
         functional_ok=bool(interacted and not vis_anom.get("anomalous")),
         functional_detail=f"Scientific Calculator 8*9=72 verified (tapped={tapped}, got_72={got_72}, diff={calc_diff:.1f}, std={vis_anom['content_stddev']}, same_pid=True)",
+        ui_script_blocked=bool(drv.ui_script_blocked or final_obs.state in ui_state_driver.BLOCKING_OVERLAY_STATES),
+        ui_script_block_reason=f"APP_WORKING_UI_SCRIPT_BLOCKED: overlay={final_obs.state} driver={drv.stopped_reason} (same_pid=True, 0 faults, BG/FG OK)",
     )
     res = {
         "journey": name, "package": pkg, "vertical": "Productivity / Scientific Calculator (Apps.r)",
         "verdict": verdict, "why": why,
-        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "tapped": tapped,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "driver_state": drv.final_state,
+                  "driver_reason": drv.stopped_reason, "tapped": tapped,
                   "got_72": got_72, "calc_diff": calc_diff, "visual_anomaly": vis_anom,
                   "vt_after_sample": vt_after[:10], "fg_after": fg_after,
                   "same_pid_after": pid_after == pid, "bg_fg_return": ret},
@@ -11955,23 +12004,41 @@ def journey_hkbus_eta_open(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     vt_home = hk.extract_vt_texts(views_h, 25)
     ocr_home, _ = l4_ocr.extract_ocr_text(shot_home)
 
-    # Scroll live HK Bus route list
-    dev.scroll_up()
+    # Scroll live HK Bus route list strictly inside the upper route pane (y=0.52 -> 0.28),
+    # staying above the fixed route-number keypad that occupies the bottom half (y>=0.58).
+    dev.swipe(int(dev.width * 0.50), int(dev.height * 0.52), int(dev.width * 0.50), int(dev.height * 0.28), 400)
     time.sleep(2.0)
     shot_scroll = jdir / "03_scrolled.jpeg"
     dev.screenshot(shot_scroll)
     scroll_diff = region_rms_diff(shot_home, shot_scroll) or 0.0
 
-    # Open a live bus route to view its stops & live ETA
-    dev.tap(int(dev.width * 0.50), int(dev.height * 0.42))
-    time.sleep(3.5)
+    # Open a live bus route from the visible route list to view its stops & live ETA.
+    # On cold launch without GMS Chimera maps_dynamite, Compose's pre-Chimera fallback
+    # during first measure can take ~4s before rendering the route-detail frame, so wait
+    # until the detail view paints (bounded to 8s) before capturing and testing Back.
+    views_s = dev.dump_view_tree(dev.foreground_info()[1] or aid)
+    route_hit = dev.find_vt(
+        views_s,
+        text_rx=r"(To |Tai O|Mui Wo|Kowloon|Sai Kung|Star Ferry|Chuk Yuen|Happy Valley|Central|Ferry|Estate|Station|Terminus)",
+        min_y=int(dev.height * 0.28),
+        max_y=int(dev.height * 0.54),
+    )
+    if route_hit:
+        dev.tap(route_hit["x"] + route_hit["w"] // 2, route_hit["y"] + route_hit["h"] // 2)
+    else:
+        dev.tap(int(dev.width * 0.45), int(dev.height * 0.42))
     shot_detail = jdir / "04_route_detail.jpeg"
-    dev.screenshot(shot_detail)
-    detail_diff = region_rms_diff(shot_scroll, shot_detail) or 0.0
+    detail_diff = 0.0
+    for _ in range(4):
+        time.sleep(2.5)
+        dev.screenshot(shot_detail)
+        detail_diff = region_rms_diff(shot_scroll, shot_detail) or 0.0
+        if detail_diff >= 20.0:
+            break
 
     # Exercise live OH 7.0 system Back key back to route list
     dev.shell("uinput -K -d 2 -u 2", timeout=10)
-    time.sleep(2.2)
+    time.sleep(2.5)
     shot_back = jdir / "05_system_back.jpeg"
     dev.screenshot(shot_back)
     back_diff = region_rms_diff(shot_detail, shot_back) or 0.0
@@ -11981,7 +12048,7 @@ def journey_hkbus_eta_open(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     vt_after = hk.extract_vt_texts(views_after, 25)
     ocr_detail, _ = l4_ocr.extract_ocr_text(shot_detail)
     ocr_back, _ = l4_ocr.extract_ocr_text(shot_back)
-    hero_shot = shot_detail if detail_diff >= 6.0 else shot_scroll
+    hero_shot = shot_detail if detail_diff >= 20.0 else shot_scroll
     vis_anom = oracles.detect_visual_anomaly(hero_shot)
     pid_after = dev.pid_of(pkg)
     ret = bg_fg_check(dev, pkg, ability, pid, jdir / "06_bg_fg.jpeg")
@@ -11990,7 +12057,7 @@ def journey_hkbus_eta_open(dev: FunctionalDevice, out_root: Path) -> dict[str, A
     combined = f"{' '.join(vt_home)} {' '.join(vt_after)} {ocr_home} {ocr_detail} {ocr_back}".lower()
     still_no_gps = "unable to read your location" in ocr_detail.lower() and scroll_diff < 5.0
     domain_hit = any(k in combined for k in ("bus", "eta", "route", "kmb", "ctb", "nlb", "mtr", "stop", "min", "search", "hong kong", "central", "kowloon", "ferry", "star", "巴士", "到站", "路線", "車站"))
-    interacted = not still_no_gps and (scroll_diff >= 5.0 or detail_diff >= 8.0) and (detail_diff >= 6.0 or back_diff >= 8.0)
+    interacted = not still_no_gps and (scroll_diff >= 5.0 or detail_diff >= 20.0) and (detail_diff >= 20.0 or back_diff >= 20.0)
     verdict, why = oracles.evaluate_journey_verdict(
         pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
         faults=faults, fatal_exception=bool(errs.get("FATAL_EXCEPTION")),
@@ -12376,69 +12443,23 @@ def journey_weather_channel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     ability = dev.resolve_main_ability(pkg) or "com.weather.Weather.app.SplashScreenActivity"
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
     time.sleep(10.0)
-    dev.allow_oh_permission_dialogs(max_dialogs=2)
 
-    dismissed: list[str] = []
-    for step_i in range(12):
-        fg_s, fg_ids = dev.foreground_info()
-        if fg_s != pkg:
-            break
-        views_s = dev.dump_view_tree(fg_ids or aid)
-        shot_s = jdir / f"00_onboard{step_i}.jpeg"
-        dev.screenshot(shot_s)
-        ocr_s, _ = l4_ocr.extract_ocr_text(shot_s)
-        blob_s = f"{' '.join(hk.extract_vt_texts(views_s, 25))} {ocr_s}".lower()
-        if ("content tailored to" in blob_s or "set and save the app" in blob_s) and "not right now" not in blob_s:
-            dev.scroll_up()
-            dismissed.append("scroll:twc_slide2")
-            time.sleep(2.8)
-            continue
-        btn = dev.find_vt_or_ocr(
-            views_s, shot_s,
-            r"^(skip for now|not right now|keep notifications off|i understand|understand|agree and continue|accept|accept all|agree|continue|skip|not now|no thanks|maybe later|later|ok|close|got it|done|dismiss|allow)$",
-            prefer="bottom",
-        )
-        if btn and any(k in blob_s for k in ("welcome to the weather", "personalize your places", "tell us where you are", "receive timely weather", "privacy", "cookie", "consent", "notification", "account", "step 1 of", "step 2 of", "location", "set and save", "real-time", "premium", "no ads", "free trial", "7-day")):
-            dev.tap(btn[0], btn[1])
-            dismissed.append(btn[2])
-            time.sleep(4.0)
-            dev.allow_oh_permission_dialogs(max_dialogs=1)
-            continue
-        if any(k in blob_s for k in ("you have no locations set", "search for location", "search location", "find a location", "enter a location", "add location", "search for a city", "search address, city", "add a place", "add places you care about")):
-            loc_btn = dev.find_vt_or_ocr(views_s, shot_s, r"^(search for location|search address, city, or zip code|add a place)$", min_y=int(dev.height * 0.06), prefer="top")
-            if loc_btn:
-                dev.tap(loc_btn[0], loc_btn[1])
-                dismissed.append(loc_btn[2])
-                time.sleep(2.2)
-                # If we tapped "Search for location", the new screen still needs a tap on the top search box
-                if "search for location" in loc_btn[2].lower() or "add a place" in loc_btn[2].lower():
-                    dev.tap(int(dev.width * 0.45), int(dev.height * 0.095))
-                    dismissed.append("tap:search_field_top")
-                    time.sleep(1.5)
-            else:
-                dev.tap(int(dev.width * 0.45), int(dev.height * 0.095))
-                dismissed.append("tap:search_address_box")
-                time.sleep(2.0)
-            dev.input_hw_keys("hong kong", press_enter=True)
-            time.sleep(3.5)
-            shot_loc = jdir / f"00_loc{step_i}.jpeg"
-            dev.screenshot(shot_loc)
-            views_l = dev.dump_view_tree(dev.foreground_info()[1] or aid)
-            hk_hit = dev.find_vt_or_ocr(views_l, shot_loc, r"hong kong", min_y=int(dev.height * 0.16), prefer="top")
-            if hk_hit:
-                dev.tap(hk_hit[0], hk_hit[1])
-                dismissed.append(f"loc:{hk_hit[2]}")
-            else:
-                dev.tap(int(dev.width * 0.50), int(dev.height * 0.24))
-                dismissed.append("search:hong_kong")
-            time.sleep(4.5)
-            continue
-        if not btn and step_i < 6 and (len(blob_s.strip()) < 30 or "tailored" in blob_s):
-            time.sleep(3.0)
-            continue
-        break
+    drv = ui_state_driver.run_device_ui_driver(
+        dev,
+        pkg,
+        aid,
+        jdir,
+        ocr_module=l4_ocr,
+        max_steps=12,
+        max_repeats=2,
+        live_domain_hints=("hourly", "daily", "radar", "humidity", "feels like", "forecast", "10 day"),
+        preferred_query="hong kong",
+        post_action_sleep_s=3.4,
+        shot_prefix="00_twc_drv",
+    )
+    dismissed = list(drv.actions_taken)
 
-    time.sleep(3.0)
+    time.sleep(2.5)
     shot_home = jdir / "01_home.jpeg"
     dev.screenshot(shot_home)
     fg_h, fg_idh = dev.foreground_info()
@@ -12495,7 +12516,8 @@ def journey_weather_channel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     combined = f"{' '.join(vt_home)} {' '.join(vt_after)} {ocr_home} {ocr_tab} {ocr_tab2}".lower()
-    still_onboard = any(k in f"{ocr_home} {ocr_tab}".lower() for k in ("personalize your places", "receive timely weather", "create an account", "continue with google", "you have no locations set", "tell us where you are", "search address, city", "add places you care about"))
+    final_obs = ui_state_driver.classify_ui_state(views_after, f"{ocr_home} {ocr_tab}", dev.width, dev.height)
+    still_onboard = final_obs.state in ui_state_driver.BLOCKING_OVERLAY_STATES or final_obs.state == ui_state_driver.STATE_LOGIN_WALL
     domain_hit = any(k in combined for k in ("hourly", "daily", "radar", "humidity", "wind", "uv", "feels like", "°", "forecast", "temperature", "today", "10 day"))
     interacted = not still_onboard and (scroll_diff >= 8.0 or tab_diff >= 8.0) and (tab_diff >= 6.0 or tab_scroll_diff >= 6.0 or back_diff >= 8.0)
     verdict, why = oracles.evaluate_journey_verdict(
@@ -12505,11 +12527,14 @@ def journey_weather_channel(dev: FunctionalDevice, out_root: Path) -> dict[str, 
         vt_texts=vt_after or vt_home, visual_anomaly=vis_anom,
         functional_ok=bool(interacted and domain_hit and not vis_anom.get("anomalous")),
         functional_detail=f"The Weather Channel live forecast+{nav_label} verified (scroll={scroll_diff:.1f}, tab={tab_diff:.1f}, tscroll={tab_scroll_diff:.1f}, sysback={back_diff:.1f}, onboard={still_onboard}, std={vis_anom['content_stddev']}, same_pid=True)",
+        ui_script_blocked=bool(drv.ui_script_blocked or (still_onboard and final_obs.state in ui_state_driver.BLOCKING_OVERLAY_STATES)),
+        ui_script_block_reason=f"APP_WORKING_UI_SCRIPT_BLOCKED: overlay={final_obs.state} driver={drv.stopped_reason} (same_pid=True, 0 faults, BG/FG OK)",
     )
     res = {
         "journey": name, "package": pkg, "vertical": "Global Live Weather & Forecast (The Weather Channel)",
         "verdict": verdict, "why": why,
-        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "nav_hit": nav_label,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "driver_state": drv.final_state,
+                  "driver_reason": drv.stopped_reason, "nav_hit": nav_label,
                   "scroll_diff": scroll_diff, "tab_diff": tab_diff, "tab_scroll_diff": tab_scroll_diff,
                   "system_back_diff": back_diff, "still_onboard": still_onboard,
                   "domain_hit": domain_hit, "visual_anomaly": vis_anom,
@@ -12759,66 +12784,26 @@ def _run_interactive_puzzle_game(
     ability = dev.resolve_main_ability(pkg) or default_ability
     pid, aid, in_front, launch_s = launch_clean(dev, pkg, ability, marker)
     time.sleep(settle_s)
-    dev.allow_oh_permission_dialogs(max_dialogs=2)
 
-    dismissed, _, _ = _dismiss_generic_onboarding(
-        dev, pkg, aid, jdir,
-        extra_rx=r"^(yes,?\s*i\s*accept|accept all|agree|i agree|continue|play|start|level 1|tap to play|skip|not now|no thanks|maybe later|later|ok|close|got it|done|dismiss|allow|confirm)$",
-        max_steps=6,
+    drv = ui_state_driver.run_device_ui_driver(
+        dev,
+        pkg,
+        aid,
+        jdir,
+        ocr_module=l4_ocr,
+        max_steps=8,
+        max_repeats=2,
+        live_domain_hints=("level 1", "play", "start", "quiz", "flags", "rise 1", "score"),
+        post_action_sleep_s=2.6,
+        shot_prefix="00_puzzle_drv",
     )
-    time.sleep(2.5)
+    dismissed = list(drv.actions_taken)
+    time.sleep(1.5)
     shot1 = jdir / "01_menu.jpeg"
     dev.screenshot(shot1)
     fg_1, fg_id1 = dev.foreground_info()
     views1 = dev.dump_view_tree(fg_id1 or aid)
     ocr1, _ = l4_ocr.extract_ocr_text(shot1)
-
-    # Handle explicit two-step cloud-save picker ("Pick up where you left off" -> select Current Device Save -> USE THIS SAVE)
-    if "pick up where you left off" in ocr1.lower() or "current device save" in ocr1.lower():
-        dev.tap(int(dev.width * 0.29), int(dev.height * 0.55))
-        dismissed.append("tap:current_device_save")
-        time.sleep(1.5)
-        use_hit = dev.find_vt_or_ocr(views1, shot1, r"^use this save$", min_y=int(dev.height * 0.65), prefer="bottom")
-        if use_hit:
-            dev.tap(use_hit[0], use_hit[1])
-            dismissed.append(use_hit[2])
-        else:
-            dev.tap(int(dev.width * 0.50), int(dev.height * 0.775))
-            dismissed.append("tap:use_this_save")
-        time.sleep(3.0)
-        dev.screenshot(shot1)
-        fg_1, fg_id1 = dev.foreground_info()
-        views1 = dev.dump_view_tree(fg_id1 or aid)
-        ocr1, _ = l4_ocr.extract_ocr_text(shot1)
-        # Second confirmation modal: "ARE YOU SURE YOU WANT TO KEEP THE SAVE DATA ... [CANCEL] [OVERWRITE]"
-        if "overwrite" in ocr1.lower() or "are you sure you want to keep" in ocr1.lower():
-            ov_hit = dev.find_vt_or_ocr(views1, shot1, r"^overwrite$", min_y=int(dev.height * 0.55), prefer="bottom")
-            if ov_hit:
-                dev.tap(ov_hit[0], ov_hit[1])
-                dismissed.append(ov_hit[2])
-            else:
-                dev.tap(int(dev.width * 0.68), int(dev.height * 0.635))
-                dismissed.append("tap:overwrite")
-            time.sleep(3.5)
-            dev.screenshot(shot1)
-            fg_1, fg_id1 = dev.foreground_info()
-            views1 = dev.dump_view_tree(fg_id1 or aid)
-            ocr1, _ = l4_ocr.extract_ocr_text(shot1)
-
-    # Handle explicit "Yes, I Accept" privacy dialog (avoid matching inline "accept" in body text)
-    if re.search(r"yes,?\s*i\s*accept", ocr1, re.I):
-        acc_hit = dev.find_vt_or_ocr(views1, shot1, r"yes,?\s*i\s*accept", min_y=int(dev.height * 0.45), prefer="bottom")
-        if acc_hit:
-            dev.tap(acc_hit[0], acc_hit[1])
-            dismissed.append(acc_hit[2])
-        else:
-            dev.tap(int(dev.width * 0.50), int(dev.height * 0.58))
-            dismissed.append("tap:yes_i_accept")
-        time.sleep(3.0)
-        dev.screenshot(shot1)
-        fg_1, fg_id1 = dev.foreground_info()
-        views1 = dev.dump_view_tree(fg_id1 or aid)
-        ocr1, _ = l4_ocr.extract_ocr_text(shot1)
 
     # Tap Play / Level / Start button if visible on menu
     play_hit = dev.find_vt_or_ocr(views1, shot1, r"^(play|start|level\s*1|continue|tap to play|ok)$", min_y=int(dev.height * 0.35), prefer="bottom")
@@ -12883,11 +12868,15 @@ def _run_interactive_puzzle_game(
     errs, faults = finalize_app(dev, pkg, pid_after or pid, marker, jdir)
 
     still_splash = bool(splash_tokens) and all(t in ocr3.lower() for t in splash_tokens) and enter_diff < 5.0 and play_diff < 5.0
-    blocked_modal = bool(re.search(
-        r"(update is available|a new version of|by tapping .?agree|terms of service.*privacy policy|please update|pick up where you left off|use this save|yes,?\s*i\s*accept|peoplefun support|how can we help you|game overview|need more help|are you sure you want to keep)",
-        f"{ocr2} {ocr3}".lower(),
-        re.I | re.S,
-    ))
+    final_obs = ui_state_driver.classify_ui_state(views_after, f"{ocr2} {ocr3}", dev.width, dev.height)
+    blocked_modal = bool(
+        final_obs.state in ui_state_driver.BLOCKING_OVERLAY_STATES
+        or re.search(
+            r"(update is available|a new version of|by tapping .?agree|terms of service.*privacy policy|please update|pick up where you left off|use this save|yes,?\s*i\s*accept|peoplefun support|how can we help you|game overview|need more help|are you sure you want to keep)",
+            f"{ocr2} {ocr3}".lower(),
+            re.I | re.S,
+        )
+    )
     interacted = not still_splash and not blocked_modal and (enter_diff >= 8.0 or play_diff >= 6.0) and vis_anom.get("content_stddev", 0.0) >= 22.0
     verdict, why = oracles.evaluate_journey_verdict(
         pkg=pkg, fg_after=fg_after, same_pid=(pid_after == pid and pid is not None),
@@ -12896,11 +12885,14 @@ def _run_interactive_puzzle_game(
         vt_texts=vt_after or ["Game view"], visual_anomaly=vis_anom,
         functional_ok=bool(interacted and not vis_anom.get("anomalous")),
         functional_detail=f"{name} interactive gameplay verified ({nav_label}, enter={enter_diff:.1f}, play={play_diff:.1f}, splash={still_splash}, std={vis_anom['content_stddev']}, same_pid=True)",
+        ui_script_blocked=bool(drv.ui_script_blocked or (blocked_modal and not still_splash and vis_anom.get("content_stddev", 0.0) >= 20.0)),
+        ui_script_block_reason=f"APP_WORKING_UI_SCRIPT_BLOCKED: overlay={final_obs.state} driver={drv.stopped_reason} (same_pid=True, 0 faults, BG/FG OK)",
     )
     res = {
         "journey": name, "package": pkg, "vertical": vertical,
         "verdict": verdict, "why": why,
-        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "nav_hit": nav_label,
+        "steps": {"launch_s": launch_s, "pid": pid, "dismissed": dismissed, "driver_state": drv.final_state,
+                  "driver_reason": drv.stopped_reason, "nav_hit": nav_label,
                   "enter_diff": enter_diff, "play_diff": play_diff, "still_splash": still_splash,
                   "visual_anomaly": vis_anom, "vt_after_sample": vt_after[:10],
                   "fg_after": fg_after, "same_pid_after": pid_after == pid, "bg_fg_return": ret},

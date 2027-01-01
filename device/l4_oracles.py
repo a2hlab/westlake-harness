@@ -605,6 +605,32 @@ def detect_periodic_stipple(
     }
 
 
+def classify_failure_bucket(verdict: str, detail: str = "") -> str:
+    """Partition any L3/L4 verdict into a clean root-cause bucket.
+
+    Returns one of:
+      - "PASS": genuine end-to-end pass (`PASS_FULL_AV`, `PASS_FUNCTIONAL`, `PASS_L4_*`, `PASS_*`)
+      - "APP_WORKING_UI_SCRIPT_BLOCKED": app cold-started cleanly, rendered rich live UI,
+        same_pid=True, zero faults, BG/FG OK — harness UI script blocked on ad/paywall/focus/overlay.
+        NEVER counted as a PASS!
+      - "EXTERNAL_GATE": third-party account/login/paywall/geo/update/CAPTCHA boundary
+      - "PLATFORM_DEFECT": genuine platform/runtime failure (crash, visual anomaly, clip, poison,
+        GMS failure, BG/FG blank, died/exited, functional failure)
+    """
+    v = (verdict or "").strip().upper()
+    if v in {"PASS_FULL_AV", "PASS_FUNCTIONAL", "PASS_INTERACTIVE", "PASS_EXTERNAL_HANDOFF", "PASS_STABLE_GATE"} or v.startswith("PASS_L4_"):
+        return "PASS"
+    if v == "APP_WORKING_UI_SCRIPT_BLOCKED":
+        return "APP_WORKING_UI_SCRIPT_BLOCKED"
+    if v in {"BLOCKED_LOGIN", "BLOCKED_PAYWALL", "BLOCKED_GEO", "BLOCKED_UPDATE", "BLOCKED_CAPTCHA", "BLOCKED_ACCOUNT"}:
+        return "EXTERNAL_GATE"
+    if v.startswith("BLOCKED_") and v != "BLOCKED_GMS":
+        low = (detail or "").lower()
+        if any(k in low for k in ("login", "sign in", "paywall", "subscription", "captcha", "region", "country", "update required")):
+            return "EXTERNAL_GATE"
+    return "PLATFORM_DEFECT"
+
+
 def evaluate_journey_verdict(
     *,
     pkg: str,
@@ -623,6 +649,8 @@ def evaluate_journey_verdict(
     functional_ok: bool = False,
     functional_detail: str = "",
     allow_poison_categories: set[str] | None = None,
+    ui_script_blocked: bool = False,
+    ui_script_block_reason: str = "",
 ) -> tuple[str, str]:
     """Fail-closed verdict adjudicator guaranteeing zero false positives."""
     if faults or fatal_exception:
@@ -674,4 +702,11 @@ def evaluate_journey_verdict(
 
     if functional_ok:
         return "PASS_FUNCTIONAL", functional_detail or "functional assertions passed"
+    if ui_script_blocked:
+        return (
+            "APP_WORKING_UI_SCRIPT_BLOCKED",
+            ui_script_block_reason
+            or functional_detail
+            or "app healthy (same_pid=True, 0 faults, BG/FG OK) but UI script blocked by overlay/focus",
+        )
     return "FAIL_FUNCTIONAL", functional_detail or "functional assertions did not pass"

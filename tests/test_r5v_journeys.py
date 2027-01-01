@@ -42,9 +42,11 @@ class TestR5vJourneys(unittest.TestCase):
 
     def test_r5v_anti_false_pass_guards_present(self):
         src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
-        # Guard 1: Pro subscription upsell ("START LIKE A PRO / Unlock All Features") caught on Digital Compass audit
-        self.assertIn("start like a pro|unlock all features", src)
-        self.assertIn('verdict, why = "BLOCKED_PAYWALL"', src)
+        drv_src = (REPO / "device" / "ui_state_driver.py").read_text(encoding="utf-8")
+        # Guard 1: Pro subscription upsell ("START LIKE A PRO / Unlock All Features") caught via generic UiStateDriver
+        self.assertIn("start like a pro|unlock all features", drv_src)
+        self.assertIn("ui_state_driver.run_device_ui_driver", src)
+        self.assertIn("APP_WORKING_UI_SCRIPT_BLOCKED", src)
         # Guard 2: Chrome foreground guard prevents tapping OHOS desktop icons if Chrome fails to foreground
         m_chrome = re.search(r"def journey_chrome_browser_web.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m_chrome)

@@ -1564,7 +1564,9 @@ def probe_device_gms_d2(
         live_cmd = (
             f"GMS_PID=$(pidof com.google.android.gms 2>/dev/null); "
             f"SOCK=$(grep -Fo '{sock_pat}' /proc/net/unix 2>/dev/null | head -n 1); "
+            f"STARTED=0; "
             f"if [ -z \"$GMS_PID\" ] || [ -z \"$SOCK\" ]; then "
+            f"  STARTED=1; "
             f"  hilog -r >/dev/null 2>&1 || true; "
             f"  aa start -b com.google.android.gms -a com.google.android.gms.app.settings.licenses.LicensesActivity >/dev/null 2>&1 || true; "
             f"  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do "
@@ -1575,7 +1577,8 @@ def probe_device_gms_d2(
             f"  done; "
             f"fi; "
             f"DENIED=$(hilog -x 2>/dev/null | grep -v 'HDC_LOG' | grep -E '[f] 536871041 error: 8521226|[A]uthenticated BMS package unavailable: DENIED' | tail -n 1); "
-            f"echo \"PID=$GMS_PID\"; echo \"SOCK=$SOCK\"; echo \"DENIED=$DENIED\""
+            f"if [ \"$STARTED\" = \"1\" ]; then aa force-stop com.google.android.gms >/dev/null 2>&1 || true; fi; "
+            f"echo \"PID=$GMS_PID\"; echo \"SOCK=$SOCK\"; echo \"DENIED=$DENIED\"; echo \"CLEANED=$STARTED\""
         )
         _rc7, live_out, _ = runner.shell(live_cmd, timeout=45)
         pid_m = re.search(r"^PID=(.*)$", live_out, re.M)

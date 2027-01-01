@@ -76,21 +76,30 @@ class TestR6bPresetsAndHardening(unittest.TestCase):
             self.assertIn(token, src)
 
     def test_digital_compass_refuses_choose_language_false_pass(self):
+        import ui_state_driver as drv  # noqa: E402
         src = inspect.getsource(l4.journey_digital_compass)
-        self.assertIn("choose language", src)
-        self.assertIn("default english", src)
+        self.assertIn("ui_state_driver.run_device_ui_driver", src)
+        self.assertIn("ui_state_driver.classify_ui_state", src)
+        self.assertEqual(drv.classify_ui_state([], "Choose language Default English").state, drv.STATE_LANGUAGE_PICKER)
 
     def test_weather_channel_refuses_empty_location_and_my_places(self):
+        import ui_state_driver as drv  # noqa: E402
         src = inspect.getsource(l4.journey_weather_channel)
-        self.assertIn("you have no locations set", src)
-        self.assertIn("search address, city", src)
+        self.assertIn("ui_state_driver.run_device_ui_driver", src)
+        self.assertEqual(drv.classify_ui_state([], "You have no locations set").state, drv.STATE_SEARCH_EMPTY_STATE)
+        self.assertEqual(drv.classify_ui_state([], "Search address, city, or zip").state, drv.STATE_SEARCH_EMPTY_STATE)
 
     def test_zipoapps_journeys_use_viewtree_close_button_and_live_72(self):
+        import ui_state_driver as drv  # noqa: E402
         calc_src = inspect.getsource(l4.journey_apps_r_calculator)
         comp_src = inspect.getsource(l4.journey_apps_r_compass)
-        self.assertIn("^close button$", calc_src)
+        self.assertIn("ui_state_driver.run_device_ui_driver", calc_src)
         self.assertIn("^close button$", comp_src)
         self.assertIn("len(tapped) >= 3", calc_src)
+        obs = drv.classify_ui_state([{"text": "Close button", "x": 40, "y": 60, "w": 80, "h": 80}], "START LIKE A PRO")
+        act = drv.choose_dismiss_action(obs, [{"text": "Close button", "x": 40, "y": 60, "w": 80, "h": 80}], [])
+        self.assertEqual(act.kind, "tap")
+        self.assertIn("Close button", act.label)
 
     def test_run_l1_l4_suite_supports_l4_auto_install_after_l2(self):
         import run_l1_l4_suite as suite  # noqa: E402

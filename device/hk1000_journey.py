@@ -565,12 +565,14 @@ def run_app_journey(dev: OhDevice, app: dict[str, Any], out_root: Path) -> dict[
         res["why"] = "process did not start"
         return res
 
-    # Wait for first non-blank frame (up to ~12s)
+    # Wait for first non-blank frame (up to ~17.5s so Android 12+ SplashScreen handoffs
+    # like Wikipedia's ~14s cold Fragment.dispatchResume finish before failing blank;
+    # fast apps still break on attempt 0 with zero added latency).
     shot1 = app_dir / "01_first.jpeg"
     std1 = None
     views1: list[dict[str, Any]] = []
-    for attempt in range(4):
-        time.sleep(2.5 if attempt == 0 else 2.5)
+    for attempt in range(7):
+        time.sleep(2.5)
         ok, _ = dev.screenshot(shot1)
         std1 = image_stddev(shot1) if ok else None
         views1 = dev.dump_view_tree(ability_id)
