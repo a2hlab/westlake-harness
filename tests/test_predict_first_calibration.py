@@ -424,6 +424,153 @@ Volume config of streams:
         self.assertIn("manage_external_storage_intent", fc["degraded_features"])
         self.assertIn("godot_engine", fc["degraded_features"])
 
+    def test_activity_alias_launcher_resolution_avoids_false_no_launcher_alarm(self) -> None:
+        xmltree = '''
+          E: activity-alias (line=72)
+            A: http://schemas.android.com/apk/res/android:name(0x01010003)="org.fossify.notes.activities.SplashActivity.Blue_grey" (Raw: "org.fossify.notes.activities.SplashActivity.Blue_grey")
+            A: http://schemas.android.com/apk/res/android:enabled(0x0101000e)=false
+            A: http://schemas.android.com/apk/res/android:targetActivity(0x01010202)="org.fossify.notes.activities.SplashActivity" (Raw: "org.fossify.notes.activities.SplashActivity")
+              E: intent-filter (line=79)
+                  E: action (line=80)
+                    A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.MAIN" (Raw: "android.intent.action.MAIN")
+                  E: category (line=82)
+                    A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.category.LAUNCHER" (Raw: "android.intent.category.LAUNCHER")
+        '''
+        self.assertEqual(
+            pf._extract_launcher_from_xmltree(xmltree),
+            "org.fossify.notes.activities.SplashActivity",
+        )
+
+    def test_find_visual_cta_button_detects_icon_only_compose_pill_and_ignores_blank(self) -> None:
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as td:
+            # 1. White screen with a prominent blue Play pill in lower half (like ComposeStopwatch)
+            p_btn = Path(td) / "compose_btn.jpg"
+            im = Image.new("RGB", (540, 1170), (248, 248, 250))
+            draw = ImageDraw.Draw(im)
+            draw.rounded_rectangle([80, 920, 460, 1020], radius=40, fill=(45, 95, 195))
+            im.save(p_btn)
+            cta = bhv.find_visual_cta_button(p_btn)
+            self.assertIsNotNone(cta)
+            self.assertTrue(80 <= cta["cx"] <= 460)
+            self.assertTrue(900 <= cta["cy"] <= 1040)
+
+            # 2. Pure monochrome white blank screen -> returns None
+            p_blank = Path(td) / "blank.jpg"
+            Image.new("RGB", (540, 1170), (255, 255, 255)).save(p_blank)
+            self.assertIsNone(bhv.find_visual_cta_button(p_blank))
+
+    def test_accessibility_core_fails_closed_even_when_ui_launches(self) -> None:
+        fc_acc = {
+            "feature_predictions": {
+                "launcher_activity_startup": {"prediction": pf.PREDICT_PASS, "core": True},
+                "accessibility_service": {"prediction": pf.PREDICT_FAIL, "core": True},
+            }
+        }
+        adj = bhv.adjudicate_blind_observation(
+            forecast=fc_acc,
+            launch_ok=True,
+            splash_stalled=False,
+            splash_reason="",
+            alive_after_interact=True,
+            same_pid=True,
+            has_fatal_errors=False,
+            poison_detected=False,
+            poison_detail="",
+            consistency={"consistent": True, "issues": []},
+            interact_deltas=[18.0],
+            vt_changed=True,
+            bg_fg={"same_pid": True, "non_blank": True, "anomalous": False},
+            audio_probe=None,
+            vpn_probe=None,
+            os_priv_probe={"accessibility_bound": False, "device_admin_active": False, "manage_all_files_no_equiv": False},
+        )
+        self.assertEqual(adj["observed_launch_verdict"], cs.ACTUAL_PASS)
+        self.assertEqual(adj["observed_core_verdict"], cs.ACTUAL_FAIL)
+        self.assertEqual(adj["observed_features"]["accessibility_service"]["outcome"], cs.ACTUAL_FAIL)
+
+    def test_unicode_splash_count_minimal_green_ui_and_update_dialog(self) -> None:
+        import ui_state_driver as uisd
+        # Arabic Flutter language picker has >= 3 readable Unicode words -> NOT stuck on splash
+        stalled, _ = bhv.detect_splash_stall(
+            vt_count_t1=0,
+            vt_count_t2=0,
+            ocr_t1="اختر اللغة العربية English التالي",
+            ocr_t2="اختر اللغة العربية English التالي",
+            vis_t2={"anomalous": False, "content_stddev": 21.0},
+            rms_t1_t2=0.0,
+        )
+        self.assertFalse(stalled)
+
+        # Solid-green PDF Wallet with live ViewTree + OCR text -> NOT blurred SceneBoard wallpaper
+        vt = [{"cls": "Button", "x": 300, "y": 900, "w": 200, "h": 100, "text": "ADD"}] * 4
+        res_green = bhv.check_viewtree_visual_consistency(
+            vt_views=vt,
+            ocr_text="PDF Wallet ADD",
+            vis_anom={"anomalous": True, "kind": "blurred_wallpaper", "content_stddev": 43.3},
+            ui_obs=None,
+        )
+        self.assertTrue(res_green["consistent"])
+
+        # True blurred wallpaper (0 views, 0 words) MUST still fail closed!
+        res_wall = bhv.check_viewtree_visual_consistency(
+            vt_views=[],
+            ocr_text="",
+            vis_anom={"anomalous": True, "kind": "blurred_wallpaper", "content_stddev": 43.3},
+            ui_obs=None,
+        )
+        self.assertFalse(res_wall["consistent"])
+
+        # Update prompt modal ("New Update Available ... Later") classified for dismissal
+        obs_upd = uisd.classify_ui_state(
+            [{"cls": "Button", "text": "Later", "x": 100, "y": 1900, "w": 300, "h": 100}],
+            "New Update Available Version v0.11.0 is now available. Later Update Now",
+        )
+        self.assertEqual(obs_upd.state, uisd.STATE_CONSENT_MODAL)
+
+        # OCR-box scorer prioritizes bottom "+ Search" button over top title bar
+        ocr_boxes = [
+            {"text": "GeoWeather", "cx": 200, "cy": 220},
+            {"text": "No locations added yet.", "cx": 540, "cy": 1100},
+            {"text": "+ Search", "cx": 860, "cy": 2080},
+        ]
+        picked = bhv.pick_dynamic_controls([], screen_w=1080, screen_h=2340, ocr_boxes=ocr_boxes)
+        self.assertEqual(picked[0]["label"], "ocr:+ Search")
+
+    def test_widget_core_prediction_and_flutter_bgfg_minimal_ui_reconciliation(self) -> None:
+        dex = _build_minimal_dex(strings=["Lcat/example/Widget;"], type_indices=[0], methods=[])
+        fake_manifest = {
+            "package": "cat.example.minimalcalendarwidget",
+            "version_name": "1.0",
+            "version_code": "1",
+            "min_sdk": 24,
+            "target_sdk": 35,
+            "application_label": "MinCal Widget",
+            "launcher_activity": "cat.example.MainActivity",
+            "permissions": [],
+            "features": [],
+            "declared_services": [],
+            "declared_receivers": ["cat.example.WidgetProvider"],
+            "declared_providers": [],
+            "has_bind_vpn_service": False,
+            "has_bind_accessibility_service": False,
+            "has_bind_device_admin": False,
+            "has_appwidget_receiver": True,
+            "foreground_service_types": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            apk = _make_fake_apk(Path(td) / "widget.apk", dex_bytes=dex)
+            with mock.patch.object(pf, "_parse_aapt2_manifest", return_value=fake_manifest):
+                fc = pf.predict_apk(apk, profile_name="westlake_r6c_v3_op6t")
+        self.assertEqual(fc["overall_launch_prediction"], pf.PREDICT_PASS)
+        self.assertEqual(fc["overall_core_prediction"], pf.PREDICT_FAIL)
+        self.assertIn("app_widgets_homescreen", fc["core_blockers"])
+
+        # Flutter minimal tab bar on BG->FG (vt=0, std=7.5, 5 OCR words) -> reconciled OK
+        self.assertTrue(bhv._is_minimal_rendered_app_ui({"anomalous": False, "kind": "", "content_stddev": 7.5}, 0, 5))
+        # True blank screen (vt=0, std=0.8, 0 OCR words) -> still rejected
+        self.assertFalse(bhv._is_minimal_rendered_app_ui({"anomalous": True, "kind": "dead_white_void", "content_stddev": 0.8}, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
@@ -112,6 +113,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _count_unicode_words(text: str) -> int:
+    """Count readable words across Latin, CJK, Arabic, Cyrillic, and other Unicode scripts."""
+    return len(re.findall(r"[^\W\d_]{2,}|\d+", text or "", re.UNICODE))
+
+
 def detect_splash_stall(
     *,
     vt_count_t1: int,
@@ -122,8 +128,8 @@ def detect_splash_stall(
     rms_t1_t2: float | None,
 ) -> tuple[bool, str]:
     """Fail-closed Splash-stall detector (catches SplashScreen.OnExitAnimationListener hangs)."""
-    words_t1 = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+", ocr_t1 or ""))
-    words_t2 = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+", ocr_t2 or ""))
+    words_t1 = _count_unicode_words(ocr_t1)
+    words_t2 = _count_unicode_words(ocr_t2)
     std2 = float(vis_t2.get("content_stddev") or 0.0)
     static_screen = (rms_t1_t2 is None) or (rms_t1_t2 < 1.2)
     if vt_count_t1 <= 2 and vt_count_t2 <= 2 and words_t1 <= 2 and words_t2 <= 2 and std2 < 22.0 and static_screen:
@@ -133,15 +139,19 @@ def detect_splash_stall(
     return False, ""
 
 
-def _is_minimal_light_mode_ui(vis_anom: dict[str, Any], vt_count: int, ocr_words: int) -> bool:
-    """Return True when `dead_white_void` is actually a healthy minimal light-theme empty-state UI
-    (e.g., FreeOTP+ 'No OTP keys installed.' with toolbar + FAB), NOT a crashed blank white screen."""
-    if not vis_anom.get("anomalous"):
-        return False
-    if vis_anom.get("kind") != "dead_white_void":
-        return False
+def _is_minimal_rendered_app_ui(vis_anom: dict[str, Any], vt_count: int, ocr_words: int) -> bool:
+    """Return True when `dead_white_void`, `blurred_wallpaper`, or low-stddev minimal screen is
+    actually a healthy minimal light/solid app UI (e.g., FreeOTP+ light vault, GruenerPass solid-green
+    PDF Wallet, or Hacki Flutter tab bar while feed loads) backed by live readable UI text."""
+    kind = vis_anom.get("kind") or ""
     std = float(vis_anom.get("content_stddev") or 0.0)
-    return std >= 8.0 and vt_count >= 4 and ocr_words >= 3
+    if kind == "dead_white_void":
+        return (std >= 8.0 and vt_count >= 4 and ocr_words >= 3) or (std >= 6.5 and ocr_words >= 4)
+    if kind == "blurred_wallpaper":
+        return std >= 12.0 and vt_count >= 3 and ocr_words >= 2
+    if not vis_anom.get("anomalous"):
+        return std >= 6.5 and ocr_words >= 4
+    return False
 
 
 def check_viewtree_visual_consistency(
@@ -154,12 +164,12 @@ def check_viewtree_visual_consistency(
     """Detect mismatches between Android ViewTree and actual rendered pixels."""
     issues: list[str] = []
     vt_count = len(vt_views)
-    ocr_words = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+", ocr_text or ""))
-    minimal_light_ok = _is_minimal_light_mode_ui(vis_anom, vt_count, ocr_words)
+    ocr_words = _count_unicode_words(ocr_text)
+    minimal_ui_ok = _is_minimal_rendered_app_ui(vis_anom, vt_count, ocr_words)
 
-    if vis_anom.get("anomalous") and not minimal_light_ok:
+    if vis_anom.get("anomalous") and not minimal_ui_ok:
         issues.append(f"visual_anomaly:{vis_anom.get('kind')}")
-    if vt_count >= 5 and vis_anom.get("anomalous") and not minimal_light_ok:
+    if vt_count >= 5 and vis_anom.get("anomalous") and not minimal_ui_ok:
         issues.append(f"viewtree_present_but_pixels_anomalous(vt={vt_count},kind={vis_anom.get('kind')})")
     if ui_obs is not None and ui_obs.state == uisd.STATE_AD_INTERSTITIAL:
         issues.append("ad_interstitial_occluding_ui")
@@ -170,7 +180,7 @@ def check_viewtree_visual_consistency(
         "consistent": len(issues) == 0,
         "vt_count": vt_count,
         "ocr_words": ocr_words,
-        "minimal_light_ui_override": minimal_light_ok,
+        "minimal_light_ui_override": minimal_ui_ok,
         "issues": issues,
     }
 
@@ -225,7 +235,9 @@ def pick_dynamic_controls(
         clickable = bool(v.get("clickable"))
         cls = str(v.get("cls") or "")
         cls_ok = any(c in cls for c in _SAFE_INTERACT_CLASSES)
-        if not clickable and not (prefer_regex and prefer_regex.search(label)):
+        # Do not let non-clickable long prose TextViews masquerade as play/action controls
+        prefer_match = bool(prefer_regex and len(label) <= 28 and prefer_regex.search(label))
+        if not clickable and not prefer_match:
             continue
         if not cls_ok and not clickable:
             continue
@@ -236,7 +248,7 @@ def pick_dynamic_controls(
         seen_buckets.add(bucket)
 
         score = 0
-        if prefer_regex and prefer_regex.search(label):
+        if prefer_match:
             score += 100
         if clickable:
             score += 30
@@ -244,12 +256,14 @@ def pick_dynamic_controls(
             score += 20
         if v.get("text") or v.get("desc"):
             score += 15
+        if len(label) > 36:
+            score -= 20
         # Prefer middle-to-lower interactive region over top toolbar icons
         if int(screen_h * 0.16) <= cy <= int(screen_h * 0.88):
             score += 10
         scored.append((score, {"cx": cx, "cy": cy, "label": label[:48], "cls": cls, "bounds": list(bounds)}))
 
-    # OCR-box fallback when ViewTree yields no clickable controls (Flutter/Unity/Godot canvas apps)
+    # OCR-box fallback when ViewTree yields no clickable controls (Flutter/Unity/Compose canvas apps)
     if not scored and ocr_boxes:
         for box in ocr_boxes:
             txt = str(box.get("text") or "").strip()
@@ -263,13 +277,76 @@ def pick_dynamic_controls(
             if bucket in seen_buckets:
                 continue
             seen_buckets.add(bucket)
-            score = 25 + (100 if (prefer_regex and prefer_regex.search(txt)) else 0)
-            if re.search(r"\b(play|start|next|ok|continue|skip|go|add|new|open)\b", txt, re.I):
-                score += 35
+            score = 25 + (100 if (prefer_regex and len(txt) <= 24 and prefer_regex.search(txt)) else 0)
+            if re.search(r"(\+|\b(?:play|start|next|ok|continue|skip|go|add|new|open|search|scan|create|save|enable|english|later)\b)", txt, re.I):
+                score += 45
+            if len(txt) > 22:
+                score -= 20
+            if cy < int(screen_h * 0.14):
+                score -= 20  # Deprioritize static top app-bar titles
+            if cy >= int(screen_h * 0.65):
+                score += 15  # Favor bottom FABs / primary CTA buttons
             scored.append((score, {"cx": cx, "cy": cy, "label": f"ocr:{txt[:40]}", "cls": "OCRBox", "bounds": [cx - 20, cy - 20, cx + 20, cy + 20]}))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in scored[:max_controls]]
+
+
+_EMPTY_MEDIA_LIB_RE = re.compile(
+    r"(add at least one folder|no (songs|tracks|audio|files|stations|podcasts|items|folders|media|books)\b|"
+    r"select a folder|choose a folder|library is empty|nothing here yet|no internet|tap \+ to add|"
+    r"bit empty here|add(?:ing)? a directory)",
+    re.I,
+)
+
+
+def find_visual_cta_button(img_path: Path) -> dict[str, Any] | None:
+    """Detect a prominent saturated/colored CTA pill or FAB in the lower 65% of the screen.
+
+    Serves as a 3rd-tier interaction fallback for icon-only Jetpack Compose / Material3 /
+    Flutter buttons (e.g., an icon-only blue Play pill or bottom-right FAB) when both
+    Android ViewTree and OCR yield no tappable controls.
+    """
+    if not img_path.is_file():
+        return None
+    try:
+        with Image.open(img_path) as im:
+            w, h = im.size
+            small = np.asarray(im.convert("RGB").resize((180, 390)), dtype=np.float32)
+    except Exception:
+        return None
+    # Restrict to lower interactive body (y in 35%..92%, x in 8%..92%)
+    y0, y1 = int(390 * 0.35), int(390 * 0.92)
+    x0, x1 = int(180 * 0.08), int(180 * 0.92)
+    roi = small[y0:y1, x0:x1, :]
+    sat = roi.max(axis=2) - roi.min(axis=2)
+    mask = sat >= 38.0
+    if int(mask.sum()) < 45:
+        return None
+    # Find largest dense saturated cluster by simple 10x10 grid binning
+    gh, gw = max(1, roi.shape[0] // 10), max(1, roi.shape[1] // 10)
+    best_score, best_cell = 0, (0, 0)
+    for r in range(gh):
+        for c in range(gw):
+            patch = mask[r * 10 : (r + 1) * 10, c * 10 : (c + 1) * 10]
+            cnt = int(patch.sum())
+            if cnt > best_score:
+                best_score = cnt
+                best_cell = (r, c)
+    if best_score < 20:
+        return None
+    br, bc = best_cell
+    cy_small = y0 + br * 10 + 5
+    cx_small = x0 + bc * 10 + 5
+    cx = int(round(cx_small * (w / 180.0)))
+    cy = int(round(cy_small * (h / 390.0)))
+    return {
+        "cx": cx,
+        "cy": cy,
+        "label": f"visual_cta({cx},{cy})",
+        "cls": "VisualCTA",
+        "bounds": [max(0, cx - 40), max(0, cy - 40), min(w, cx + 40), min(h, cy + 40)],
+    }
 
 
 def adjudicate_blind_observation(
@@ -289,6 +366,7 @@ def adjudicate_blind_observation(
     bg_fg: dict[str, Any],
     audio_probe: dict[str, Any] | None,
     vpn_probe: dict[str, Any] | None,
+    os_priv_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure fail-closed adjudicator producing observed launch, core, and per-feature verdicts."""
     obs_features: dict[str, dict[str, Any]] = {}
@@ -351,15 +429,23 @@ def adjudicate_blind_observation(
         else:
             # App launched & UI responded, but generic tap didn't start audio OR audio failed
             triggered = bool(audio_probe.get("play_control_tapped"))
-            obs_features["audio_playback_unmuted"] = {
-                "outcome": cs.ACTUAL_UNVERIFIED if not triggered else cs.ACTUAL_FAIL,
-                "detail": f"play_tapped={triggered},active=False,streams={audio_probe.get('running_streams', 0)}",
-            }
-            if triggered and f_preds["audio_playback_unmuted"].get("core"):
-                audio_core_failed = True
+            empty_lib = bool(audio_probe.get("empty_media_library"))
+            if empty_lib:
+                obs_features["audio_playback_unmuted"] = {
+                    "outcome": cs.ACTUAL_UNVERIFIED,
+                    "detail": "empty_media_library_onboarding",
+                }
+            else:
+                obs_features["audio_playback_unmuted"] = {
+                    "outcome": cs.ACTUAL_UNVERIFIED if not triggered else cs.ACTUAL_FAIL,
+                    "detail": f"play_tapped={triggered},active=False,streams={audio_probe.get('running_streams', 0)}",
+                }
+                if triggered and f_preds["audio_playback_unmuted"].get("core"):
+                    audio_core_failed = True
 
-    # 5. VPN / Root capability check (ANTI-FALSE-PASS: UI shell launching does NOT mean VPN works!)
+    # 5. VPN / Root / OS-privilege capability checks (ANTI-FALSE-PASS: UI shell launching != capability works!)
     vpn_core_failed = False
+    os_priv_core_failed = False
     if "vpn_service" in f_preds or "root_su_access" in f_preds:
         tun_active = bool((vpn_probe or {}).get("tun_active"))
         vpn_err = str((vpn_probe or {}).get("failure_text") or "")
@@ -379,6 +465,41 @@ def adjudicate_blind_observation(
             if not root_ok:
                 vpn_core_failed = True
 
+    priv = os_priv_probe or {}
+    if "accessibility_service" in f_preds:
+        acc_ok = bool(priv.get("accessibility_bound"))
+        obs_features["accessibility_service"] = {
+            "outcome": cs.ACTUAL_PASS if acc_ok else cs.ACTUAL_FAIL,
+            "detail": "accessibility_bound=True" if acc_ok else "no_android_accessibility_service_host_on_oh",
+        }
+        if not acc_ok and f_preds["accessibility_service"].get("core"):
+            os_priv_core_failed = True
+    if "device_admin_dpm" in f_preds:
+        dpm_ok = bool(priv.get("device_admin_active"))
+        obs_features["device_admin_dpm"] = {
+            "outcome": cs.ACTUAL_PASS if dpm_ok else cs.ACTUAL_FAIL,
+            "detail": "device_admin_active=True" if dpm_ok else "no_android_dpm_owner_host_on_oh",
+        }
+        if not dpm_ok and f_preds["device_admin_dpm"].get("core"):
+            os_priv_core_failed = True
+    if "manage_external_storage_intent" in f_preds:
+        intent_blocked = bool(priv.get("manage_all_files_no_equiv"))
+        if intent_blocked:
+            obs_features["manage_external_storage_intent"] = {
+                "outcome": cs.ACTUAL_FAIL if not alive_after_interact else cs.ACTUAL_DEGRADED,
+                "detail": "hilog_observed:MANAGE_ALL_FILES_ACCESS_PERMISSION_NO_EQUIV",
+            }
+        elif f_preds["manage_external_storage_intent"].get("core"):
+            obs_features["manage_external_storage_intent"] = {
+                "outcome": cs.ACTUAL_DEGRADED,
+                "detail": "oh_has_no_android_all_files_access_settings_activity",
+            }
+    if "godot_engine" in f_preds and not alive_after_interact:
+        obs_features["godot_engine"] = {
+            "outcome": cs.ACTUAL_FAIL,
+            "detail": "godot_process_exited_after_launch",
+        }
+
     # 6. Exact alarm / WorkManager / AppWidgets: NEVER falsely claim PASS when not verified!
     for unverified_cap in ("exact_alarm_wakeup", "workmanager_deferred", "app_widgets_homescreen",
                            "local_storage_sqlite_room", "network_http_tls", "keystore_basic_crypto",
@@ -389,6 +510,8 @@ def adjudicate_blind_observation(
                     "outcome": cs.ACTUAL_FAIL,
                     "detail": "oh_launcher_no_android_appwidget_host",
                 }
+                if f_preds[unverified_cap].get("core"):
+                    os_priv_core_failed = True
             elif unverified_cap == "exact_alarm_wakeup" and f_preds[unverified_cap].get("core"):
                 obs_features[unverified_cap] = {
                     "outcome": cs.ACTUAL_DEGRADED,
@@ -408,6 +531,9 @@ def adjudicate_blind_observation(
     elif vpn_core_failed:
         obs_core = cs.ACTUAL_FAIL
         core_reasons.append("core_vpn_or_root_unavailable_on_westlake")
+    elif os_priv_core_failed:
+        obs_core = cs.ACTUAL_FAIL
+        core_reasons.append("core_accessibility_or_dpm_unavailable_on_westlake")
     elif audio_core_failed:
         obs_core = cs.ACTUAL_FAIL
         core_reasons.append("core_unmuted_audio_failed")
@@ -656,6 +782,11 @@ def run_blind_trial(
                     max_controls=5,
                 )
                 ctrl = next((c for c in ocr_cands if (c["cx"] // 64, c["cy"] // 64) not in tapped_buckets), None)
+            # 3rd-tier fallback: colored visual CTA pill / FAB (handles icon-only Compose/Material3 buttons)
+            if ctrl is None and prev_shot.exists():
+                v_cta = find_visual_cta_button(prev_shot)
+                if v_cta and (v_cta["cx"] // 64, v_cta["cy"] // 64) not in tapped_buckets:
+                    ctrl = v_cta
             if ctrl is None:
                 break
             tapped_buckets.add((ctrl["cx"] // 64, ctrl["cy"] // 64))
@@ -678,7 +809,8 @@ def run_blind_trial(
             # If audio oracle required, sample 3-layer audio right after tapping a control!
             if "audio_unmuted_hardware_stream" in req_oracles:
                 cur_audio = _probe_audio_3layer(dev, pkg, pid)
-                cur_audio["play_control_tapped"] = bool(prefer_re and prefer_re.search(ctrl["label"]))
+                clean_lbl = ctrl["label"].removeprefix("ocr:")
+                cur_audio["play_control_tapped"] = bool(prefer_re and len(clean_lbl) <= 28 and prefer_re.search(clean_lbl))
                 if audio_probe is None or cur_audio.get("active"):
                     audio_probe = cur_audio
                 if cur_audio.get("active"):
@@ -690,10 +822,32 @@ def run_blind_trial(
                     if audio_probe["active"]:
                         break
 
+        # If taps yielded zero screen delta (e.g., swipe-only intro carousel like "Swipe to start"),
+        # try one clean horizontal swipe-left gesture before concluding UI is non-responsive.
+        if (not interact_deltas or max(interact_deltas) < 2.0) and not vt_changed:
+            swipe_shot = tdir / "05_interact_swipe.jpeg"
+            dev.swipe(int(dev.width * 0.85), int(dev.height * 0.52), int(dev.width * 0.15), int(dev.height * 0.52), ms=320)
+            tapped_labels.append("swipe_left")
+            time.sleep(2.0)
+            dev.screenshot(swipe_shot)
+            s_rms = region_rms_diff(prev_shot, swipe_shot)
+            if s_rms is not None:
+                interact_deltas.append(s_rms)
+            aid, vt_sw = _current_views(dev, pkg, aid)
+            sw_texts = set(str(v.get("text") or v.get("desc") or "").strip() for v in vt_sw if (v.get("text") or v.get("desc")))
+            if sw_texts != prev_texts:
+                vt_changed = True
+            prev_shot = swipe_shot
+            prev_texts = sw_texts
+
         # Fallback: if no interactive control matched audio directly, still capture 3-layer audio state
-        if "audio_unmuted_hardware_stream" in req_oracles and audio_probe is None:
-            audio_probe = _probe_audio_3layer(dev, pkg, pid)
-            audio_probe["play_control_tapped"] = False
+        if "audio_unmuted_hardware_stream" in req_oracles:
+            if audio_probe is None:
+                audio_probe = _probe_audio_3layer(dev, pkg, pid)
+                audio_probe["play_control_tapped"] = False
+            ocr_media_chk = ocr_live + " " + " ".join(prev_texts)
+            if _EMPTY_MEDIA_LIB_RE.search(ocr_media_chk) and not audio_probe.get("active"):
+                audio_probe["empty_media_library"] = True
 
         # If VPN / Root oracle required, check TUN interface & any failure banner in ViewTree/OCR
         if "vpn_capability_check" in req_oracles:
@@ -708,7 +862,12 @@ def run_blind_trial(
                 "tapped_controls": tapped_labels,
             }
 
-        # Check process liveness + BG/FG continuity (with minimal light-mode empty-state reconciliation)
+        # If interactive tapping drove a major live screen transition (e.g., Flutter language picker),
+        # the app is clearly NOT stuck on a frozen splash screen.
+        if splash_stalled and interact_deltas and max(interact_deltas) >= 15.0:
+            splash_stalled, splash_reason = False, ""
+
+        # Check process liveness + BG/FG continuity (with minimal single-color UI reconciliation)
         cur_pids = dev.pids_of(pkg)
         alive_after = bool(cur_pids)
         same_pid_now = bool(pid is not None and pid in cur_pids)
@@ -719,8 +878,8 @@ def run_blind_trial(
             bg_vis = oracles.detect_visual_anomaly(shot_bgfg)
             _, bg_vt = _current_views(dev, pkg, aid)
             bg_ocr, _ = l4_ocr.extract_ocr_text(shot_bgfg)
-            bg_words = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+", bg_ocr or ""))
-            if _is_minimal_light_mode_ui(bg_vis, len(bg_vt), bg_words):
+            bg_words = _count_unicode_words(bg_ocr)
+            if _is_minimal_rendered_app_ui(bg_vis, len(bg_vt), bg_words):
                 bg_fg["non_blank"] = True
                 bg_fg["anomalous"] = False
                 bg_fg["minimal_light_ui_override"] = True
@@ -732,6 +891,18 @@ def run_blind_trial(
             or hilog_errs.get("anr")
             or hilog_errs.get("native_crash")
         )
+
+        # Inspect captured hilog for OS-privilege / MANAGE_ALL_FILES_ACCESS_PERMISSION gaps
+        hilog_file = tdir / "hilog.txt"
+        hilog_raw = hilog_file.read_text(encoding="utf-8", errors="ignore") if hilog_file.is_file() else ""
+        os_priv_probe = {
+            "accessibility_bound": False,
+            "device_admin_active": False,
+            "manage_all_files_no_equiv": bool(
+                "MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" in hilog_raw
+                or "MANAGE_ALL_FILES_ACCESS_PERMISSION" in hilog_raw
+            ),
+        }
 
         verdict = adjudicate_blind_observation(
             forecast=forecast,
@@ -749,6 +920,7 @@ def run_blind_trial(
             bg_fg=bg_fg,
             audio_probe=audio_probe,
             vpn_probe=vpn_probe,
+            os_priv_probe=os_priv_probe,
         )
 
         hero = shot_int1 if shot_int1.exists() else (shot_live if shot_live.exists() else shot_t2)
