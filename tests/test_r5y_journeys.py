@@ -40,7 +40,7 @@ class TestR5yJourneys(unittest.TestCase):
                 self.assertIn(j, fj.JOURNEYS)
 
     def test_r5y_anti_false_pass_guards_present(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Guard 1: Taobao Platform Service Agreement hyperlink inside login wall
         self.assertIn("platform service agreement|exemption or limitation of liability", src)
         # Guard 2: Microsoft Excel all-files storage permission modal refusal

@@ -29,7 +29,7 @@ class TestR5tJourneys(unittest.TestCase):
             self.assertIn(name, fj.PRESETS["r5t_expansion"])
 
     def test_r5t_anti_false_pass_guards(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Calculator must require visible OCR '65' in addition to ViewTree (prevents tooltip occlusion false pass)
         self.assertIn("exact_65 = vt_65 and ocr_65", src)
         # DeskClock stopwatch must require real pixel tick diff >= 1.5 (never pass on tick_rms=0.0)
@@ -38,7 +38,7 @@ class TestR5tJourneys(unittest.TestCase):
         self.assertIn("you now need to sign in|create an account to continue|sign in.*register for free", src)
 
     def test_zoom_workplace_bilingual_en_zh_support(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         m = re.search(r"def journey_zoom_workplace_deep.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -58,7 +58,7 @@ class TestR5tJourneys(unittest.TestCase):
         self.assertIn('dev.input_hw_keys("1234567890"', body)
 
     def test_facebook_coldstart_poll_and_profile_navigation(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         m = re.search(r"def journey_facebook_meta.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -67,7 +67,7 @@ class TestR5tJourneys(unittest.TestCase):
         self.assertIn("oracles.detect_visual_anomaly(shot2)", body)
 
     def test_mtr_dismiss_regex_anchored_with_explore_yourself_now(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         m = re.search(r"def journey_mtr_hk_transit.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)

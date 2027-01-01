@@ -41,7 +41,7 @@ class TestR5zJourneys(unittest.TestCase):
             self.assertIn(j, fj.JOURNEYS)
 
     def test_r5z_anti_false_pass_guards_and_system_back(self):
-        src = (REPO / "device" / "l4_functional_journeys.py").read_text(encoding="utf-8")
+        src = fj.combined_journey_source()
         # Guard 1: bg_fg_check retries transient splash/wallpaper and refuses ANY visual anomaly (e.g., FLAG_SECURE black screen)
         m_bg = re.search(r"def bg_fg_check\(.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m_bg)
