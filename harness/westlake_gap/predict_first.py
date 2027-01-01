@@ -196,6 +196,71 @@ def load_capability_profile(
     return prof
 
 
+def _extract_launcher_from_xmltree(xmltree: str) -> str:
+    """Resolve MAIN/LAUNCHER component from `aapt2 dump xmltree`, including `<activity-alias>`.
+
+    Many modern apps (e.g. Fossify suite, Loop Habit Tracker, dynamic-icon apps) declare
+    `android.intent.category.LAUNCHER` on `<activity-alias>` elements so `aapt2 dump badging`
+    can omit `launchable-activity:`. Prefers an enabled entry, else falls back to `targetActivity`.
+    """
+    candidates: list[tuple[bool, str, str]] = []  # (enabled, name, target_activity)
+    cur_kind = ""
+    cur_name = ""
+    cur_target = ""
+    cur_enabled = True
+    in_filter = False
+    has_main = False
+    has_launcher = False
+
+    def _flush() -> None:
+        if cur_kind in ("activity", "activity-alias") and has_main and has_launcher and (cur_name or cur_target):
+            candidates.append((cur_enabled, cur_name, cur_target))
+
+    for raw in xmltree.splitlines():
+        s = raw.strip()
+        if s.startswith("E: activity-alias "):
+            _flush()
+            cur_kind, cur_name, cur_target, cur_enabled = "activity-alias", "", "", True
+            in_filter = has_main = has_launcher = False
+        elif s.startswith("E: activity "):
+            _flush()
+            cur_kind, cur_name, cur_target, cur_enabled = "activity", "", "", True
+            in_filter = has_main = has_launcher = False
+        elif s.startswith("E: service ") or s.startswith("E: receiver ") or s.startswith("E: provider "):
+            _flush()
+            cur_kind = ""
+            in_filter = has_main = has_launcher = False
+        elif cur_kind and s.startswith("E: intent-filter"):
+            if has_main and has_launcher:
+                _flush()
+            in_filter = True
+            has_main = has_launcher = False
+        elif cur_kind and not in_filter:
+            if "android:name(" in s:
+                m = re.search(r'="([^"]+)"', s)
+                if m:
+                    cur_name = m.group(1)
+            elif "android:targetActivity(" in s:
+                m = re.search(r'="([^"]+)"', s)
+                if m:
+                    cur_target = m.group(1)
+            elif "android:enabled(" in s and "=false" in s.lower():
+                cur_enabled = False
+        elif cur_kind and in_filter:
+            if '"android.intent.action.MAIN"' in s:
+                has_main = True
+            elif '"android.intent.category.LAUNCHER"' in s:
+                has_launcher = True
+    _flush()
+
+    for enabled, name, target in candidates:
+        if enabled:
+            return target or name
+    if candidates:
+        return candidates[0][2] or candidates[0][1]
+    return ""
+
+
 def _parse_aapt2_manifest(apk_path: Path, aapt2: str | None) -> dict[str, Any]:
     info: dict[str, Any] = {
         "package": "",
@@ -251,6 +316,9 @@ def _parse_aapt2_manifest(apk_path: Path, aapt2: str | None) -> dict[str, Any]:
         text=True,
         check=False,
     ).stdout
+
+    if not info["launcher_activity"]:
+        info["launcher_activity"] = _extract_launcher_from_xmltree(xmltree)
 
     if "android.permission.BIND_VPN_SERVICE" in xmltree or "android.net.VpnService" in xmltree:
         info["has_bind_vpn_service"] = True
@@ -474,9 +542,17 @@ def scan_apk_capabilities(apk_path: Path, *, aapt2: str | None = None) -> dict[s
     if wm_hits:
         _record("workmanager_deferred", severity="feature", core=False, evidence=wm_hits)
 
-    # 12. AppWidgets (optional feature unless widget-only app)
+    # 12. AppWidgets (CORE unsupported feature for dedicated widget apps; optional for general apps)
     if manifest["has_appwidget_receiver"]:
-        _record("app_widgets_homescreen", severity="optional", core=False, evidence=["manifest:APPWIDGET_UPDATE"])
+        pkg_l = manifest["package"].lower()
+        lbl_l = manifest["application_label"].lower()
+        widget_core = ("widget" in pkg_l) or ("widget" in lbl_l)
+        _record(
+            "app_widgets_homescreen",
+            severity="core" if widget_core else "optional",
+            core=widget_core,
+            evidence=["manifest:APPWIDGET_UPDATE"],
+        )
 
     # 13. HARD SYSTEM CAPABILITY GAPS (VPN, Root, Accessibility, DeviceAdmin, NFC, BLE, Play Integrity)
     if manifest["has_bind_vpn_service"]:
@@ -603,6 +679,12 @@ def predict_apk(
         required_oracles.append("audio_unmuted_hardware_stream")
     if "vpn_service" in signals:
         required_oracles.append("vpn_capability_check")
+    if "accessibility_service" in signals:
+        required_oracles.append("accessibility_capability_check")
+    if "device_admin_dpm" in signals:
+        required_oracles.append("device_admin_capability_check")
+    if "manage_external_storage_intent" in signals:
+        required_oracles.append("manage_external_storage_check")
     if "exact_alarm_wakeup" in signals:
         required_oracles.append("exact_alarm_caveat")
     if "webview_rendering" in signals:

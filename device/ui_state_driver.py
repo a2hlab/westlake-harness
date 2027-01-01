@@ -151,7 +151,8 @@ _CONSENT_RE = re.compile(
     r"welcome to the weather|personalize your places|set and save the app|"
     r"tell us where you are|content tailored to|step 1 of|step 2 of|i understand.*privacy|"
     r"\bwelcome\b.*(?:\bskip\b|get started|swipe left|explore all the features)|"
-    r"(?:final\s+)?changelogs?\b.*\bok\b|what'?s new\b.*\bok\b)",
+    r"(?:final\s+)?changelogs?\b.*\bok\b|what'?s new\b.*\bok\b|"
+    r"(?:new\s+)?update available\b.*\b(?:later|not now|dismiss|cancel)\b)",
     re.I | re.S,
 )
 
