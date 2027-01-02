@@ -123,6 +123,25 @@
         }
       }
     },
+    "westlake_r6f_op6t": {
+      "description": "Westlake v2 r6f on OnePlus 6T (OpenHarmony 7.0.0.38, arm64-only, Mesa FD630; routes special-access Settings intents and fixes AOSP REQUEST_IGNORE_BATTERY_OPTIMIZATIONS & action.MANAGE_OVERLAY_PERMISSION spellings)",
+      "runtime_jar_sha256": "067755b8f5940a66657bdf744db1bdebb0ae2a6a48d7f5fefda5146dee1055bc",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "supported_abis": ["arm64-v8a"],
+      "api_level": 37,
+      "gms_d2_enabled": false,
+      "extends": "westlake_r6c_v3_op6t",
+      "overrides": {
+        "special_access_settings_intents": {
+          "status": "SUPPORTED",
+          "evidence": "r6f IntentWantConverter routes per-app and global special-access Settings intents (MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, MANAGE_ALL_FILES_ACCESS_PERMISSION, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, action.MANAGE_OVERLAY_PERMISSION, REQUEST_SCHEDULE_EXACT_ALARM, APP_LOCALE_SETTINGS, REGIONAL_PREFERENCES_SETTINGS, ACTION_NOTIFICATION_LISTENER_SETTINGS, POWER_USAGE_SUMMARY) to OH Settings MainAbility / application_info_entry with zero ActivityNotFoundException"
+        },
+        "manage_external_storage_intent": {
+          "status": "DEGRADED",
+          "evidence": "r6f eliminates fatal ActivityNotFoundException by routing MANAGE_APP_ALL_FILES_ACCESS_PERMISSION / MANAGE_ALL_FILES_ACCESS_PERMISSION to OH Settings (verified live on Godot v3, Jigsaw, Fossify File Manager), while full all-files grant still requires OH FILE_ACCESS_MANAGER"
+        }
+      }
+    },
     "westlake_pre_r6b_legacy": {
       "description": "Pre-r6b legacy runtime (missing SplashScreen.OnExitAnimationListener handoff; used to verify historical failure prediction)",
       "runtime_jar_sha256": "a59cc87e74a86ba2c03aa1bedd6889d76a67829d93839bb2cb922cc16ef39f22",
