@@ -11,19 +11,26 @@ Every oracle in this module is pure, deterministic, and adversarial-tested by
   3. `check_temporal_video_motion()`-- 3-frame (t0->t1->t2) center-ROI temporal motion + 8x8 tile
                                        spatial coverage check (rejects blinking cursors/spinners).
   4. `parse_sa3009_audio()`         -- Distinguishes active RUNNING streams (`rendererState : 2`
-                                       or `RUNNING`) from paused/stopped/prepared streams and parses
-                                       `appVolume` so muted streams are detectable.
+                                       or `RUNNING`) per renderer, rejects stray foreign `RUNNING`
+                                       tokens, and computes per-stream `usable_ids` with `appVolume > 0`.
   5. `parse_sa3001_hpae_audio()`    -- Parses OpenHarmony SA 3001 (`hidumper -s 3001 -a -p`) HPAE
                                        AudioServer playback sink graph + per-stream package/PID
                                        attribution, verifying `Status: RUNNING` AND live graph
                                        connection into `hpaeSinkOutputNode`.
-  6. `merge_audio_probes()`         -- Two-layer hardware-attributed audio verifier (SA 3009 policy
-                                       + SA 3001 HPAE sink) rejecting foreign-app, paused, muted,
-                                       or disconnected audio streams.
-  7. `detect_visual_anomaly()`      -- Unified visual sanity oracle combining content_stddev,
+  6. `parse_alsa_pcm_playback_counters()` -- Read-only playback-only ALSA `/proc/asound/.../pcm*p`
+                                       hardware counter parser (`hw_ptr`, `appl_ptr`, `rate`).
+  7. `merge_audio_probes()`         -- Multi-layer hardware-attributed audio verifier (SA 3009 policy
+                                       + SA 3001 HPAE sink + system volume > 0) enforcing same
+                                       `stream_id` corroboration and flagging `SA 3001` vs `SA 3009`
+                                       sequential-read skew explicitly.
+  8. `verify_audio_stream_continuity()` -- Rejects cross-`stream_id` sample groups (never computes
+                                       frame deltas across renderer switches), rejects muted windows
+                                       and unresolved service skew, and validates bounded (`<= 4.0s`)
+                                       corroborating re-reads + ALSA PCM hardware frame progression.
+  9. `detect_visual_anomaly()`      -- Unified visual sanity oracle combining content_stddev,
                                        compositor window-clip, and >94% solid-black/white dead
                                        viewport dominance with low edge energy.
-  8. `evaluate_journey_verdict()`   -- Unified fail-closed verdict adjudicator enforcing PID
+ 10. `evaluate_journey_verdict()`   -- Unified fail-closed verdict adjudicator enforcing PID
                                        continuity, zero faults, zero poison dialogs, zero clipping,
                                        zero visual anomalies, and multi-axis AV/functional contracts.
 """
@@ -239,38 +246,91 @@ def check_temporal_video_motion(
     }
 
 
+PLAYBACK_COUNTERS_CMD = (
+    'for f in /proc/asound/card*/pcm*p/sub*/status; do '
+    'test -r "$f" || continue; echo "$f"; '
+    'grep -E "^(state|hw_ptr|appl_ptr)[ :]|^closed$" "$f" || true; '
+    'grep -E "^rate:" "${f%/*}/hw_params" 2>/dev/null || true; '
+    'done; echo WL_PLAYBACK_END'
+)
+
+AUDIO_SNAPSHOT_CMD = (
+    'hidumper -s 3009 -a "-v" 2>/dev/null; echo WL_VOL_END; '
+    'hidumper -s 3001 -a "-p" 2>/dev/null; echo WL_SERVER_END; '
+    'hidumper -s 3009 -a "-s" 2>/dev/null; echo WL_POLICY_END; '
+    '{ ' + PLAYBACK_COUNTERS_CMD + '; }'
+)
+
+
 def parse_sa3009_audio(raw_dump: str) -> dict[str, Any]:
-    """Parse OpenHarmony SA 3009 (`hidumper -s 3009 -a -s`) output strictly.
+    """Parse OpenHarmony SA 3009 (`hidumper -s 3009 -a -s`) output strictly per renderer.
 
     In OH 7.0 `AudioRenderer`:
       rendererState : 2 == RENDERER_RUNNING (active playback)
       rendererState : 3 == RENDERER_STOPPED
       rendererState : 4 == RENDERER_RELEASED
       rendererState : 5 == RENDERER_PAUSED
-    Only RUNNING streams count as `active=True` so paused/prepared streams never spoof audio.
+    Only RUNNING, unmuted streams count as usable so paused/prepared/muted streams or
+    unrelated subsystem `RUNNING` tokens can never spoof active audio.
     """
     m_cnt = re.search(r"audiorenderer stream size\s*:\s*(\d+)", raw_dump, re.I)
-    total_streams = int(m_cnt.group(1)) if m_cnt else 0
-    running_words = len(re.findall(r"\bRUNNING\b", raw_dump))
-    # OH 7.0 numeric rendererState / rendererStatus : 2 == RENDERER_RUNNING
-    running_state_nums = len(re.findall(r"rendererStat(?:e|us)\s*:\s*2\b", raw_dump, re.I))
-    paused_state_nums = len(re.findall(r"rendererStat(?:e|us)\s*:\s*5\b", raw_dump, re.I))
-    running_streams = max(running_words, running_state_nums)
-    if total_streams == 0 and (running_state_nums or paused_state_nums):
-        total_streams = running_state_nums + paused_state_nums
+    states = re.findall(r"\brendererState\s*[:=]\s*(\w+)", raw_dump, re.I)
+    statuses = re.findall(r"\brendererStatus\s*[:=]\s*(\w+)", raw_dump, re.I)
+    effective_states = states or statuses
+    total_streams = int(m_cnt.group(1)) if m_cnt else len(effective_states)
+    running_streams = sum(s.upper() in {"2", "RUNNING"} for s in effective_states)
+    paused_streams = sum(s.upper() in {"5", "PAUSED"} for s in effective_states)
+    consistent = (
+        total_streams == len(effective_states)
+        and (not states or not statuses or len(states) == len(statuses))
+    )
     rates = re.findall(r"samplingRate\s*[:=]\s*(\d+)|sampleRate\s*[:=]\s*(\d+)", raw_dump, re.I)
     flat_rates = [int(a or b) for a, b in rates if (a or b)]
     vols = [int(v) for v in re.findall(r"appVolume\s*[:=]\s*(\d+)", raw_dump, re.I)]
     stream_ids = [int(s) for s in re.findall(r"streamId\s*[:=]\s*(\d+)", raw_dump, re.I)]
+    usages = [int(u) for u in re.findall(r"\bstreamUsage\s*[:=]\s*(\d+)\b", raw_dump, re.I)]
     muted_all = bool(vols) and all(v == 0 for v in vols)
+
+    # State and appVolume are per renderer; never credit a target stream with another stream's state/volume.
+    usable_ids: list[int] = []
+    if (
+        consistent
+        and stream_ids
+        and len(stream_ids) == len(effective_states)
+        and len(set(stream_ids)) == len(stream_ids)
+        and (not vols or len(vols) == len(stream_ids))
+    ):
+        for idx, (sid, st) in enumerate(zip(stream_ids, effective_states)):
+            st_ok = st.upper() in {"2", "RUNNING"}
+            status_ok = (not statuses) or (statuses[idx].upper() in {"2", "RUNNING"})
+            vol_ok = (not vols) or (vols[idx] > 0)
+            if st_ok and status_ok and vol_ok:
+                usable_ids.append(sid)
+
+    if stream_ids:
+        active = bool(consistent and not muted_all and usable_ids)
+    else:
+        status_ok_single = (not statuses) or all(s.upper() in {"2", "RUNNING"} for s in statuses)
+        active = bool(
+            consistent
+            and not muted_all
+            and total_streams >= 1
+            and running_streams >= 1
+            and status_ok_single
+            and (not vols or any(v > 0 for v in vols))
+        )
+
     return {
         "renderer_stream_count": total_streams,
         "running_streams": running_streams,
-        "paused_streams": paused_state_nums,
-        "active": running_streams > 0 and not muted_all,
+        "paused_streams": paused_streams,
+        "consistent": consistent,
+        "active": active,
         "muted": muted_all,
         "app_volumes": vols[:4],
-        "stream_ids": stream_ids[:4],
+        "stream_ids": stream_ids,
+        "usable_ids": usable_ids,
+        "stream_usages": usages,
         "sample_rates": flat_rates[:4],
     }
 
@@ -340,9 +400,56 @@ def parse_sa3001_hpae_audio(
         "matched_streams": len(matching),
         "running_streams": len(running_matched),
         "wired_running_streams": len(wired_running),
+        "wired_ids": [s["stream_id"] for s in wired_running if s["stream_id"] > 0],
+        "owner_checked": bool(expected_pkg is not None or expected_pid is not None),
         "connected_sessions": sorted(connected_sessions),
         "active": len(wired_running) > 0,
         "streams": streams[:6],
+    }
+
+
+def parse_alsa_pcm_playback_counters(raw_dump: str) -> dict[str, Any]:
+    """Parse read-only ALSA playback-only (`/proc/asound/card*/pcm*p/sub*/status`) counters.
+
+    Strictly ignores capture devices (`pcm*c`) and non-RUNNING PCMs, and fails closed
+    (`complete=False`) on truncated, missing-sentinel, or duplicate-path dumps.
+    """
+    stripped = (raw_dump or "").strip()
+    if not stripped:
+        return {"complete": False, "running_pcms": {}, "running_count": 0}
+    lines = stripped.splitlines()
+    has_sentinel = lines[-1].strip() == "WL_PLAYBACK_END"
+    # Split on any ALSA status header (both playback pcm*p and capture pcm*c) so a capture
+    # block never bleeds into the preceding playback block, then strictly ignore pcm*c!
+    parts = re.split(r"(?m)^/proc/asound/(card\d+/pcm\d+[pc]/sub\d+)/status\s*$", raw_dump)
+    all_paths = parts[1::2]
+    all_blocks = parts[2::2]
+    pb_entries = [(p, b) for p, b in zip(all_paths, all_blocks) if re.search(r"/pcm\d+p/", p)]
+    pb_paths = [p for p, _ in pb_entries]
+
+    complete = bool(
+        has_sentinel
+        and pb_paths
+        and len(set(pb_paths)) == len(pb_paths)
+        and not parts[0].strip()
+    )
+    running_pcms: dict[str, dict[str, int]] = {}
+    for path, block in pb_entries:
+        clean_block = re.sub(r"(?m)^WL_PLAYBACK_END\s*$", "", block)
+        states = re.findall(r"(?m)^(?:state:\s*([A-Z_]+)|closed)\s*$", clean_block)
+        if len(states) != 1 or states[0] not in ("", "OPEN", "SETUP", "PREPARED", "RUNNING"):
+            complete = False
+            continue
+        fields = dict(re.findall(r"(?m)^(state|hw_ptr|appl_ptr|rate)\s*:\s*(\w+)", clean_block))
+        if fields.get("state") == "RUNNING":
+            parsed_nums = {k: int(v) for k, v in fields.items() if k != "state" and v.isdecimal()}
+            if {"hw_ptr", "appl_ptr", "rate"} <= set(parsed_nums):
+                running_pcms[path] = parsed_nums
+
+    return {
+        "complete": complete,
+        "running_pcms": running_pcms,
+        "running_count": len(running_pcms),
     }
 
 
@@ -385,24 +492,219 @@ def merge_audio_probes(
     sa3009: dict[str, Any],
     sa3001: dict[str, Any] | None = None,
     sa3009_volume: dict[str, Any] | None = None,
+    pcm_counters: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Combine SA 3009 policy dump, SA 3001 HPAE hardware sink dump, and system stream volume fail-closed."""
+    """Combine SA 3009 policy, SA 3001 HPAE sink, system volume, and optional ALSA PCM counters fail-closed.
+
+    Enforces per-stream `stream_id` corroboration between SA 3001 (HPAE hardware sink) and
+    SA 3009 (audio_policy): mismatched IDs from sequential reads are flagged as `service_skew=True`
+    and NEVER credited as active playback.
+    """
     out = dict(sa3009)
+    out["corroborated_stream_ids"] = []
+    out["service_skew"] = False
+
     if sa3001 and sa3001.get("available"):
         out["hpae_sa3001"] = sa3001
-        # When SA 3001 HPAE data is present, require BOTH non-muted SA 3009 RUNNING
-        # AND a wired RUNNING stream on SA 3001 matching the expected app/PID!
-        out["active"] = bool(sa3009.get("active")) and bool(sa3001.get("active"))
-        out["hpae_verified"] = bool(sa3001.get("active"))
+        has_structured_ids = ("wired_ids" in sa3001) and ("stream_ids" in sa3009)
+        if has_structured_ids:
+            wired_ids = [int(x) for x in (sa3001.get("wired_ids") or []) if int(x) > 0]
+            sa3009_stream_ids = [int(x) for x in (sa3009.get("stream_ids") or []) if int(x) > 0]
+            sa3009_usable_ids = [int(x) for x in (sa3009.get("usable_ids") or []) if int(x) > 0]
+
+            if sa3009_stream_ids:
+                corroborated = sorted(set(wired_ids) & set(sa3009_usable_ids))
+                # Skew: both services see running streams (or disjoint IDs) but disagree on stream_id!
+                disjoint_running = bool(wired_ids and sa3009_usable_ids and not corroborated)
+                disjoint_ids = bool(wired_ids and not (set(wired_ids) & set(sa3009_stream_ids)) and not sa3009.get("muted"))
+                skew = disjoint_running or disjoint_ids
+                out["corroborated_stream_ids"] = corroborated
+                out["service_skew"] = skew
+                if skew:
+                    out["skew_detail"] = {
+                        "sa3001_wired_ids": sorted(wired_ids),
+                        "sa3009_stream_ids": sorted(sa3009_stream_ids),
+                        "sa3009_usable_ids": sorted(sa3009_usable_ids),
+                    }
+                out["hpae_verified"] = bool(sa3001.get("active") and corroborated)
+                out["active"] = bool(sa3009.get("active") and out["hpae_verified"])
+            elif (
+                sa3009.get("active")
+                and sa3001.get("active")
+                and sa3009.get("renderer_stream_count") == 1
+                and sa3001.get("total_streams") == 1
+            ):
+                # Minimal SA 3009 dump without explicit streamId lines (single stream on both sides)
+                out["corroborated_stream_ids"] = sorted(wired_ids)
+                out["hpae_verified"] = True
+                out["active"] = True
+            else:
+                skew = bool(wired_ids and not sa3009.get("muted") and sa3009.get("renderer_stream_count", 0) == 0)
+                out["service_skew"] = skew
+                if skew:
+                    out["skew_detail"] = {
+                        "sa3001_wired_ids": sorted(wired_ids),
+                        "sa3009_stream_ids": [],
+                        "sa3009_usable_ids": [],
+                    }
+                out["hpae_verified"] = False
+                out["active"] = False
+        else:
+            # Backward-compatible minimal synthetic dict path
+            out["active"] = bool(sa3009.get("active")) and bool(sa3001.get("active"))
+            out["hpae_verified"] = bool(sa3001.get("active"))
     else:
         out["hpae_verified"] = False
+
     if sa3009_volume is not None:
         out["system_volume"] = sa3009_volume
         out["speaker_enabled"] = bool(sa3009_volume.get("speaker_enabled"))
         if not out["speaker_enabled"]:
             out["active"] = False
             out["muted_reason"] = str(sa3009_volume.get("reason") or "system_stream_muted")
+
+    if pcm_counters is not None:
+        out["pcm_counters"] = pcm_counters
     return out
+
+
+def verify_audio_stream_continuity(
+    samples: list[dict[str, Any]],
+    *,
+    min_duration_s: float = 1.0,
+    max_reread_gap_s: float = 4.0,
+    require_pcm_progress: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed sustained audio continuity oracle enforcing stream-ID & service-skew invariants.
+
+    Guarantees:
+      1. Rejects muted windows (`speaker_enabled=False` or `muted=True`) even if PCM counters move.
+      2. Rejects unresolved `SA 3001` vs `SA 3009` sequential-read skew (`service_skew=True`).
+      3. When a sample carries a bounded corroborating `recheck` record (taken after transient
+         skew during a renderer switch), requires `0 < (recheck_at - initial_skew_at) <= max_reread_gap_s`
+         and exact convergence onto the newly observed SA 3009 `stream_id`.
+      4. Rejects cross-`stream_id` sample groups outright: NEVER computes or credits frame deltas
+         across two different renderer/stream IDs (e.g. `100950 -> 100951`).
+      5. When ALSA PCM counters are present (or `require_pcm_progress=True`), verifies real-time
+         `hw_ptr` and `appl_ptr` progression on the same single `RUNNING` playback PCM device.
+    """
+    if len(samples) < 2:
+        return {"verified": False, "reason": "insufficient_samples", "stream_ids": [], "pcm_progress": None}
+
+    timestamps: list[float] = []
+    for idx, s in enumerate(samples):
+        at = s.get("at")
+        if at is None:
+            return {"verified": False, "reason": f"missing_timestamp_at_{idx}", "stream_ids": [], "pcm_progress": None}
+        timestamps.append(float(at))
+        if idx > 0 and timestamps[idx] <= timestamps[idx - 1]:
+            return {"verified": False, "reason": "non_monotonic_timestamps", "stream_ids": [], "pcm_progress": None}
+
+    duration_s = timestamps[-1] - timestamps[0]
+    if duration_s < min_duration_s:
+        return {
+            "verified": False,
+            "reason": f"duration_too_short({duration_s:.2f}s<{min_duration_s:.2f}s)",
+            "stream_ids": [],
+            "pcm_progress": None,
+        }
+
+    group_ids: list[list[int]] = []
+    for idx, s in enumerate(samples):
+        if s.get("recheck_failed"):
+            return {"verified": False, "reason": f"recheck_failed_at_{idx}", "stream_ids": [], "pcm_progress": None}
+        if s.get("service_skew"):
+            return {"verified": False, "reason": f"unresolved_service_skew_at_{idx}", "stream_ids": [], "pcm_progress": None}
+        sys_vol = s.get("system_volume")
+        if s.get("speaker_enabled") is False or (isinstance(sys_vol, dict) and not sys_vol.get("speaker_enabled")) or s.get("muted"):
+            return {"verified": False, "reason": f"muted_stream_at_{idx}", "stream_ids": [], "pcm_progress": None}
+        if not s.get("active"):
+            return {"verified": False, "reason": f"inactive_sample_at_{idx}", "stream_ids": [], "pcm_progress": None}
+
+        cids = sorted(int(x) for x in (s.get("corroborated_stream_ids") or []) if int(x) > 0)
+        if not cids:
+            return {"verified": False, "reason": f"missing_corroborated_stream_ids_at_{idx}", "stream_ids": [], "pcm_progress": None}
+
+        recheck = s.get("recheck")
+        if recheck is not None:
+            init_at = recheck.get("initial_skew_at")
+            rec_at = recheck.get("recheck_at")
+            if init_at is None or rec_at is None:
+                return {"verified": False, "reason": f"malformed_recheck_at_{idx}", "stream_ids": [], "pcm_progress": None}
+            gap = float(rec_at) - float(init_at)
+            if gap <= 0.0 or gap > max_reread_gap_s:
+                return {
+                    "verified": False,
+                    "reason": f"reread_gap_exceeded({gap:.2f}s>{max_reread_gap_s:.2f}s)",
+                    "stream_ids": [],
+                    "pcm_progress": None,
+                }
+            init_s3001 = set(int(x) for x in (recheck.get("initial_sa3001_wired_ids") or []))
+            init_s3009 = set(int(x) for x in (recheck.get("initial_sa3009_usable_ids") or []))
+            conv = sorted(int(x) for x in (recheck.get("converged_stream_ids") or []))
+            if not init_s3001 or not init_s3009 or (init_s3001 & init_s3009):
+                return {"verified": False, "reason": f"invalid_initial_skew_at_{idx}", "stream_ids": [], "pcm_progress": None}
+            if conv != cids or not (set(conv) <= init_s3009):
+                return {"verified": False, "reason": f"recheck_stream_mismatch_at_{idx}", "stream_ids": [], "pcm_progress": None}
+
+        group_ids.append(cids)
+
+    # CRITICAL INVARIANT: Reject cross-stream_id groups outright (never stitch frame deltas across renderers!)
+    expected_ids = group_ids[0]
+    for idx, ids in enumerate(group_ids[1:], 1):
+        if ids != expected_ids:
+            return {
+                "verified": False,
+                "reason": f"cross_stream_id_switch({expected_ids}->{ids}_at_{idx})",
+                "stream_ids": [],
+                "pcm_progress": None,
+            }
+
+    # Optional / required ALSA PCM hardware counter progression on the SAME corroborated stream group
+    first_pcm = samples[0].get("pcm_counters")
+    last_pcm = samples[-1].get("pcm_counters")
+    pcm_progress: dict[str, Any] | None = None
+    if require_pcm_progress or (first_pcm is not None and last_pcm is not None):
+        if not (isinstance(first_pcm, dict) and isinstance(last_pcm, dict)):
+            return {"verified": False, "reason": "missing_pcm_counters", "stream_ids": expected_ids, "pcm_progress": None}
+        if not (first_pcm.get("complete") and last_pcm.get("complete")):
+            return {"verified": False, "reason": "incomplete_pcm_counters", "stream_ids": expected_ids, "pcm_progress": None}
+        r0 = first_pcm.get("running_pcms") or {}
+        r1 = last_pcm.get("running_pcms") or {}
+        if len(r0) != 1 or len(r1) != 1 or set(r0.keys()) != set(r1.keys()):
+            return {"verified": False, "reason": "pcm_device_set_mismatch", "stream_ids": expected_ids, "pcm_progress": None}
+        pcm_path = next(iter(r0.keys()))
+        a, b = r0[pcm_path], r1[pcm_path]
+        rate = int(a.get("rate") or 0)
+        if rate <= 0 or rate != int(b.get("rate") or 0):
+            return {"verified": False, "reason": "pcm_rate_mismatch", "stream_ids": expected_ids, "pcm_progress": None}
+        hw_delta = int(b["hw_ptr"]) - int(a["hw_ptr"])
+        app_delta = int(b["appl_ptr"]) - int(a["appl_ptr"])
+        expected_frames = rate * duration_s
+        if hw_delta <= 0 or app_delta <= 0:
+            return {"verified": False, "reason": "pcm_counters_stalled", "stream_ids": expected_ids, "pcm_progress": None}
+        if not (0.5 <= hw_delta / expected_frames <= 1.5 and 0.5 <= app_delta / expected_frames <= 1.5):
+            return {
+                "verified": False,
+                "reason": f"pcm_rate_out_of_bounds(hw={hw_delta},app={app_delta},exp={int(expected_frames)})",
+                "stream_ids": expected_ids,
+                "pcm_progress": None,
+            }
+        pcm_progress = {
+            "path": pcm_path,
+            "rate": rate,
+            "hw_frames": hw_delta,
+            "written_frames": app_delta,
+            "seconds": round(duration_s, 3),
+        }
+
+    return {
+        "verified": True,
+        "reason": "ok",
+        "stream_ids": expected_ids,
+        "duration_s": round(duration_s, 3),
+        "pcm_progress": pcm_progress,
+    }
 
 
 def detect_visual_anomaly(

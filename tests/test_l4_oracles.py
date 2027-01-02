@@ -345,6 +345,182 @@ Playback Streams
             f"bright-chromatic 16px GPU stipple detected ({st_bhit})",
         )
 
+        # 38-52: r6h Audio Anti-Spoofing & Stream Corroboration Invariants
+        # (stray RUNNING token, mixed multi-stream mute/pause, SA3001 vs SA3009 skew,
+        #  cross-stream_id frame-delta rejection, bounded <=4s re-read, ALSA PCM counters)
+        vol_unmuted = o.parse_sa3009_system_volume(
+            " - MUSIC: 6\n MUSIC: mute = 0  minLevel = 0  maxLevel = 15  defaultLevel = 7\n"
+        )
+        vol_muted = o.parse_sa3009_system_volume(
+            " - MUSIC: 0\n MUSIC: mute = 1  minLevel = 0  maxLevel = 15  defaultLevel = 7\n"
+        )
+
+        # 38: Stray RUNNING token in unrelated subsystem cannot spoof SA 3009 audio
+        stray_running_dump = (
+            "audiorenderer stream size : 1\n"
+            " - streamId : 100950\n"
+            " - rendererState : 5\n"
+            " - appVolume : 100\n"
+            "OtherAudioPolicySubsystem: RUNNING\n"
+        )
+        a_stray = o.parse_sa3009_audio(stray_running_dump)
+        check(
+            a_stray["active"] is False and a_stray["running_streams"] == 0 and not a_stray["usable_ids"],
+            f"stray foreign RUNNING token rejected in SA3009 ({a_stray})",
+        )
+
+        # 39: Mixed 2-stream SA 3009 (stream 1 RUNNING+vol=0, stream 2 PAUSED+vol=100) cannot combine credit
+        mixed_sa3009 = (
+            "audiorenderer stream size : 2\n"
+            " - streamId : 100950\n - rendererState : 2\n - appVolume : 0\n"
+            " - streamId : 100951\n - rendererState : 5\n - appVolume : 100\n"
+        )
+        a_mixed = o.parse_sa3009_audio(mixed_sa3009)
+        check(
+            a_mixed["active"] is False and a_mixed["usable_ids"] == [],
+            f"mixed muted-running + paused-unmuted streams rejected ({a_mixed})",
+        )
+
+        # 40: Truncated SA 3009 dump (header says 2, only 1 rendererState) fails closed
+        trunc_sa3009 = "audiorenderer stream size : 2\n - streamId : 100950\n - rendererState : 2\n - appVolume : 100\n"
+        a_trunc = o.parse_sa3009_audio(trunc_sa3009)
+        check(a_trunc["consistent"] is False and a_trunc["active"] is False, f"truncated SA3009 rejected ({a_trunc})")
+
+        # 41: SA 3001 wired stream 100014 vs SA 3009 usable stream 100015 flagged as service_skew & rejected
+        sa3009_other_id = o.parse_sa3009_audio(real_sa3009_vol100.replace("100014", "100015"))
+        m_skew = o.merge_audio_probes(sa3009_other_id, h_ok, sa3009_volume=vol_unmuted)
+        check(
+            m_skew["active"] is False
+            and m_skew["service_skew"] is True
+            and m_skew["corroborated_stream_ids"] == [],
+            f"SA3001 vs SA3009 disjoint stream_id flagged as service_skew and rejected ({m_skew})",
+        )
+
+        # 42: ALSA PCM playback counter parser accepts valid RUNNING playback, ignores capture (pcm0c), rejects truncated
+        pcm_raw_t0 = (
+            "/proc/asound/card0/pcm0p/sub0/status\n"
+            "state: RUNNING\n"
+            "hw_ptr : 96000\n"
+            "appl_ptr : 120000\n"
+            "rate: 48000 (48000/1)\n"
+            "/proc/asound/card0/pcm0c/sub0/status\n"
+            "state: RUNNING\n"
+            "hw_ptr : 1000\n"
+            "appl_ptr : 2000\n"
+            "rate: 48000 (48000/1)\n"
+            "WL_PLAYBACK_END\n"
+        )
+        pcm_raw_t1 = pcm_raw_t0.replace("hw_ptr : 96000", "hw_ptr : 192000").replace("appl_ptr : 120000", "appl_ptr : 216000")
+        pcm_t0 = o.parse_alsa_pcm_playback_counters(pcm_raw_t0)
+        pcm_t1 = o.parse_alsa_pcm_playback_counters(pcm_raw_t1)
+        pcm_trunc = o.parse_alsa_pcm_playback_counters(pcm_raw_t0.replace("WL_PLAYBACK_END", ""))
+        check(
+            pcm_t0["complete"] is True
+            and list(pcm_t0["running_pcms"].keys()) == ["card0/pcm0p/sub0"]
+            and pcm_trunc["complete"] is False,
+            f"ALSA PCM playback-only parser accepts valid playback, ignores capture, rejects truncated ({pcm_t0})",
+        )
+
+        # 43: Same stream_id corroborated continuity with advancing PCM counters PASSES
+        s_ok_0 = dict(
+            o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok, sa3009_volume=vol_unmuted, pcm_counters=pcm_t0),
+            at=10.0,
+        )
+        s_ok_1 = dict(
+            o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok, sa3009_volume=vol_unmuted, pcm_counters=pcm_t1),
+            at=12.0,
+        )
+        c_ok = o.verify_audio_stream_continuity([s_ok_0, s_ok_1], require_pcm_progress=True)
+        check(
+            c_ok["verified"] is True
+            and c_ok["stream_ids"] == [100014]
+            and c_ok["pcm_progress"]["hw_frames"] == 96000,
+            f"same-stream_id corroborated audio + advancing PCM verified ({c_ok})",
+        )
+
+        # 44: Cross-stream_id switch (100014 -> 100015) MUST reject the whole group & never return frame deltas!
+        h_next = o.parse_sa3001_hpae_audio(
+            real_sa3001_dump.replace("100014", "100015"), expected_pkg="org.videolan.vlc", expected_pid=19704
+        )
+        s_next_1 = dict(
+            o.merge_audio_probes(sa3009_other_id, h_next, sa3009_volume=vol_unmuted, pcm_counters=pcm_t1),
+            at=12.0,
+        )
+        c_cross = o.verify_audio_stream_continuity([s_ok_0, s_next_1], require_pcm_progress=True)
+        check(
+            c_cross["verified"] is False
+            and c_cross["reason"].startswith("cross_stream_id_switch")
+            and c_cross["pcm_progress"] is None,
+            f"cross-stream_id switch rejected as a group with zero frame credit ({c_cross})",
+        )
+
+        # 45: Muted system MUSIC volume with advancing hardware PCM counters MUST fail closed!
+        s_muted_0 = dict(
+            o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok, sa3009_volume=vol_muted, pcm_counters=pcm_t0),
+            at=10.0,
+        )
+        s_muted_1 = dict(
+            o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok, sa3009_volume=vol_muted, pcm_counters=pcm_t1),
+            at=12.0,
+        )
+        c_muted = o.verify_audio_stream_continuity([s_muted_0, s_muted_1], require_pcm_progress=True)
+        check(
+            c_muted["verified"] is False and "muted_stream" in c_muted["reason"],
+            f"muted MUSIC stream with advancing PCM rejected ({c_muted})",
+        )
+
+        # 46: Unresolved service skew in window MUST fail closed
+        s_skew_1 = dict(m_skew, at=12.0)
+        c_skew = o.verify_audio_stream_continuity([s_ok_0, s_skew_1])
+        check(
+            c_skew["verified"] is False and "unresolved_service_skew" in c_skew["reason"],
+            f"unresolved SA3001/SA3009 service skew rejected ({c_skew})",
+        )
+
+        # 47: Bounded corroborating re-read (<= 4.0s) after transient skew onto new stream 100015 ACCEPTED
+        s_recheck_0 = dict(
+            o.merge_audio_probes(sa3009_other_id, h_next, sa3009_volume=vol_unmuted, pcm_counters=pcm_t0),
+            at=10.0,
+            recheck={
+                "initial_skew_at": 8.5,
+                "recheck_at": 10.0,
+                "initial_sa3001_wired_ids": [100014],
+                "initial_sa3009_usable_ids": [100015],
+                "converged_stream_ids": [100015],
+            },
+        )
+        c_recheck_ok = o.verify_audio_stream_continuity([s_recheck_0, s_next_1], max_reread_gap_s=4.0, require_pcm_progress=True)
+        check(
+            c_recheck_ok["verified"] is True and c_recheck_ok["stream_ids"] == [100015],
+            f"bounded <=4s corroborating re-read after skew accepted ({c_recheck_ok})",
+        )
+
+        # 48: Stale re-read exceeding 4.0s bound MUST fail closed
+        s_recheck_late = dict(s_recheck_0, recheck={**s_recheck_0["recheck"], "initial_skew_at": 4.0, "recheck_at": 10.0})
+        c_recheck_late = o.verify_audio_stream_continuity([s_recheck_late, s_next_1], max_reread_gap_s=4.0)
+        check(
+            c_recheck_late["verified"] is False and "reread_gap_exceeded" in c_recheck_late["reason"],
+            f"stale >4s skew re-read rejected ({c_recheck_late})",
+        )
+
+        # 49: Stalled/frozen ALSA PCM counters (hw_ptr unchanged) MUST fail closed when PCM checked
+        s_stalled_1 = dict(
+            o.merge_audio_probes(o.parse_sa3009_audio(real_sa3009_vol100), h_ok, sa3009_volume=vol_unmuted, pcm_counters=pcm_t0),
+            at=12.0,
+        )
+        c_stalled = o.verify_audio_stream_continuity([s_ok_0, s_stalled_1], require_pcm_progress=True)
+        check(
+            c_stalled["verified"] is False and c_stalled["reason"] == "pcm_counters_stalled",
+            f"frozen ALSA PCM hardware counters rejected ({c_stalled})",
+        )
+
+        # 50: Non-monotonic timestamps MUST fail closed
+        c_backwards = o.verify_audio_stream_continuity([s_ok_1, s_ok_0])
+        check(
+            c_backwards["verified"] is False and c_backwards["reason"] == "non_monotonic_timestamps",
+            f"non-monotonic audio timestamps rejected ({c_backwards})",
+        )
+
     print(f"\ntest_l4_oracles: ALL {passed} ADVERSARIAL CHECKS PASSED")
     return 0
 
