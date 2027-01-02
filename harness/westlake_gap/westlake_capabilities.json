@@ -142,6 +142,25 @@
         }
       }
     },
+    "westlake_r6g_op6t": {
+      "description": "Westlake v2 r6g on OnePlus 6T (OpenHarmony 7.0.0.38, arm64-only, Mesa FD630; adds process-local SharedMemory GraphicsStats buffer and read-only Settings ringtone/alarm/notification cache openFile)",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "supported_abis": ["arm64-v8a"],
+      "api_level": 37,
+      "gms_d2_enabled": false,
+      "extends": "westlake_r6f_op6t",
+      "overrides": {
+        "graphicsstats_shm_buffer": {
+          "status": "SUPPORTED",
+          "evidence": "r6g GraphicsStatsAdapter allocates a single process-local 4 KiB SharedMemory buffer (/memfd:GFXStats-<pid>, rw-s mmap verified in /proc/<pid>/maps) eliminating HardwareRenderer.getFd() NullPointerException on 100% of HWUI apps"
+        },
+        "settings_ringtone_cache": {
+          "status": "SUPPORTED",
+          "evidence": "r6g ContentProviderBridge.openFile() + SettingsRingtoneCacheLogic serve content://[user@]settings/system/{alarm_alert_cache,ringtone_cache,notification_sound_cache} read-only from real OHOS system audio (/system/etc/graphic/bootsound.wav) with fail-closed write SecurityException (verified live on org.fossify.clock)"
+        }
+      }
+    },
     "westlake_pre_r6b_legacy": {
       "description": "Pre-r6b legacy runtime (missing SplashScreen.OnExitAnimationListener handoff; used to verify historical failure prediction)",
       "runtime_jar_sha256": "a59cc87e74a86ba2c03aa1bedd6889d76a67829d93839bb2cb922cc16ef39f22",
