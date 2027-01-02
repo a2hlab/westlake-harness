@@ -571,6 +571,18 @@ Volume config of streams:
         # True blank screen (vt=0, std=0.8, 0 OCR words) -> still rejected
         self.assertFalse(bhv._is_minimal_rendered_app_ui({"anomalous": True, "kind": "dead_white_void", "content_stddev": 0.8}, 0, 0))
 
+    def test_r6f_capability_profile_inheritance_and_sha256(self) -> None:
+        prof = pf.load_capability_profile("westlake_r6f_op6t")
+        self.assertEqual(
+            prof["runtime_jar_sha256"],
+            "067755b8f5940a66657bdf744db1bdebb0ae2a6a48d7f5fefda5146dee1055bc",
+        )
+        caps = prof["capabilities"]
+        self.assertEqual(caps["special_access_settings_intents"]["status"], "SUPPORTED")
+        self.assertEqual(caps["manage_external_storage_intent"]["status"], "DEGRADED")
+        self.assertIn("r6f", caps["manage_external_storage_intent"]["evidence"])
+        self.assertEqual(caps["splash_exit_listener"]["status"], "SUPPORTED")
+
 
 if __name__ == "__main__":
     unittest.main()
