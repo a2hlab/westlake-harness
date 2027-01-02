@@ -583,6 +583,18 @@ Volume config of streams:
         self.assertIn("r6f", caps["manage_external_storage_intent"]["evidence"])
         self.assertEqual(caps["splash_exit_listener"]["status"], "SUPPORTED")
 
+    def test_r6g_capability_profile_inheritance_and_sha256(self) -> None:
+        prof = pf.load_capability_profile("westlake_r6g_op6t")
+        self.assertEqual(
+            prof["runtime_jar_sha256"],
+            "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+        )
+        caps = prof["capabilities"]
+        self.assertEqual(caps["graphicsstats_shm_buffer"]["status"], "SUPPORTED")
+        self.assertEqual(caps["settings_ringtone_cache"]["status"], "SUPPORTED")
+        self.assertEqual(caps["special_access_settings_intents"]["status"], "SUPPORTED")
+        self.assertEqual(caps["splash_exit_listener"]["status"], "SUPPORTED")
+
 
 if __name__ == "__main__":
     unittest.main()
