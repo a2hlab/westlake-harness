@@ -1,0 +1,1379 @@
+{
+  "profile": "westlake_r6g_op6t",
+  "forecasts": [
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "com.notcvnt.rknhardering",
+      "version_name": "2.11.0",
+      "version_code": "21100",
+      "application_label": "RKNHardering",
+      "launcher_activity": "com.notcvnt.rknhardering.MainActivity",
+      "min_sdk": 26,
+      "target_sdk": 36,
+      "apk_name": "rknhardering.apk",
+      "apk_sha256": "77d64f300534f9068fb8441fc62d8baa97698d2cf5e7b04e5133f0736399fc59",
+      "apk_bytes": 15829267,
+      "dex_count": 2,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86_64"
+      ],
+      "native_lib_count": 2,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_FAIL",
+      "startup_blockers": [],
+      "core_blockers": [
+        "root_su_access",
+        "vpn_service"
+      ],
+      "degraded_features": [
+        "exact_alarm_wakeup"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "vpn_capability_check",
+        "exact_alarm_caveat",
+        "webview_pixel_render",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroid/app/AlarmManager;->setAlarmClock",
+            "Landroid/app/AlarmManager;->setExact",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/content/Context;->startForegroundService",
+            "Landroidx/core/content/ContextCompat$Api26Impl;->startForegroundService",
+            "Landroidx/core/content/ContextCompat;->startForegroundService"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.notcvnt.rknhardering.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Activity;->getSharedPreferences",
+            "Landroid/content/Context;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "network_http_tls": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "perm:INTERNET",
+            "Lokhttp3/Address;",
+            "Lokhttp3/Authenticator$Companion$AuthenticatorNone;",
+            "Lokhttp3/Authenticator$Companion;",
+            "Lokhttp3/Authenticator;",
+            "Lokhttp3/Cache$CacheResponseBody$1;"
+          ],
+          "runtime_evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "root_su_access": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "Lcom/topjohnwu/superuser/CallbackList$$ExternalSyntheticLambda0;",
+            "Lcom/topjohnwu/superuser/CallbackList;",
+            "Lcom/topjohnwu/superuser/NoShellException;",
+            "Lcom/topjohnwu/superuser/R;",
+            "Lcom/topjohnwu/superuser/Shell$Builder;"
+          ],
+          "runtime_evidence": "App sandbox has no Android su root binary or /etc/hosts write privilege"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "vpn_service": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "manifest:BIND_VPN_SERVICE"
+          ],
+          "runtime_evidence": "android.net.VpnService TUN broker is not implemented in OH container"
+        },
+        "webview_rendering": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/webkit/WebView;"
+          ],
+          "runtime_evidence": "OH ArkWeb/Chromium WebView bridge"
+        }
+      },
+      "forecast_sha256": "ce294201533624e94e0b51a86c2fa87bf887a6f381a35138d054536858e5d819"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "app.clauncher",
+      "version_name": "v5.3.0",
+      "version_code": "480",
+      "application_label": "Clauncher",
+      "launcher_activity": "app.clauncher.MainActivity",
+      "min_sdk": 24,
+      "target_sdk": 37,
+      "apk_name": "clauncher.apk",
+      "apk_sha256": "aedb78216822d5c8924eb125529f2dfa9140e4841b87ed309eca8f12f38956eb",
+      "apk_bytes": 2073428,
+      "dex_count": 1,
+      "abis": [],
+      "native_lib_count": 0,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_FAIL",
+      "startup_blockers": [],
+      "core_blockers": [
+        "accessibility_service",
+        "device_admin_dpm"
+      ],
+      "degraded_features": [
+        "workmanager_deferred"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "accessibility_capability_check",
+        "device_admin_capability_check",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "accessibility_service": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "manifest:BIND_ACCESSIBILITY_SERVICE"
+          ],
+          "runtime_evidence": "Android AccessibilityService system binding is not bridged to OH"
+        },
+        "device_admin_dpm": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "manifest:BIND_DEVICE_ADMIN"
+          ],
+          "runtime_evidence": "DeviceAdminReceiver / DevicePolicyManager owner enforcement absent"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Service;->startForeground",
+            "Landroid/content/Context;->startForegroundService",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "app.clauncher.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;",
+            "Landroid/content/Context;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "workmanager_deferred": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroidx/work/WorkManagerInitializer;"
+          ],
+          "runtime_evidence": "In-process WorkManager executes; post-kill OH JobScheduler deferred restarts are unreliable"
+        }
+      },
+      "forecast_sha256": "e307310abfe6b80cb45485997bf5780c68b489ec84792bc1a829a96524bbad80"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "com.dijia1124.plusplusbattery",
+      "version_name": "2.3.7",
+      "version_code": "29",
+      "application_label": "Plus Plus Battery",
+      "launcher_activity": "com.dijia1124.plusplusbattery.MainActivity",
+      "min_sdk": 31,
+      "target_sdk": 35,
+      "apk_name": "plusplusbattery.apk",
+      "apk_sha256": "c33c3717ac339f60df4857e80b2f14386c854aa150a8fdb155b9f997a4002f0a",
+      "apk_bytes": 3503027,
+      "dex_count": 1,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_lib_count": 2,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_FAIL",
+      "startup_blockers": [],
+      "core_blockers": [
+        "root_su_access"
+      ],
+      "degraded_features": [
+        "workmanager_deferred"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Service;->startForeground",
+            "Landroid/content/Context;->startForegroundService",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.dijia1124.plusplusbattery.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/A;",
+            "Landroidx/room/B;",
+            "Landroidx/room/C;",
+            "Landroidx/room/D;",
+            "Landroidx/room/E;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "root_su_access": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "Lcom/topjohnwu/superuser/CallbackList;",
+            "Lcom/topjohnwu/superuser/NoShellException;",
+            "Lcom/topjohnwu/superuser/R;",
+            "Lcom/topjohnwu/superuser/Shell$Builder;",
+            "Lcom/topjohnwu/superuser/Shell$GetShellCallback;"
+          ],
+          "runtime_evidence": "App sandbox has no Android su root binary or /etc/hosts write privilege"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "androidx.compose"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "workmanager_deferred": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroidx/work/WorkManagerInitializer;"
+          ],
+          "runtime_evidence": "In-process WorkManager executes; post-kill OH JobScheduler deferred restarts are unreliable"
+        }
+      },
+      "forecast_sha256": "3074c0191e67f49be62965e87ae5091e488305a6b6142618993d21088a21092f"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "com.bnyro.clock",
+      "version_name": "12.0",
+      "version_code": "24",
+      "application_label": "Clock You",
+      "launcher_activity": "com.bnyro.clock.ui.MainActivity",
+      "min_sdk": 23,
+      "target_sdk": 37,
+      "apk_name": "clock2.apk",
+      "apk_sha256": "c7bb59c816c284dc25349c0e39b4f08808d9a94aaf9013d76ee41fdef387c527",
+      "apk_bytes": 3964816,
+      "dex_count": 2,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_lib_count": 1,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_DEGRADED",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "exact_alarm_wakeup"
+      ],
+      "unsupported_optional_features": [
+        "app_widgets_homescreen"
+      ],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "audio_unmuted_hardware_stream",
+        "exact_alarm_caveat",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "app_widgets_homescreen": {
+          "prediction": "PREDICT_FAIL",
+          "severity": "optional",
+          "core": false,
+          "runtime_status": "UNSUPPORTED",
+          "apk_evidence": [
+            "manifest:APPWIDGET_UPDATE"
+          ],
+          "runtime_evidence": "OH launcher does not host Android AppWidgetProvider widgets"
+        },
+        "audio_playback_unmuted": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/media/MediaPlayer$OnErrorListener;",
+            "Landroid/media/MediaPlayer;"
+          ],
+          "runtime_evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroid/app/AlarmManager;->setAlarmClock",
+            "perm:SCHEDULE_EXACT_ALARM",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Service;->startForeground",
+            "Landroid/content/Context;->startForegroundService",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.bnyro.clock.ui.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;",
+            "Landroid/content/Context;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "androidx.compose",
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        }
+      },
+      "forecast_sha256": "4e43994ec1b2fb6fc7027fc18b57089b440bc6fc226d2306f10812d8bf99988c"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "org.billthefarmer.editor",
+      "version_name": "1.98",
+      "version_code": "198",
+      "application_label": "Editor",
+      "launcher_activity": "org.billthefarmer.editor.Editor",
+      "min_sdk": 21,
+      "target_sdk": 35,
+      "apk_name": "editor.apk",
+      "apk_sha256": "343d17e11d0914e1a7708df2781580a0413e52501c0a41d91f7ef725d9615fe9",
+      "apk_bytes": 269122,
+      "dex_count": 1,
+      "abis": [],
+      "native_lib_count": 0,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_DEGRADED",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "manage_external_storage_intent"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "manage_external_storage_check",
+        "webview_pixel_render"
+      ],
+      "feature_predictions": {
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "org.billthefarmer.editor.Editor"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "manage_external_storage_intent": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "perm:MANAGE_EXTERNAL_STORAGE",
+            "intent:MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
+          ],
+          "runtime_evidence": "r6f eliminates fatal ActivityNotFoundException by routing MANAGE_APP_ALL_FILES_ACCESS_PERMISSION / MANAGE_ALL_FILES_ACCESS_PERMISSION to OH Settings (verified live on Godot v3, Jigsaw, Fossify File Manager), while full all-files grant still requires OH FILE_ACCESS_MANAGER"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "android.app.Activity"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "webview_rendering": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/webkit/WebView;",
+            "Landroid/webkit/WebViewClient;"
+          ],
+          "runtime_evidence": "OH ArkWeb/Chromium WebView bridge"
+        }
+      },
+      "forecast_sha256": "98cabc0cb7b1312d056d63bd4bce5f8575d1af490852b71786cd5e959575daa1"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "ie.delilahsthings.soothingloop",
+      "version_name": "1.5.1",
+      "version_code": "17",
+      "application_label": "Soothing Noise Player",
+      "launcher_activity": "ie.delilahsthings.soothingloop.NoisePlayerActivity",
+      "min_sdk": 21,
+      "target_sdk": 34,
+      "apk_name": "soothingloop.apk",
+      "apk_sha256": "f5dd32d9cd13e497aa32d37c499abb6e69e955a3ff8e143b8e3074139eb0cf77",
+      "apk_bytes": 5866892,
+      "dex_count": 1,
+      "abis": [],
+      "native_lib_count": 0,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "exact_alarm_wakeup"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "audio_unmuted_hardware_stream",
+        "exact_alarm_caveat",
+        "webview_pixel_render",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "audio_playback_unmuted": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/media/SoundPool;"
+          ],
+          "runtime_evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroid/app/AlarmManager;->setAlarmClock",
+            "Landroid/app/AlarmManager;->setExact",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/content/Context;->startForegroundService",
+            "Landroidx/core/content/ContextCompat$Api26Impl;->startForegroundService",
+            "Landroidx/core/content/ContextCompat;->startForegroundService",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "ie.delilahsthings.soothingloop.NoisePlayerActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Activity;->getSharedPreferences",
+            "Landroid/content/Context;->getSharedPreferences",
+            "Lie/delilahsthings/soothingloop/NoisePlayerActivity;->getSharedPreferences",
+            "Lie/delilahsthings/soothingloop/SettingsActivity;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "webview_rendering": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/webkit/WebView;"
+          ],
+          "runtime_evidence": "OH ArkWeb/Chromium WebView bridge"
+        }
+      },
+      "forecast_sha256": "fe1b13f5957108994b21fccb98fed0c70373669e83612441139a6eb83211b946"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:31Z",
+      "package": "com.kwasow.musekit",
+      "version_name": "3.0.0",
+      "version_code": "1721768604",
+      "application_label": "Musekit",
+      "launcher_activity": "com.kwasow.musekit.MainActivity",
+      "min_sdk": 23,
+      "target_sdk": 36,
+      "apk_name": "musekit.apk",
+      "apk_sha256": "b92bc0f950a6d46d73bde234ab401c50b5eec31b546016398835c30101dafcce",
+      "apk_bytes": 2905872,
+      "dex_count": 3,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_lib_count": 2,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "audio_unmuted_hardware_stream",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "audio_playback_unmuted": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/media/AudioTrack$Builder;",
+            "Landroid/media/AudioTrack;",
+            "Landroid/media/SoundPool$Builder;",
+            "Landroid/media/SoundPool;"
+          ],
+          "runtime_evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.kwasow.musekit.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "androidx.compose"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        }
+      },
+      "forecast_sha256": "74a5af94214b83fabedf546f3fd050550c0ebd4111f3f32f731ba90a26e5dd72"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:32Z",
+      "package": "com.github.gotify",
+      "version_name": "2.10.1",
+      "version_code": "36",
+      "application_label": "Gotify",
+      "launcher_activity": "com.github.gotify.init.InitializationActivity",
+      "min_sdk": 26,
+      "target_sdk": 36,
+      "apk_name": "gotify.apk",
+      "apk_sha256": "26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e",
+      "apk_bytes": 6837902,
+      "dex_count": 2,
+      "abis": [],
+      "native_lib_count": 0,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "exact_alarm_wakeup"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "exact_alarm_caveat",
+        "webview_pixel_render",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroid/app/AlarmManager;->setAlarmClock",
+            "perm:SCHEDULE_EXACT_ALARM",
+            "Landroid/app/AlarmManager;->setExact",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Service;->startForeground",
+            "Landroid/content/Context;->startForegroundService",
+            "Landroidx/core/app/ServiceCompat$Api29Impl;->startForeground",
+            "Landroidx/core/app/ServiceCompat$Api34Impl;->startForeground",
+            "Landroidx/core/app/ServiceCompat;->startForeground",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.github.gotify.init.InitializationActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Activity;->getSharedPreferences",
+            "Landroid/content/Context;->getSharedPreferences",
+            "Landroidx/preference/Preference;->getSharedPreferences",
+            "Landroidx/preference/PreferenceManager;->getSharedPreferences",
+            "Landroidx/preference/PreferenceManager;->getSharedPreferencesMode"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "network_http_tls": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "perm:INTERNET",
+            "Lokhttp3/Address;",
+            "Lokhttp3/Authenticator$Companion$AuthenticatorNone;",
+            "Lokhttp3/Authenticator$Companion;",
+            "Lokhttp3/Authenticator;",
+            "Lokhttp3/Cache$CacheResponseBody$1;"
+          ],
+          "runtime_evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "splash_exit_listener": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/window/SplashScreen;->setOnExitAnimationListener",
+            "Landroidx/core/splashscreen/SplashScreen;->setOnExitAnimationListener",
+            "Landroidx/core/splashscreen/SplashScreen$OnExitAnimationListener;",
+            "Landroidx/core/splashscreen/SplashScreen;->setKeepOnScreenCondition"
+          ],
+          "runtime_evidence": "r6c SplashScreenHandoff (a2hlab/westlake#253, verified on apps.r.calculator)"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "webview_rendering": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/webkit/WebView;"
+          ],
+          "runtime_evidence": "OH ArkWeb/Chromium WebView bridge"
+        }
+      },
+      "forecast_sha256": "08527882500989143a05024a8b27363ce1243e62591d20fe953e1787be6d7c5b"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:32Z",
+      "package": "org.fossify.contacts",
+      "version_name": "1.6.0",
+      "version_code": "13",
+      "application_label": "Contacts",
+      "launcher_activity": "org.fossify.contacts.activities.SplashActivity",
+      "min_sdk": 26,
+      "target_sdk": 36,
+      "apk_name": "fcontacts.apk",
+      "apk_sha256": "6a89be96b5ec39f5e2b11bd61dc7031f4b88261b324ab13af5743fbc62f0cddb",
+      "apk_bytes": 8602985,
+      "dex_count": 2,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_lib_count": 1,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "audio_unmuted_hardware_stream",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "audio_playback_unmuted": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/media/MediaPlayer;"
+          ],
+          "runtime_evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "keystore_basic_crypto": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+            "Landroid/security/keystore/KeyGenParameterSpec;",
+            "AndroidKeyStore"
+          ],
+          "runtime_evidence": "AndroidKeyStore / JCA software keystore"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "org.fossify.contacts.activities.SplashActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService$a;",
+            "Landroidx/room/MultiInstanceInvalidationService$b;",
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroidx/room/a$a$a;",
+            "Landroidx/room/a$a;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "network_http_tls": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Ljava/net/HttpURLConnection;"
+          ],
+          "runtime_evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "androidx.compose",
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        }
+      },
+      "forecast_sha256": "31e63deb0b8a0fece276e60038ad1333fcb748a65c5ed1cb843f1d41950d335a"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:32Z",
+      "package": "be.digitalia.fosdem",
+      "version_name": "2.3.0",
+      "version_code": "2300230",
+      "application_label": "FOSDEM Companion",
+      "launcher_activity": "be.digitalia.fosdem.activities.MainActivity",
+      "min_sdk": 23,
+      "target_sdk": 36,
+      "apk_name": "fosdem.apk",
+      "apk_sha256": "37b1a8bb28b9646edfb70925c9ea34ce1eef12d9b1c5898d3a0dddd69be6a8f5",
+      "apk_bytes": 2199049,
+      "dex_count": 2,
+      "abis": [],
+      "native_lib_count": 0,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "exact_alarm_wakeup"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "exact_alarm_caveat",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "perm:SCHEDULE_EXACT_ALARM",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "be.digitalia.fosdem.activities.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;",
+            "Landroid/content/Context;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "network_http_tls": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "perm:INTERNET",
+            "Lokhttp3/internal/platform/PlatformInitializer;"
+          ],
+          "runtime_evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "material_components"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        }
+      },
+      "forecast_sha256": "7d21e5b33becc8a18b9494dd5e88e6f7b0bfe284709c97b924f467bc4ad20cc4"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:32Z",
+      "package": "com.apps.adrcotfas.goodtime",
+      "version_name": "3.2.6",
+      "version_code": "364",
+      "application_label": "Goodtime",
+      "launcher_activity": "com.apps.adrcotfas.goodtime.MainActivity",
+      "min_sdk": 26,
+      "target_sdk": 37,
+      "apk_name": "goodtime.apk",
+      "apk_sha256": "4eb797c2dd565d2841d4457b66b0820afa5fcfe73f99c94615bc79f409b807a3",
+      "apk_bytes": 4715848,
+      "dex_count": 2,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_lib_count": 2,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [
+        "exact_alarm_wakeup",
+        "workmanager_deferred"
+      ],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "exact_alarm_caveat",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "exact_alarm_wakeup": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "perm:SCHEDULE_EXACT_ALARM",
+            "perm:USE_EXACT_ALARM",
+            "Landroid/app/AlarmManager;->setExact",
+            "Landroid/app/AlarmManager;->setExactAndAllowWhileIdle"
+          ],
+          "runtime_evidence": "In-process AlarmManager timers run while alive, but killed/doze OS alarm wakeups are not bridged to OH system timer"
+        },
+        "foreground_service_bg_audio": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/app/Service;->startForeground",
+            "Landroid/content/Context;->startForegroundService",
+            "perm:FOREGROUND_SERVICE"
+          ],
+          "runtime_evidence": "In-process foreground service + same-PID BG/FG continuity"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.apps.adrcotfas.goodtime.MainActivity"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/room/MultiInstanceInvalidationService;",
+            "Landroid/database/sqlite/SQLiteOpenHelper;",
+            "Landroid/content/Context;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "androidx.compose"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        },
+        "workmanager_deferred": {
+          "prediction": "PREDICT_DEGRADED",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "DEGRADED",
+          "apk_evidence": [
+            "Landroidx/work/WorkManagerInitializer;"
+          ],
+          "runtime_evidence": "In-process WorkManager executes; post-kill OH JobScheduler deferred restarts are unreliable"
+        }
+      },
+      "forecast_sha256": "23e7083d833becdeb9254f2100f980557b9a0a0e83c30772e55686f208672513"
+    },
+    {
+      "schema_version": "westlake-predict-first-forecast/v1",
+      "frozen_at_utc": "2027-01-02T07:22:32Z",
+      "package": "com.github.msx80.doorsofdoom",
+      "version_name": "0.0.10",
+      "version_code": "10",
+      "application_label": "Doors of Doom",
+      "launcher_activity": "com.github.msx80.omicron.AndroidLauncher",
+      "min_sdk": 26,
+      "target_sdk": 34,
+      "apk_name": "doorsofdoom.apk",
+      "apk_sha256": "1e764c83919ea3265d2a545b4b150a13cf02ceb67a533b3cf48840be42835477",
+      "apk_bytes": 8639698,
+      "dex_count": 1,
+      "abis": [
+        "arm64-v8a",
+        "armeabi-v7a"
+      ],
+      "native_lib_count": 1,
+      "runtime_profile": "westlake_r6g_op6t",
+      "runtime_jar_sha256": "15df08056c4e78efff9dd0fff33d23b3579e386bc6a89605dd822d02b2e2c43f",
+      "bridge_so_sha256": "d235f5ab2ecbb02d03e7c342a63fc10049e4bef92d28d52bf7cad74898c2ea63",
+      "gms_d2_enabled": false,
+      "overall_launch_prediction": "PREDICT_PASS",
+      "overall_core_prediction": "PREDICT_PASS",
+      "startup_blockers": [],
+      "core_blockers": [],
+      "degraded_features": [],
+      "unsupported_optional_features": [],
+      "required_runtime_oracles": [
+        "launcher_progression",
+        "viewtree_visual_consistency",
+        "zero_crash_and_clip",
+        "bg_fg_continuity",
+        "audio_unmuted_hardware_stream",
+        "ui_state_interaction"
+      ],
+      "feature_predictions": {
+        "audio_playback_unmuted": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/media/AudioTrack;",
+            "Landroid/media/MediaPlayer$OnCompletionListener;",
+            "Landroid/media/MediaPlayer;",
+            "Landroid/media/SoundPool$Builder;",
+            "Landroid/media/SoundPool;"
+          ],
+          "runtime_evidence": "L2 media-contracts 15/15 (SA 3009 + SA 3001 HPAE; requires system music volume > 0)"
+        },
+        "launcher_activity_startup": {
+          "prediction": "PREDICT_PASS",
+          "severity": "startup",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "com.github.msx80.omicron.AndroidLauncher"
+          ],
+          "runtime_evidence": "L2 wms-contracts 13/13 + dialog-before-window 2/2"
+        },
+        "local_storage_sqlite_room": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroidx/fragment/app/FragmentActivity;->getSharedPreferences",
+            "Lcom/badlogic/gdx/backends/android/AndroidApplication;->getSharedPreferences",
+            "Lcom/badlogic/gdx/backends/android/AndroidDaydream;->getSharedPreferences",
+            "Lcom/badlogic/gdx/backends/android/AndroidLiveWallpaperService;->getSharedPreferences"
+          ],
+          "runtime_evidence": "App sandbox SQLite/Room/SharedPreferences + provider-manifest PASS"
+        },
+        "network_http_tls": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Ljava/net/HttpURLConnection;"
+          ],
+          "runtime_evidence": "OH network stack + BoringSSL/Conscrypt TLS"
+        },
+        "opengl_es_canvas": {
+          "prediction": "PREDICT_PASS",
+          "severity": "feature",
+          "core": false,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "Landroid/opengl/GLES20;",
+            "Landroid/opengl/GLES30;",
+            "Landroid/opengl/GLSurfaceView$EGLConfigChooser;",
+            "Landroid/opengl/GLSurfaceView$EGLContextFactory;",
+            "Landroid/opengl/GLSurfaceView$Renderer;"
+          ],
+          "runtime_evidence": "L2 gl-contracts PASS (freedreno FD630, OpenGL ES 3.2 Mesa 25.0.1)"
+        },
+        "ui_views_material_compose": {
+          "prediction": "PREDICT_PASS",
+          "severity": "core",
+          "core": true,
+          "runtime_status": "SUPPORTED",
+          "apk_evidence": [
+            "android.app.Activity"
+          ],
+          "runtime_evidence": "AOSP 17 HWUI + Compose runtime verified across Material3/Compose apps"
+        }
+      },
+      "forecast_sha256": "79cb7cf6053e3fd5b796cec0322066d55211fe658575918f60b068d9cf808b81"
+    }
+  ]
+}

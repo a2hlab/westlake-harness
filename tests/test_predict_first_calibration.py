@@ -595,6 +595,56 @@ Volume config of streams:
         self.assertEqual(caps["special_access_settings_intents"]["status"], "SUPPORTED")
         self.assertEqual(caps["splash_exit_listener"]["status"], "SUPPORTED")
 
+    def test_r6h_probe_audio_3layer_handles_skew_reread_and_rejects_unresolved_skew(self) -> None:
+        vol_ok = " - MUSIC: 6\n MUSIC: mute = 0  minLevel = 0  maxLevel = 15  defaultLevel = 7\n"
+        srv_71 = (
+            "Hpae AudioServer Playback sink Dump:\n"
+            "Tree 1 (Root: hpaeSinkOutputNode):\n"
+            "  hpaeSinkInputNode: sessionId[71]\n"
+            "Playback Streams\n- 1 Playback stream (s) available:\n"
+            "  Stream 1\n  - Stream Id: 71\n  - Device Name: Speaker\n"
+            "  - Application Name: com.example.audio\n  - Process Id: 4200\n"
+            "  - Stream Configuration: s16le 2ch 48000Hz\n  - Status: RUNNING\n"
+        )
+        srv_72 = srv_71.replace("71", "72")
+        pol_72 = (
+            "audiorenderer stream size : 1\n - streamId : 72\n"
+            " - rendererStatus : 2\n - rendererState : 2\n - appVolume : 100\n"
+        )
+        pcm_running = (
+            "/proc/asound/card0/pcm0p/sub0/status\n"
+            "state: RUNNING\nhw_ptr : 96000\nappl_ptr : 120000\nrate: 48000 (48000/1)\n"
+            "WL_PLAYBACK_END\n"
+        )
+        snap_skew = f"{vol_ok}WL_VOL_END\n{srv_71}WL_SERVER_END\n{pol_72}WL_POLICY_END\n{pcm_running}"
+        snap_conv = f"{vol_ok}WL_VOL_END\n{srv_72}WL_SERVER_END\n{pol_72}WL_POLICY_END\n{pcm_running}"
+
+        fake_dev = mock.Mock()
+        fake_dev.shell.side_effect = [snap_skew, snap_conv]
+        with mock.patch.object(bhv.time, "monotonic", side_effect=[10.0, 11.2]):
+            res = bhv._probe_audio_3layer(fake_dev, "com.example.audio", 4200, max_reread_gap_s=4.0)
+        self.assertTrue(res["active"])
+        self.assertEqual(res["corroborated_stream_ids"], [72])
+        self.assertIn("recheck", res)
+        self.assertEqual(res["recheck"]["converged_stream_ids"], [72])
+        self.assertAlmostEqual(res["recheck"]["gap_s"], 1.2, places=2)
+
+        # Unresolved skew (second read STILL skewed) MUST fail closed with recheck_failed=True!
+        fake_dev2 = mock.Mock()
+        fake_dev2.shell.side_effect = [snap_skew, snap_skew]
+        with mock.patch.object(bhv.time, "monotonic", side_effect=[10.0, 11.2]):
+            res_fail = bhv._probe_audio_3layer(fake_dev2, "com.example.audio", 4200, max_reread_gap_s=4.0)
+        self.assertFalse(res_fail["active"])
+        self.assertTrue(res_fail.get("recheck_failed"))
+
+        # Stale re-read (> 4.0s gap) MUST fail closed!
+        fake_dev3 = mock.Mock()
+        fake_dev3.shell.side_effect = [snap_skew, snap_conv]
+        with mock.patch.object(bhv.time, "monotonic", side_effect=[10.0, 15.5]):
+            res_stale = bhv._probe_audio_3layer(fake_dev3, "com.example.audio", 4200, max_reread_gap_s=4.0)
+        self.assertFalse(res_stale["active"])
+        self.assertTrue(res_stale.get("recheck_failed"))
+
 
 if __name__ == "__main__":
     unittest.main()

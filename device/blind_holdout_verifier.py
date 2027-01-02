@@ -612,14 +612,74 @@ def _current_views(dev: FunctionalDevice, pkg: str, fallback_aid: int | None) ->
     return aid, dev.dump_view_tree(aid)
 
 
-def _probe_audio_3layer(dev: FunctionalDevice, pkg: str, pid: int | None) -> dict[str, Any]:
-    vol_raw = dev.shell('hidumper -s 3009 -a "-v" 2>/dev/null', timeout=15)
+def _probe_audio_single_snapshot(dev: FunctionalDevice, pkg: str, pid: int | None) -> dict[str, Any]:
+    """Capture SA 3009 volume, SA 3001 HPAE sink, SA 3009 policy, and ALSA PCM counters in ONE shell call."""
+    raw = dev.shell(oracles.AUDIO_SNAPSHOT_CMD, timeout=20)
+    at = time.monotonic()
+    parts = re.split(r"(?m)^WL_(VOL|SERVER|POLICY)_END\s*$", raw)
+    if parts[1::2] == ["VOL", "SERVER", "POLICY"] and len(parts) >= 7:
+        vol_raw, s3001_raw, s3009_raw, pcm_raw = parts[0], parts[2], parts[4], parts[6]
+    else:
+        # Fallback to individual reads if shell output was split unexpectedly
+        vol_raw = dev.shell('hidumper -s 3009 -a "-v" 2>/dev/null', timeout=15)
+        s3001_raw = dev.shell('hidumper -s 3001 -a "-p" 2>/dev/null', timeout=15)
+        s3009_raw = dev.shell('hidumper -s 3009 -a "-s" 2>/dev/null', timeout=15)
+        pcm_raw = dev.shell(oracles.PLAYBACK_COUNTERS_CMD, timeout=15)
+        at = time.monotonic()
+
     vol_info = oracles.parse_sa3009_system_volume(vol_raw, stream="MUSIC")
-    s3009_raw = dev.shell('hidumper -s 3009 -a "-s" 2>/dev/null', timeout=15)
     sa3009 = oracles.parse_sa3009_audio(s3009_raw)
-    s3001_raw = dev.shell('hidumper -s 3001 -a "-p" 2>/dev/null', timeout=15)
     sa3001 = oracles.parse_sa3001_hpae_audio(s3001_raw, expected_pkg=pkg, expected_pid=pid)
-    return oracles.merge_audio_probes(sa3009, sa3001, sa3009_volume=vol_info)
+    pcm = oracles.parse_alsa_pcm_playback_counters(pcm_raw)
+    merged = oracles.merge_audio_probes(
+        sa3009,
+        sa3001,
+        sa3009_volume=vol_info,
+        pcm_counters=pcm if pcm.get("complete") else None,
+    )
+    merged["at"] = round(at, 3)
+    return merged
+
+
+def _probe_audio_3layer(
+    dev: FunctionalDevice,
+    pkg: str,
+    pid: int | None,
+    *,
+    max_reread_gap_s: float = 4.0,
+) -> dict[str, Any]:
+    """Read 3-layer corroborated audio; if SA 3001 vs SA 3009 skew occurs, perform one bounded re-read."""
+    first = _probe_audio_single_snapshot(dev, pkg, pid)
+    if not first.get("service_skew"):
+        return first
+
+    skew_detail = first.get("skew_detail") or {}
+    init_s3001 = list(skew_detail.get("sa3001_wired_ids") or [])
+    init_s3009 = list(skew_detail.get("sa3009_usable_ids") or [])
+    fresh = _probe_audio_single_snapshot(dev, pkg, pid)
+    gap = float(fresh["at"]) - float(first["at"])
+    conv = list(fresh.get("corroborated_stream_ids") or [])
+    if (
+        0.0 < gap <= max_reread_gap_s
+        and not fresh.get("service_skew")
+        and fresh.get("active")
+        and conv
+        and init_s3009
+        and set(conv) <= set(init_s3009)
+    ):
+        fresh["recheck"] = {
+            "initial_skew_at": first["at"],
+            "recheck_at": fresh["at"],
+            "gap_s": round(gap, 3),
+            "initial_sa3001_wired_ids": init_s3001,
+            "initial_sa3009_usable_ids": init_s3009,
+            "converged_stream_ids": conv,
+        }
+        return fresh
+
+    first["recheck_failed"] = True
+    first["active"] = False
+    return first
 
 
 def run_blind_trial(
@@ -806,7 +866,7 @@ def run_blind_trial(
             cur_vt = vt_after
             prev_texts = after_texts
 
-            # If audio oracle required, sample 3-layer audio right after tapping a control!
+            # If audio oracle required, sample 3-layer corroborated audio right after tapping a control!
             if "audio_unmuted_hardware_stream" in req_oracles:
                 cur_audio = _probe_audio_3layer(dev, pkg, pid)
                 clean_lbl = ctrl["label"].removeprefix("ocr:")
@@ -814,11 +874,19 @@ def run_blind_trial(
                 if audio_probe is None or cur_audio.get("active"):
                     audio_probe = cur_audio
                 if cur_audio.get("active"):
-                    # Hold 2s and verify audio remains active continuously
+                    # Hold 2s and verify same-stream_id continuity (rejects cross-stream stitching & skew!)
                     time.sleep(2.0)
                     cur_audio_2 = _probe_audio_3layer(dev, pkg, pid)
-                    audio_probe["sustained_2s"] = bool(cur_audio_2.get("active"))
-                    audio_probe["active"] = bool(cur_audio.get("active") and cur_audio_2.get("active"))
+                    cont = oracles.verify_audio_stream_continuity([cur_audio, cur_audio_2], min_duration_s=1.0, max_reread_gap_s=4.0)
+                    # If a looping track legitimately switched stream_id right between s1 and s2 while s2 is
+                    # cleanly corroborated, re-measure on [s2, s3] rather than stitching across stream IDs.
+                    if not cont["verified"] and str(cont.get("reason", "")).startswith("cross_stream_id_switch") and cur_audio_2.get("active"):
+                        time.sleep(2.0)
+                        cur_audio_3 = _probe_audio_3layer(dev, pkg, pid)
+                        cont = oracles.verify_audio_stream_continuity([cur_audio_2, cur_audio_3], min_duration_s=1.0, max_reread_gap_s=4.0)
+                    audio_probe["continuity"] = cont
+                    audio_probe["sustained_2s"] = bool(cont["verified"])
+                    audio_probe["active"] = bool(cont["verified"])
                     if audio_probe["active"]:
                         break
 
@@ -1044,10 +1112,11 @@ def main() -> int:
     cal_md.write_text(cs.render_markdown_report(summary), encoding="utf-8")
 
     sheet_path = args.out / "blind_holdout_sheet.jpg"
+    prof_label = str(forecasts[0].get("runtime_profile") or "westlake") if forecasts else "westlake"
     build_holdout_contact_sheet(
         observations,
         summary["rows"],
-        f"Westlake r6d Predict-First Blind Holdout ({args.serial}, N={len(observations)})",
+        f"Westlake Predict-First Blind Holdout [{prof_label}] ({args.serial}, N={len(observations)})",
         sheet_path,
     )
 
